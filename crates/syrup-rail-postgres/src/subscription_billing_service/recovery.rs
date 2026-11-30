@@ -135,13 +135,10 @@ impl SubscriptionBillingService {
         // Admission can race with a cooldown observed by another request;
         // recheck before the capability performs provider I/O.
         if let Some(scope) = self.active_cooldown(&account).await? {
-            return self
-                .resolve_subscriber_readiness_failure(
-                    SubscriberInitiatedReservation::Recovery(&reservation),
-                    SubscriberReadinessFailure::Cooldown(scope),
-                    OutcomeResolutionBoundary::AdmittedNotSubmitted,
-                )
-                .await;
+            let payment =
+                abort_admitted_subscription_recovery_for_cooldown(&self.pool, admission, scope)
+                    .await?;
+            return Self::surface_subscriber_cooldown(scope, payment);
         }
         match submit_admitted_subscription_recovery(
             &self.pool,

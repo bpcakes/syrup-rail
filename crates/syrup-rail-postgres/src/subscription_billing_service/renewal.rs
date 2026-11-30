@@ -178,10 +178,11 @@ impl SubscriptionBillingService {
             },
         };
         if let Some(scope) = self.active_cooldown(&account.as_gateway_snapshot()).await? {
-            self.resolve_renewal_cooldown(
-                &reservation,
+            abort_admitted_subscription_renewal_for_cooldown(
+                &self.pool,
+                self.coordinator.as_ref(),
+                admission,
                 scope,
-                OutcomeResolutionBoundary::AdmittedNotSubmitted,
             )
             .await?;
             return Ok(SubscriptionRenewalOutcome::Noop);
@@ -331,23 +332,9 @@ impl SubscriptionBillingService {
         scope: GatewayMutationCooldownScope,
         boundary: OutcomeResolutionBoundary,
     ) -> Result<SubscriptionEnrollmentPaymentResult, SubscriptionBillingServiceError> {
-        let (message, code) = match scope {
-            GatewayMutationCooldownScope::Account => (
-                "gateway account mutation cooldown is active",
-                PaymentResolutionCode::GatewayAccountMutationCooldownBeforeSubmission,
-            ),
-            GatewayMutationCooldownScope::Provider => (
-                "gateway provider cooldown is active",
-                PaymentResolutionCode::GatewayProviderRateLimitedBeforeSubmission,
-            ),
-        };
-        self.resolve_renewal_readiness_failure(
-            reservation,
-            GatewayDiagnostic::new(message),
-            code,
-            boundary,
-        )
-        .await
+        let (detail, code) = subscriber_cooldown_detail_and_code(scope);
+        self.resolve_renewal_readiness_failure(reservation, detail, code, boundary)
+            .await
     }
 
     pub(super) async fn extend_provider_cooldown(
@@ -356,35 +343,19 @@ impl SubscriptionBillingService {
         gateway_account_id: GatewayAccountId,
         provider_key: &GatewayProviderKey,
     ) -> Result<(), SubscriptionBillingServiceError> {
-        let mut transaction = self.pool.begin().await?;
-        set_application_timeouts(&mut transaction).await?;
-        match persist_bound_provider_rate_limit_cooldown(
-            &mut transaction,
+        record_gateway_provider_rate_limit_cooldown(
+            &self.pool,
             billing_scope_id,
             gateway_account_id,
             provider_key,
         )
-        .await?
-        {
-            RateLimitCooldownPersistence::Applied => transaction.commit().await?,
-            RateLimitCooldownPersistence::IdentityChanged => {
-                transaction.rollback().await?;
-                tracing::warn!(
-                    target: "syrup_rail::gateway_cooldown",
-                    billing_scope_id = %billing_scope_id.as_uuid(),
-                    gateway_account_id = %gateway_account_id.as_uuid(),
-                    provider_key = provider_key.as_str(),
-                    "skipped pre-reservation provider cooldown after the gateway account identity changed"
-                );
+        .await
+        .map_err(|error| match error {
+            crate::GatewayCooldownError::Sql(error) => SubscriptionBillingServiceError::Sql(error),
+            crate::GatewayCooldownError::GatewayAccountNotFound => {
+                SubscriptionBillingServiceError::InvalidState(INVALID_SERVICE_STATE)
             }
-            RateLimitCooldownPersistence::MissingProviderCooldown => {
-                transaction.rollback().await?;
-                return Err(SubscriptionBillingServiceError::InvalidState(
-                    INVALID_SERVICE_STATE,
-                ));
-            }
-        }
-        Ok(())
+        })
     }
 
     pub(super) async fn resolve_renewal_readiness_failure(
@@ -394,31 +365,16 @@ impl SubscriptionBillingService {
         code: PaymentResolutionCode,
         boundary: OutcomeResolutionBoundary,
     ) -> Result<SubscriptionEnrollmentPaymentResult, SubscriptionBillingServiceError> {
-        let condition = (code != PaymentResolutionCode::GatewayProviderRateLimitedBeforeSubmission)
-            .then(|| GatewayDiagnostic::new("failed"));
-        let evidence = ProcessorEvidence::new(
-            None,
-            None,
-            None,
-            None,
-            Some(detail),
-            condition,
-            GatewayPaymentDescriptor::default(),
-        );
-        resolve_renewal_non_approved_outcome(
+        resolve_renewal_before_submission_with_policy(
             &self.pool,
             self.coordinator.as_ref(),
             reservation,
-            &evidence,
-            OutcomeResolutionCommand::non_approved(
-                AttemptResolutionStatus::Failed,
-                Some(code),
-                None,
-                boundary,
-            ),
+            detail,
+            code,
+            None,
+            boundary,
         )
         .await
-        .map(OutcomeApplication::into_payment)
         .map_err(SubscriptionBillingServiceError::from)
     }
 }

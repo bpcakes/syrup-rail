@@ -541,7 +541,7 @@ pub async fn reserve_subscription_payment_method_replacement_in_transaction(
 
 /// Revalidates the exact subscription baseline and commits one-shot Customer
 /// Vault admission. Semantic drift terminalizes the prepared attempt.
-pub async fn admit_subscription_payment_method_replacement_in_transaction(
+pub(crate) async fn admit_subscription_payment_method_replacement_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     reservation: &SubscriptionPaymentMethodReplacement,
 ) -> Result<SubscriptionPaymentMethodReplacementSubmissionOutcome, PaymentAttemptStoreError> {

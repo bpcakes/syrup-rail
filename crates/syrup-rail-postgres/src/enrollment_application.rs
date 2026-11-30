@@ -40,6 +40,7 @@ mod outcome_support;
 mod payment_method_replacement;
 mod recovery;
 mod renewal;
+mod submission_guard;
 
 pub(crate) use evidence_identity::{
     processor_identity_conflict_diagnostics, reconcile_non_approved_evidence,
@@ -50,8 +51,7 @@ pub(crate) use outcome_support::*;
 pub(crate) use initial::resolve_non_approved_outcome;
 pub use initial::{
     AdmittedSubscriptionEnrollment, SubscriptionEnrollmentAdmissionOutcome,
-    SubscriptionEnrollmentProviderResult, admit_subscription_enrollment_submission,
-    apply_reconciled_subscription_enrollment_gateway_outcome,
+    SubscriptionEnrollmentProviderResult, apply_reconciled_subscription_enrollment_gateway_outcome,
     apply_subscription_enrollment_gateway_outcome, submit_admitted_subscription_enrollment,
 };
 pub(crate) use payment_method_replacement::resolve_payment_method_replacement_non_approved_outcome;
@@ -59,7 +59,6 @@ pub use payment_method_replacement::{
     AdmittedSubscriptionPaymentMethodReplacement,
     SubscriptionPaymentMethodReplacementAdmissionOutcome,
     SubscriptionPaymentMethodReplacementProviderResult,
-    admit_subscription_payment_method_replacement,
     apply_reconciled_subscription_payment_method_replacement_gateway_outcome,
     apply_subscription_payment_method_replacement_gateway_outcome,
     submit_admitted_subscription_payment_method_replacement,
@@ -67,19 +66,30 @@ pub use payment_method_replacement::{
 pub(crate) use recovery::resolve_recovery_non_approved_outcome;
 pub use recovery::{
     AdmittedSubscriptionRecovery, SubscriptionRecoveryAdmissionOutcome,
-    SubscriptionRecoveryProviderResult, admit_subscription_recovery_submission,
-    admit_subscription_recovery_submission_with_transaction,
-    apply_reconciled_subscription_recovery_gateway_outcome,
+    SubscriptionRecoveryProviderResult, apply_reconciled_subscription_recovery_gateway_outcome,
     apply_subscription_recovery_gateway_outcome, submit_admitted_subscription_recovery,
 };
+pub(crate) use renewal::resolve_renewal_non_approved_outcome;
 pub use renewal::{
     AdmittedSubscriptionRenewal, SubscriptionRenewalAdmissionOutcome,
-    SubscriptionRenewalProviderResult, admit_subscription_renewal_submission,
-    apply_reconciled_subscription_renewal_gateway_outcome,
+    SubscriptionRenewalProviderResult, apply_reconciled_subscription_renewal_gateway_outcome,
     apply_subscription_renewal_gateway_outcome, submit_admitted_subscription_renewal,
 };
-pub(crate) use renewal::{
-    admit_subscription_renewal_submission_with_policy, resolve_renewal_non_approved_outcome,
+use submission_guard::restore_admitted_attempt_for_retry;
+#[allow(deprecated)]
+pub use submission_guard::{
+    abort_admitted_subscription_renewal_before_submission,
+    admit_subscription_enrollment_submission,
+    admit_subscription_enrollment_submission_with_transaction,
+    admit_subscription_payment_method_replacement,
+    admit_subscription_payment_method_replacement_with_transaction,
+    admit_subscription_recovery_submission, admit_subscription_recovery_submission_with_policy,
+    admit_subscription_recovery_submission_with_transaction, admit_subscription_renewal_submission,
+    admit_subscription_renewal_submission_with_policy,
+    admit_subscription_renewal_submission_with_transaction,
+    restore_admitted_subscription_enrollment_before_submission,
+    restore_admitted_subscription_payment_method_replacement_before_submission,
+    restore_admitted_subscription_recovery_before_submission,
 };
 
 const BILLING_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
@@ -648,7 +658,7 @@ impl<'a> OutcomeReservation<'a> {
         }
     }
 
-    fn matches_attempt(self, attempt: &PaymentAttempt) -> bool {
+    pub(crate) fn matches_attempt(self, attempt: &PaymentAttempt) -> bool {
         self.expected_attempt().matches(attempt)
     }
 }
@@ -976,49 +986,6 @@ async fn resolve_locked_outcome(
         payment: result,
         applied,
         prepared_attempt_replay,
-    })
-}
-
-/// Atomically returns an admitted-but-unsubmitted attempt to its prepared
-/// state when a control-plane check proves that the mutation endpoint was not
-/// contacted. Concurrent terminal outcomes remain canonical.
-async fn restore_admitted_attempt_for_retry(
-    pool: &PgPool,
-    reservation: OutcomeReservation<'_>,
-) -> Result<OutcomeApplication, SubscriptionEnrollmentApplicationError> {
-    // Subscriber reservations share this lock/result projection; host charges
-    // intentionally use their own domain wrapper around the same atomic
-    // submitted-at restoration primitive.
-    let identity = reservation.identity();
-    let mut transaction = pool.begin().await?;
-    set_application_timeouts(&mut transaction).await?;
-    lock_subscription_aggregate(
-        &mut transaction,
-        identity.subscriber_id(),
-        reservation.plan_key(),
-    )
-    .await?;
-    let attempt = lock_expected_reservation_attempt(&mut transaction, reservation).await?;
-    let restored = attempt.status() == PaymentAttemptStatus::Pending
-        && attempt.state().timestamps().submitted_at().is_some();
-    if restored {
-        restore_prepared_attempt_submission(&mut transaction, &attempt).await?;
-    }
-    let result = payment_result_for_reservation_attempt(&mut transaction, reservation).await?;
-    transaction.commit().await?;
-    if restored {
-        tracing::warn!(
-            target: "syrup_rail::gateway_control_plane",
-            attempt_id = %identity.attempt_id().as_uuid(),
-            attempt_kind = attempt.kind().as_str(),
-            required_gateway_account_mode = identity.required_gateway_account_mode().as_str(),
-            "restored admitted payment attempt after pre-submission control-plane failure"
-        );
-    }
-    Ok(OutcomeApplication {
-        payment: result,
-        applied: restored,
-        prepared_attempt_replay: reservation.prepared_attempt_replay(),
     })
 }
 

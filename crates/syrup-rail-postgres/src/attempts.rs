@@ -55,13 +55,13 @@ mod renewal;
 mod shared;
 mod transitions;
 
+pub(crate) use initial::admit_subscription_enrollment_submission_in_transaction;
 pub use initial::{
-    admit_subscription_enrollment_submission_in_transaction,
     preflight_subscription_enrollment_in_transaction,
     reserve_subscription_enrollment_in_transaction,
 };
+pub(crate) use payment_method_replacement::admit_subscription_payment_method_replacement_in_transaction;
 pub use payment_method_replacement::{
-    admit_subscription_payment_method_replacement_in_transaction,
     preflight_subscription_payment_method_replacement_in_transaction,
     reserve_subscription_payment_method_replacement_in_transaction,
 };
@@ -77,17 +77,12 @@ pub use persistence::{
 };
 pub(crate) use recovery::admit_subscription_recovery_submission_with_policy_in_transaction;
 pub use recovery::{
-    admit_subscription_recovery_submission_in_transaction,
     preflight_subscription_recovery_in_transaction, reserve_subscription_recovery_in_transaction,
 };
-pub use renewal::{
-    admit_subscription_renewal_submission_in_transaction,
-    reserve_subscription_renewal_in_transaction,
-};
-pub(crate) use renewal::{
-    admit_subscription_renewal_submission_with_policy_in_transaction,
-    reserve_subscription_renewal_with_policy_in_transaction,
-};
+pub(crate) use renewal::admit_subscription_renewal_submission_with_policy_in_transaction;
+#[allow(deprecated)]
+pub use renewal::reserve_subscription_renewal_in_transaction;
+pub use renewal::reserve_subscription_renewal_with_policy_in_transaction;
 use shared::*;
 pub(crate) use shared::{
     LocalAttemptPolicy, STALE_UNSUBMITTED_RECOVERY_TEXT, STALE_UNSUBMITTED_RENEWAL_TEXT,

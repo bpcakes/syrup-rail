@@ -231,14 +231,21 @@ impl SubscriptionBillingService {
                     return host_charge_payment_result(attempt);
                 }
             };
-        let admitted_stage = HostChargePreSubmissionStage::Reserved {
-            targets,
-            reservation: &reservation,
-            resolution: HostChargeBeforeSubmissionResolution::admitted_not_submitted(),
-        };
-        match self.host_charge_cooldown(&account, admitted_stage).await? {
-            HostChargePreSubmissionOutcome::Ready(()) => {}
-            HostChargePreSubmissionOutcome::Resolved(payment) => return Ok(*payment),
+        if let Some(scope) = self.active_cooldown(&account).await? {
+            let (_, code) = host_charge_cooldown_detail_and_code(&account.provider_key, scope);
+            let payment = abort_admitted_host_charge_for_cooldown(
+                &self.pool,
+                targets,
+                admission,
+                &account.provider_key,
+                scope,
+            )
+            .await?;
+            return if payment.attempt().state().resolution_code() == Some(code) {
+                Err(SubscriptionBillingServiceError::GatewayMutationCooldown { scope })
+            } else {
+                Ok(payment)
+            };
         }
         match submit_admitted_host_charge(
             &self.pool,
@@ -477,23 +484,7 @@ impl SubscriptionBillingService {
         scope: GatewayMutationCooldownScope,
         resolution: HostChargeBeforeSubmissionResolution,
     ) -> Result<HostChargePaymentResult, SubscriptionBillingServiceError> {
-        let provider_name = provider_key.as_str().to_ascii_uppercase();
-        let detail = match scope {
-            GatewayMutationCooldownScope::Account => GatewayDiagnostic::new(&format!(
-                "{provider_name} account mutation cooldown is active."
-            )),
-            GatewayMutationCooldownScope::Provider => GatewayDiagnostic::new(&format!(
-                "{provider_name} system provider cooldown is active."
-            )),
-        };
-        let code = match scope {
-            GatewayMutationCooldownScope::Account => {
-                PaymentResolutionCode::GatewayAccountMutationCooldownBeforeSubmission
-            }
-            GatewayMutationCooldownScope::Provider => {
-                PaymentResolutionCode::GatewayProviderRateLimitedBeforeSubmission
-            }
-        };
+        let (detail, code) = host_charge_cooldown_detail_and_code(provider_key, scope);
         self.resolve_host_charge_cooldown_with_detail(
             targets,
             reservation,

@@ -392,11 +392,22 @@ The high-level service's renewal and recovery final admission reject an
 expired period before provider I/O with `BillingPeriodExpired` and the
 attempt code `subscription_period_expired_before_charge`, which is not dunning
 history. `renew` then retires the expired due period instead of selling it.
-Hosts that compose recovery themselves use
-`admit_subscription_recovery_submission_with_transaction`: it runs final
-admission on the host's own transaction, after the host's same-lock checks,
-commits it, and only then returns one-shot submission authority; any error or
-failed commit rolls everything back and yields none.
+Hosts that compose low-level payment workflows themselves use the top-level
+transaction-consuming `admit_*_with_transaction` functions (such as
+`admit_subscription_recovery_submission_with_transaction` and
+`admit_subscription_renewal_submission_with_transaction`) or explicit-policy
+`reserve_subscription_renewal_with_policy_in_transaction`,
+`admit_subscription_recovery_submission_with_policy`, and
+`admit_subscription_renewal_submission_with_policy`: final admission runs on the
+host's top-level transaction after the host's same-lock checks, commits it, and
+only then returns a `#[must_use]` one-shot `Admitted*` capability; any error,
+nested savepoint, or failed commit rolls everything back and yields none. Check
+`check_gateway_mutation_cooldown` before readiness and after admission, pass
+failed `verify_gateway_account_mode` checks to `resolve_*_readiness_failure`,
+and if a post-admission check aborts before provider I/O, consume the capability
+with `restore_admitted_*_before_submission`,
+`abort_admitted_subscription_renewal_before_submission`, or
+`abort_admitted_*_for_cooldown`.
 
 `retire_expired_subscription_period_in_transaction` (or
 `SubscriptionBillingService::retire_expired_period`) retires one exact obsolete
