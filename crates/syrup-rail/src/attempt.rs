@@ -13,12 +13,14 @@ use crate::{
     SubscriptionOffer, SubscriptionStatus,
 };
 
+pub use disposition::{PaymentAttemptPhase, PaymentAttemptReplayDisposition};
 pub use fingerprint::{PaymentAttemptFingerprint, PaymentAttemptFingerprintError};
 pub use snapshots::{
     BillingContactSnapshot, PaymentAttemptSnapshotError, PaymentAttemptTimestamps,
     PaymentMethodUpdateSnapshot, SubscriptionPaymentStateSnapshot,
 };
 
+mod disposition;
 mod fingerprint;
 mod snapshots;
 
@@ -451,6 +453,19 @@ impl PaymentAttemptState {
     pub const fn timestamps(&self) -> PaymentAttemptTimestamps {
         self.timestamps
     }
+
+    /// Returns the mutually exclusive lifecycle phase of this attempt state.
+    pub const fn phase(&self) -> PaymentAttemptPhase {
+        PaymentAttemptPhase::from_state(self)
+    }
+
+    /// Returns the canonical idempotency replay disposition for this state.
+    pub const fn replay_disposition(&self) -> PaymentAttemptReplayDisposition {
+        PaymentAttemptReplayDisposition::for_status_and_submission(
+            self.status,
+            self.timestamps.submitted_at(),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
@@ -550,6 +565,16 @@ impl PaymentAttempt {
 
     pub const fn status(&self) -> PaymentAttemptStatus {
         self.state.status()
+    }
+
+    /// Returns the mutually exclusive lifecycle phase of this attempt.
+    pub const fn phase(&self) -> PaymentAttemptPhase {
+        self.state.phase()
+    }
+
+    /// Returns the canonical idempotency replay disposition for this attempt.
+    pub const fn replay_disposition(&self) -> PaymentAttemptReplayDisposition {
+        self.state.replay_disposition()
     }
 }
 

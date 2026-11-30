@@ -223,16 +223,10 @@ pub(super) fn compensating_progression(
 }
 
 pub(super) fn is_external_reversal_terminal_attempt(attempt: &PaymentAttempt) -> bool {
-    attempt.status() == PaymentAttemptStatus::Failed
-        && matches!(
-            attempt.state().resolution_code(),
-            Some(
-                PaymentResolutionCode::SubscriptionInitialExternallyRefunded
-                    | PaymentResolutionCode::SubscriptionInitialExternallyVoided
-                    | PaymentResolutionCode::ProcessorChargeExternallyRefunded
-                    | PaymentResolutionCode::ProcessorChargeExternallyVoided
-            )
-        )
+    matches!(
+        attempt.phase(),
+        syrup_rail::PaymentAttemptPhase::ExternallyReversed { .. }
+    )
 }
 
 pub(super) fn initial_charge_progression(

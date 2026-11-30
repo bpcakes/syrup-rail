@@ -122,6 +122,19 @@ The compiled `syrup-rail-postgres` `host_integration` example is the canonical
 composition guide. `SubscriptionBillingServiceError::disposition()` is the
 stable operational classification boundary; callers retain a wildcard because
 the error and disposition enums are non-exhaustive.
+`SubscriptionEnrollmentPaymentResult::decision()` (`SubscriptionPaymentDecision`)
+and `HostChargePaymentResult::decision()` (`HostChargePaymentDecision`) are
+closed and exhaustive: they separate applied/paid outcomes, unsubmitted
+`Prepared` reservations, `ConfirmationPending` outcomes (covering unattached
+approved evidence as well as durable `Unknown`, submitted-pending, and
+non-parked `ReviewRequired` rows), `ParkedApproval` outcomes awaiting external
+refund or void, `StoppedBeforeSubmission`, `Declined`, `ExternallyReversed`,
+and `Failed`. `is_confirmation_pending()` matches `ConfirmationPending`, while
+`has_unattached_approved_evidence()` inspects only the lock-free fallback
+variant. `PaymentAttempt::phase()` (`PaymentAttemptPhase`),
+`PaymentAttempt::replay_disposition()` (`PaymentAttemptReplayDisposition`), and
+`PaymentResolutionCode::category()` (`PaymentResolutionCategory`) expose the
+underlying durable state machine directly.
 `GatewayNotSubmittedError` is deliberately closed and exhaustive instead:
 every new variant is a semver-breaking change that forces persistence adapters
 to classify retry safety, durable resolution, cooldown scope, and host-target

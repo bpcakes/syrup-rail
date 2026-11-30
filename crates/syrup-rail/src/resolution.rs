@@ -1,5 +1,25 @@
 use thiserror::Error;
 
+/// High-level lifecycle category for a canonical [`PaymentResolutionCode`].
+///
+/// Every resolution code belongs to exactly one category so callers can route
+/// pre-submission stops, parked approvals awaiting external refund or void, and
+/// completed external reversals exhaustively without maintaining string or
+/// variant allowlists.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PaymentResolutionCategory {
+    /// The attempt or reservation was deterministically stopped before any
+    /// provider mutation was submitted. No money moved and no external reversal
+    /// is required.
+    StoppedBeforeSubmission,
+    /// A provider-approved outcome could not be applied to current state and
+    /// was parked for external refund or void.
+    ParkedApproval,
+    /// A previously observed provider charge was attested or reconciled as
+    /// externally refunded or voided.
+    ExternallyReversed,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PaymentResolutionCode {
     SubscriptionInitialCurrentSubscriptionConflict,
@@ -160,6 +180,42 @@ impl PaymentResolutionCode {
             Self::SubscriptionApprovedPeriodExpired => "subscription_approved_period_expired",
         }
     }
+
+    /// Returns the closed lifecycle category for this resolution code.
+    pub const fn category(self) -> PaymentResolutionCategory {
+        match self {
+            Self::SubscriptionInitialPreparedAttemptExpired
+            | Self::SubscriptionRenewalRetryStateChangedBeforeCharge
+            | Self::GatewayLiveReadinessFailedBeforeSubmission
+            | Self::GatewayTestReadinessFailedBeforeSubmission
+            | Self::GatewayMalformedBeforeSubmission
+            | Self::GatewayRequestRejectedBeforeSubmission
+            | Self::GatewayConfigurationBeforeSubmission
+            | Self::GatewayUnavailableBeforeSubmission
+            | Self::GatewayProviderRateLimitedBeforeSubmission
+            | Self::GatewayAccountRateLimitedBeforeSubmission
+            | Self::GatewayAccountMutationCooldownBeforeSubmission
+            | Self::SubscriptionPeriodExpiredBeforeCharge => {
+                PaymentResolutionCategory::StoppedBeforeSubmission
+            }
+            Self::SubscriptionInitialCurrentSubscriptionConflict
+            | Self::SubscriptionInitialCurrentGrantConflict
+            | Self::HostChargeApprovedStaleState
+            | Self::SubscriptionApprovedRenewalStaleState
+            | Self::SubscriptionApprovedRecoveryStaleState
+            | Self::SubscriptionApprovedRecoveryInactiveReplacementMethod
+            | Self::SubscriptionApprovedPaymentMethodUpdateSubscriptionIneligible
+            | Self::SubscriptionApprovedPaymentMethodUpdateStaleState
+            | Self::SubscriptionApprovedPaymentMethodUpdateInactiveReplacementMethod
+            | Self::SubscriptionApprovedPeriodExpired => PaymentResolutionCategory::ParkedApproval,
+            Self::SubscriptionInitialExternallyRefunded
+            | Self::SubscriptionInitialExternallyVoided
+            | Self::ProcessorChargeExternallyRefunded
+            | Self::ProcessorChargeExternallyVoided => {
+                PaymentResolutionCategory::ExternallyReversed
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
@@ -307,6 +363,37 @@ mod tests {
         );
         for code in pacing {
             assert!(PaymentResolutionCode::RENEWAL_INFRASTRUCTURE_RETRY_CODES.contains(code));
+        }
+    }
+
+    #[test]
+    fn resolution_categories_partition_all_twenty_six_codes_exhaustively() {
+        let stopped = PaymentResolutionCode::ALL
+            .iter()
+            .filter(|code| code.category() == PaymentResolutionCategory::StoppedBeforeSubmission)
+            .count();
+        let parked = PaymentResolutionCode::ALL
+            .iter()
+            .filter(|code| code.category() == PaymentResolutionCategory::ParkedApproval)
+            .count();
+        let reversed = PaymentResolutionCode::ALL
+            .iter()
+            .filter(|code| code.category() == PaymentResolutionCategory::ExternallyReversed)
+            .count();
+
+        assert_eq!(stopped, 12);
+        assert_eq!(parked, 10);
+        assert_eq!(reversed, 4);
+        assert_eq!(
+            stopped + parked + reversed,
+            PaymentResolutionCode::ALL.len()
+        );
+
+        for code in PaymentResolutionCode::RENEWAL_INFRASTRUCTURE_RETRY_CODES {
+            assert_eq!(
+                code.category(),
+                PaymentResolutionCategory::StoppedBeforeSubmission
+            );
         }
     }
 }
