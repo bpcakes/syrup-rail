@@ -1,49 +1,5 @@
 use super::*;
 
-/// Value-redacted failure returned by the host's reversal target store.
-#[derive(Debug)]
-pub struct ExternalReversalHostStoreError {
-    source: RedactedHostErrorSource,
-}
-
-impl ExternalReversalHostStoreError {
-    /// Wraps a host error without exposing its value through ordinary error
-    /// formatting or the standard error-source chain.
-    pub fn new(source: impl Error + Send + Sync + 'static) -> Self {
-        Self {
-            source: RedactedHostErrorSource::new(source),
-        }
-    }
-
-    /// Returns the host error for explicit application-level inspection.
-    pub fn into_source(self) -> BoxError {
-        self.source.into_inner()
-    }
-}
-
-impl fmt::Display for ExternalReversalHostStoreError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("external reversal host target transition failed")
-    }
-}
-
-impl Error for ExternalReversalHostStoreError {}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ExternalReversalHostTransitionOutcome {
-    Changed,
-    Unchanged,
-}
-
-#[async_trait]
-pub trait ExternalReversalHostStore: Send + Sync {
-    async fn release(
-        &self,
-        connection: &mut PgConnection,
-        release: ExternalReversalHostChargeRelease,
-    ) -> Result<ExternalReversalHostTransitionOutcome, ExternalReversalHostStoreError>;
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExternalReversalAttestationOutcome {
     Attested {
@@ -53,6 +9,10 @@ pub enum ExternalReversalAttestationOutcome {
     Replayed {
         attempt: PaymentAttempt,
         attestation: ExternalReversalAttestation,
+    },
+    HostTargetTransitionSkipped {
+        attempt: PaymentAttempt,
+        target_outcome: HostChargeTargetTransitionOutcome,
     },
     NotFound,
     Ineligible,
@@ -72,7 +32,7 @@ pub(super) struct ChargeLocator {
 
 pub async fn attest_external_reversal(
     pool: &PgPool,
-    host: &dyn ExternalReversalHostStore,
+    host_charge_targets: &dyn HostChargeTargetStore,
     processor_charge_id: ProcessorChargeId,
     actor_id: ActorId,
     kind: ExternalReversalKind,
@@ -82,12 +42,24 @@ pub async fn attest_external_reversal(
     let mut transaction = pool.begin().await?;
     set_enrollment_timeouts(&mut transaction).await?;
     let Some(locator) = charge_locator(&mut transaction, processor_charge_id).await? else {
-        transaction.commit().await?;
+        transaction.rollback().await?;
         return Ok(ExternalReversalAttestationOutcome::NotFound);
     };
     if let Some(plan_key) = &locator.plan_key {
         lock_subscription_aggregate(&mut transaction, locator.subscriber_id, plan_key).await?;
+    } else if let Some(target_id) = locator.host_target_id {
+        host_charge_targets
+            .lock_target(
+                &mut transaction,
+                HostChargeTargetLock::new(
+                    locator.billing_scope_id,
+                    locator.subscriber_id,
+                    target_id,
+                ),
+            )
+            .await?;
     }
+
     let Some(attempt) = lock_payment_attempt_by_id_on_connection(
         &mut transaction,
         locator.billing_scope_id,
@@ -101,7 +73,7 @@ pub async fn attest_external_reversal(
         }
     })?
     else {
-        transaction.commit().await?;
+        transaction.rollback().await?;
         return Ok(ExternalReversalAttestationOutcome::NotFound);
     };
     let Some(charge) = lock_processor_charge(&mut transaction, processor_charge_id).await? else {
@@ -124,27 +96,43 @@ pub async fn attest_external_reversal(
             && existing.gateway_transaction_id() == expected_transaction_id
             && charge.progression() == ProcessorChargeProgression::ExternallyReversed
             && attestation_matches_source(&existing, &attempt, &charge);
-        if matches && can_release_host_target(&attempt, &charge) {
-            release_host_target(host, &mut transaction, &attempt).await?;
+        if !matches {
+            transaction.rollback().await?;
+            return Ok(ExternalReversalAttestationOutcome::ReplayConflict);
+        }
+        if can_release_host_target(&attempt, &charge)
+            && let Some(target_outcome) = apply_external_reversal_target_release(
+                host_charge_targets,
+                &mut transaction,
+                &attempt,
+                kind,
+                existing.attested_at(),
+            )
+            .await?
+        {
+            transaction.rollback().await?;
+            return Ok(
+                ExternalReversalAttestationOutcome::HostTargetTransitionSkipped {
+                    attempt,
+                    target_outcome,
+                },
+            );
         }
         transaction.commit().await?;
-        return Ok(if matches {
-            ExternalReversalAttestationOutcome::Replayed {
-                attempt,
-                attestation: existing,
-            }
-        } else {
-            ExternalReversalAttestationOutcome::ReplayConflict
+        return Ok(ExternalReversalAttestationOutcome::Replayed {
+            attempt,
+            attestation: existing,
         });
     }
 
     if !processor_charge_can_attest_external_reversal(&charge)
         || charge.evidence().transaction_id() != Some(expected_transaction_id)
     {
-        transaction.commit().await?;
+        transaction.rollback().await?;
         return Ok(ExternalReversalAttestationOutcome::Ineligible);
     }
 
+    let should_release_target = can_release_host_target(&attempt, &charge);
     let prior = expected_prior_resolution_code(&attempt, &charge).to_owned();
     let final_code = expected_final_resolution_code(attempt.kind(), kind);
     let attested_at: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
@@ -202,15 +190,30 @@ pub async fn attest_external_reversal(
             ));
         }
     }
-    if can_release_host_target(&attempt, &charge) {
-        release_host_target(host, &mut transaction, &attempt).await?;
-    }
-    let attempt = load_attempt(
+    let updated_attempt = load_attempt(
         &mut transaction,
         locator.billing_scope_id,
         locator.attempt_id,
     )
     .await?;
+    if should_release_target
+        && let Some(target_outcome) = apply_external_reversal_target_release(
+            host_charge_targets,
+            &mut transaction,
+            &updated_attempt,
+            kind,
+            attested_at,
+        )
+        .await?
+    {
+        transaction.rollback().await?;
+        return Ok(
+            ExternalReversalAttestationOutcome::HostTargetTransitionSkipped {
+                attempt,
+                target_outcome,
+            },
+        );
+    }
     let attestation = attestation_by_charge(&mut transaction, processor_charge_id.into_uuid())
         .await?
         .ok_or(OperatorReviewError::InvalidState(
@@ -218,7 +221,7 @@ pub async fn attest_external_reversal(
         ))?;
     transaction.commit().await?;
     Ok(ExternalReversalAttestationOutcome::Attested {
-        attempt,
+        attempt: updated_attempt,
         attestation,
     })
 }
@@ -399,26 +402,55 @@ fn can_release_host_target(attempt: &PaymentAttempt, charge: &ProcessorCharge) -
         ) || (charge.role() == ProcessorChargeRole::Primary && !attempt.status().is_terminal()))
 }
 
-async fn release_host_target(
-    host: &dyn ExternalReversalHostStore,
+async fn apply_external_reversal_target_release(
+    host_charge_targets: &dyn HostChargeTargetStore,
     transaction: &mut Transaction<'_, Postgres>,
     attempt: &PaymentAttempt,
-) -> Result<(), OperatorReviewError> {
+    kind: ExternalReversalKind,
+    effective_at: DateTime<Utc>,
+) -> Result<Option<HostChargeTargetTransitionOutcome>, OperatorReviewError> {
     let target_id = attempt.request().target().host_charge_target_id().ok_or(
         OperatorReviewError::InvalidState("host charge is missing exact target"),
     )?;
     let identity = attempt.identity();
-    let _ = host
-        .release(
+    let target_outcome = host_charge_targets
+        .apply_transition(
             &mut *transaction,
-            ExternalReversalHostChargeRelease::new(
+            HostChargeTargetTransition::new(
                 identity.billing_scope_id(),
                 identity.subscriber_id(),
+                identity.attempt_id(),
                 target_id,
+                HostChargeTargetTransitionKind::ReleasedAfterExternalReversal {
+                    kind: kind.payment_reversal_kind(),
+                },
+                effective_at,
             ),
         )
         .await?;
-    Ok(())
+    match target_outcome {
+        HostChargeTargetTransitionOutcome::Applied
+        | HostChargeTargetTransitionOutcome::ExactReplay
+        | HostChargeTargetTransitionOutcome::StaleTarget
+        | HostChargeTargetTransitionOutcome::Unchanged {
+            reason: HostChargeTargetNoChange::ReleaseUnsafe,
+        } => Ok(None),
+        HostChargeTargetTransitionOutcome::Unchanged {
+            reason: HostChargeTargetNoChange::Missing | HostChargeTargetNoChange::InapplicableState,
+        } => {
+            tracing::warn!(
+                target: "syrup_rail::host_charge_target",
+                billing_scope_id = %identity.billing_scope_id().as_uuid(),
+                subscriber_id = %identity.subscriber_id().as_uuid(),
+                attempt_id = %identity.attempt_id().as_uuid(),
+                target_id = %target_id.as_uuid(),
+                boundary = "external_reversal_attestation",
+                ?target_outcome,
+                "host target refused external-reversal release; leaving charge attestation unapplied"
+            );
+            Ok(Some(target_outcome))
+        }
+    }
 }
 
 async fn load_attempt(

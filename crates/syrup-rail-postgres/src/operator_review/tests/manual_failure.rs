@@ -35,7 +35,7 @@ async fn manual_failure_uses_the_paid_trial_subscription_dunning_policy()
         let outcome = fail_review_required_attempt(
             &database.pool,
             &coordinator,
-            &ExactManualFailureHost,
+            &UnconfiguredHostChargeTargetStore,
             PaymentAttemptId::new(attempt_id),
         )
         .await?;
@@ -123,7 +123,7 @@ async fn manual_failure_of_preserved_active_recovery_does_not_consume_dunning()
             let outcome = fail_review_required_attempt(
                 &database.pool,
                 &coordinator,
-                &ExactManualFailureHost,
+                &UnconfiguredHostChargeTargetStore,
                 PaymentAttemptId::new(attempt_id),
             )
             .await?;
@@ -160,6 +160,7 @@ async fn manual_failure_is_policy_safe_atomic_eventful_and_host_exact() -> Resul
                 id uuid PRIMARY KEY,
                 billing_scope_id uuid NOT NULL,
                 subscriber_id uuid NOT NULL,
+                attempt_id uuid NOT NULL,
                 status text NOT NULL
             )
             "#,
@@ -172,7 +173,7 @@ async fn manual_failure_is_policy_safe_atomic_eventful_and_host_exact() -> Resul
         events: Arc::clone(&events),
         fail_event: false,
     };
-    let host = ExactManualFailureHost;
+    let host = ExactManualFailureHost::default();
 
     let subscriber_id = Uuid::now_v7();
     let (subscription_id, renewal_attempt_id) =
@@ -292,14 +293,16 @@ async fn manual_failure_is_policy_safe_atomic_eventful_and_host_exact() -> Resul
     // A random UUID can contain a PAN-shaped digit run. Pin one so this fixture
     // must use the generated-order grammar below.
     let host_attempt_id = Uuid::parse_str("41111111-1111-1111-1111-111111111111")?;
+    let wrong_owner_attempt_id = Uuid::now_v7();
     sqlx::query(
-            "INSERT INTO manual_failure_host_targets (id, billing_scope_id, subscriber_id, status) VALUES ($1, $2, $3, 'pending')",
-        )
-        .bind(host_target_id)
-        .bind(account.billing_scope_id)
-        .bind(host_subscriber_id)
-        .execute(&database.pool)
-        .await?;
+        "INSERT INTO manual_failure_host_targets (id, billing_scope_id, subscriber_id, attempt_id, status) VALUES ($1, $2, $3, $4, 'pending')",
+    )
+    .bind(host_target_id)
+    .bind(account.billing_scope_id)
+    .bind(host_subscriber_id)
+    .bind(wrong_owner_attempt_id)
+    .execute(&database.pool)
+    .await?;
     sqlx::query(
         r#"
             INSERT INTO billing_payment_attempts (
@@ -326,6 +329,30 @@ async fn manual_failure_is_policy_safe_atomic_eventful_and_host_exact() -> Resul
     .bind(format!("host-order-{}", host_attempt_id.simple()))
     .execute(&database.pool)
     .await?;
+    // Stale `attempt_id` on the target refuses manual failure and rolls back
+    // the canonical attempt update rather than silently marking the attempt failed.
+    assert!(matches!(
+        fail_review_required_attempt(
+            &database.pool,
+            &coordinator,
+            &host,
+            PaymentAttemptId::new(host_attempt_id),
+        )
+        .await?,
+        ManualAttemptFailureOutcome::KeptOpen(_)
+    ));
+    let kept_open_status: String =
+        sqlx::query_scalar("SELECT status FROM billing_payment_attempts WHERE id = $1")
+            .bind(host_attempt_id)
+            .fetch_one(&database.pool)
+            .await?;
+    assert_eq!(kept_open_status, "review_required");
+
+    sqlx::query("UPDATE manual_failure_host_targets SET attempt_id = $2 WHERE id = $1")
+        .bind(host_target_id)
+        .bind(host_attempt_id)
+        .execute(&database.pool)
+        .await?;
     assert!(matches!(
         fail_review_required_attempt(
             &database.pool,
@@ -337,15 +364,17 @@ async fn manual_failure_is_policy_safe_atomic_eventful_and_host_exact() -> Resul
         ManualAttemptFailureOutcome::Failed(_)
     ));
     let host_state: (String, String) = sqlx::query_as(
-            "SELECT attempts.status, targets.status FROM billing_payment_attempts attempts INNER JOIN manual_failure_host_targets targets ON targets.id = attempts.host_charge_target_id WHERE attempts.id = $1",
-        )
-        .bind(host_attempt_id)
-        .fetch_one(&database.pool)
-        .await?;
+        "SELECT attempts.status, targets.status FROM billing_payment_attempts attempts INNER JOIN manual_failure_host_targets targets ON targets.id = attempts.host_charge_target_id WHERE attempts.id = $1",
+    )
+    .bind(host_attempt_id)
+    .fetch_one(&database.pool)
+    .await?;
     assert_eq!(
         host_state,
-        ("failed".to_owned(), "payment_failed".to_owned())
+        ("failed".to_owned(), "released_before_submission".to_owned())
     );
+    assert_eq!(host.locks.load(Ordering::SeqCst), 2);
+    assert_eq!(host.transitions.load(Ordering::SeqCst), 2);
     Ok(())
 }
 
@@ -370,7 +399,7 @@ async fn manual_failure_preserves_the_attempts_avs_result() -> Result<(), Box<dy
         let outcome = fail_review_required_attempt(
             &database.pool,
             &coordinator,
-            &ExactManualFailureHost,
+            &UnconfiguredHostChargeTargetStore,
             PaymentAttemptId::new(attempt_id),
         )
         .await?;

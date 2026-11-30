@@ -4,8 +4,8 @@ use syrup_rail::{
     BillingScopeId, CumulativeRefundCents, GatewayLifecycleAccount, GatewayLifecycleCursorKey,
     GatewayLifecycleEvidence, GatewayLifecycleQuarantine, GatewayLifecycleQuarantineReason,
     GatewayLifecycleState, GatewayOrderId, GatewayTransactionId, GatewayTransactionReport,
-    HostChargeTargetId, HostChargeTargetTransition, HostChargeTargetTransitionKind,
-    PaymentAttemptId, PaymentAttemptKind, SubscriberId,
+    HostChargeTargetId, HostChargeTargetLock, HostChargeTargetTransition,
+    HostChargeTargetTransitionKind, PaymentAttemptId, PaymentAttemptKind, SubscriberId,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -376,13 +376,42 @@ async fn apply_or_stage_evidence(
     let mut transaction = pool.begin().await?;
     set_timeouts(&mut transaction).await?;
     ensure_account(&mut transaction, account).await?;
-    let mut candidates = attempt_candidates(&mut transaction, account, &evidence).await?;
+    let prelocked_target = if evidence.state.full_reversal_kind().is_some() {
+        let unlocked =
+            attempt_candidates(&mut transaction, account, &evidence, CandidateLookup::Read).await?;
+        if let Some(selected_index) = select_attempt_candidate_index(&unlocked) {
+            let selected = &unlocked[selected_index];
+            if selected.kind == PaymentAttemptKind::HostCharge {
+                let target_id = selected.host_charge_target_id.ok_or(
+                    GatewayLifecycleReconciliationError::InvalidState(INVALID_STORED_STATE),
+                )?;
+                let lock = HostChargeTargetLock::new(
+                    selected.billing_scope_id,
+                    selected.subscriber_id,
+                    target_id,
+                );
+                host_charge_targets
+                    .lock_target(&mut transaction, lock)
+                    .await?;
+                Some((selected.id, lock))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mut candidates = attempt_candidates(
+        &mut transaction,
+        account,
+        &evidence,
+        CandidateLookup::LockForUpdate,
+    )
+    .await?;
     let candidate_count = candidates.len();
-    let selected_index = candidates
-        .iter()
-        .position(|candidate| candidate.matched_transaction_id)
-        .or_else(|| (candidate_count == 1 && candidates[0].matched_order_id).then_some(0));
-    let Some(selected_index) = selected_index else {
+    let Some(selected_index) = select_attempt_candidate_index(&candidates) else {
         let newly_staged = if pending_id.is_none() {
             stage_evidence(&mut transaction, account, &evidence).await?
         } else {
@@ -399,6 +428,23 @@ async fn apply_or_stage_evidence(
         });
     };
     let candidate = candidates.swap_remove(selected_index);
+    if evidence.state.full_reversal_kind().is_some()
+        && candidate.kind == PaymentAttemptKind::HostCharge
+    {
+        let target_id = candidate.host_charge_target_id.ok_or(
+            GatewayLifecycleReconciliationError::InvalidState(INVALID_STORED_STATE),
+        )?;
+        let expected_lock = HostChargeTargetLock::new(
+            candidate.billing_scope_id,
+            candidate.subscriber_id,
+            target_id,
+        );
+        if prelocked_target != Some((candidate.id, expected_lock)) {
+            return Err(GatewayLifecycleReconciliationError::InvalidState(
+                INVALID_STORED_STATE,
+            ));
+        }
+    }
     let transition = lifecycle_transition(
         &candidate.current_state,
         candidate.current_refunded_amount_cents,
@@ -552,12 +598,30 @@ async fn apply_or_stage_evidence(
     })
 }
 
+#[derive(Clone, Copy)]
+enum CandidateLookup {
+    Read,
+    LockForUpdate,
+}
+
+fn select_attempt_candidate_index(candidates: &[AttemptCandidate]) -> Option<usize> {
+    candidates
+        .iter()
+        .position(|candidate| candidate.matched_transaction_id)
+        .or_else(|| (candidates.len() == 1 && candidates[0].matched_order_id).then_some(0))
+}
+
 async fn attempt_candidates(
     transaction: &mut Transaction<'_, Postgres>,
     account: &GatewayLifecycleAccount,
     evidence: &StoredEvidence,
+    lookup: CandidateLookup,
 ) -> Result<Vec<AttemptCandidate>, GatewayLifecycleReconciliationError> {
-    let rows = sqlx::query(
+    let lock_clause = match lookup {
+        CandidateLookup::Read => "",
+        CandidateLookup::LockForUpdate => "FOR UPDATE OF attempts",
+    };
+    let query = format!(
         r#"
         SELECT attempts.id,
             attempts.billing_scope_id,
@@ -607,15 +671,17 @@ async fn attempt_candidates(
                 )
             )
         ORDER BY attempts.created_at, attempts.id
-        FOR UPDATE OF attempts
-        "#,
-    )
-    .bind(evidence.transaction_id.as_deref())
-    .bind(evidence.order_id.as_deref())
-    .bind(account.billing_scope_id().as_uuid())
-    .bind(account.gateway_account_id().as_uuid())
-    .fetch_all(&mut **transaction)
-    .await?;
+        {lock_clause}
+        "#
+    );
+    // Only crate-owned SQL fragments are interpolated; values remain bound below.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(query))
+        .bind(evidence.transaction_id.as_deref())
+        .bind(evidence.order_id.as_deref())
+        .bind(account.billing_scope_id().as_uuid())
+        .bind(account.gateway_account_id().as_uuid())
+        .fetch_all(&mut **transaction)
+        .await?;
     rows.into_iter()
         .map(|row| {
             let current_refunded_amount_cents = row.try_get("refunded_amount_cents")?;
@@ -1114,466 +1180,4 @@ fn latest_time(left: Option<DateTime<Utc>>, right: Option<DateTime<Utc>>) -> Opt
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{
-        error::Error,
-        sync::atomic::{AtomicU64, Ordering},
-    };
-
-    use super::*;
-    use crate::test_support::{TestDatabase, create_gateway_account};
-    use async_trait::async_trait;
-    use sqlx::PgConnection;
-    use syrup_rail::{
-        GatewayAccountId, GatewayDiagnostic, GatewayProviderKey, GatewayReferenceValueError,
-        HostChargeTargetNoChange, HostChargeTargetTransitionOutcome,
-    };
-
-    #[derive(Default)]
-    struct ExactHostTargets {
-        calls: AtomicU64,
-    }
-
-    #[async_trait]
-    impl HostChargeTargetStore for ExactHostTargets {
-        async fn preflight_target(
-            &self,
-            _connection: &mut PgConnection,
-            _reservation: &crate::HostChargeTargetReservation,
-        ) -> Result<crate::HostChargeReservationDecision, crate::HostChargeTargetError> {
-            Ok(crate::HostChargeReservationDecision::Rejected {
-                reason: syrup_rail::HostChargeTargetRejection::TargetUnavailable,
-            })
-        }
-
-        async fn reserve_target(
-            &self,
-            _connection: &mut PgConnection,
-            _reservation: &crate::HostChargeTargetReservation,
-        ) -> Result<crate::HostChargeReservationDecision, crate::HostChargeTargetError> {
-            Ok(crate::HostChargeReservationDecision::Rejected {
-                reason: syrup_rail::HostChargeTargetRejection::TargetUnavailable,
-            })
-        }
-
-        async fn ensure_submission_admitted(
-            &self,
-            _connection: &mut PgConnection,
-            _admission: &crate::HostChargeSubmissionAdmission,
-        ) -> Result<crate::HostChargeSubmissionDecision, crate::HostChargeTargetError> {
-            Ok(crate::HostChargeSubmissionDecision::Rejected {
-                reason: syrup_rail::HostChargeTargetRejection::TargetUnavailable,
-            })
-        }
-
-        async fn apply_transition(
-            &self,
-            connection: &mut PgConnection,
-            transition: HostChargeTargetTransition,
-        ) -> Result<HostChargeTargetTransitionOutcome, crate::HostChargeTargetError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let kind = match transition.kind() {
-                HostChargeTargetTransitionKind::Reversed { kind } => match kind {
-                    syrup_rail::PaymentReversalKind::Refunded => "refunded",
-                    syrup_rail::PaymentReversalKind::Voided => "voided",
-                    syrup_rail::PaymentReversalKind::Chargeback => "chargeback",
-                },
-                _ => {
-                    return Ok(HostChargeTargetTransitionOutcome::Unchanged {
-                        reason: HostChargeTargetNoChange::InapplicableState,
-                    });
-                }
-            };
-            let result = sqlx::query(
-                r#"
-                UPDATE host_charge_targets
-                SET status = 'reversed',
-                    reversal_kind = $4,
-                    reversed_at = $5
-                WHERE id = $1
-                    AND billing_scope_id = $2
-                    AND subscriber_id = $3
-                    AND status = 'paid'
-                "#,
-            )
-            .bind(transition.target_id().as_uuid())
-            .bind(transition.billing_scope_id().as_uuid())
-            .bind(transition.subscriber_id().as_uuid())
-            .bind(kind)
-            .bind(transition.effective_at())
-            .execute(connection)
-            .await
-            .map_err(crate::HostChargeTargetError::new)?;
-            Ok(if result.rows_affected() == 1 {
-                HostChargeTargetTransitionOutcome::Applied
-            } else {
-                HostChargeTargetTransitionOutcome::Unchanged {
-                    reason: HostChargeTargetNoChange::InapplicableState,
-                }
-            })
-        }
-    }
-
-    fn lifecycle_account(
-        fixture: crate::test_support::GatewayAccountFixture,
-        provider: &str,
-    ) -> GatewayLifecycleAccount {
-        GatewayLifecycleAccount::new(
-            BillingScopeId::new(fixture.billing_scope_id),
-            GatewayAccountId::new(fixture.gateway_account_id),
-            GatewayProviderKey::new(provider).unwrap(),
-        )
-    }
-
-    fn evidence(
-        transaction_id: &str,
-        state: GatewayLifecycleState,
-        effective_at: DateTime<Utc>,
-    ) -> Result<GatewayTransactionReport, GatewayReferenceValueError> {
-        Ok(GatewayTransactionReport::Evidence(
-            GatewayLifecycleEvidence::new(
-                Some(GatewayTransactionId::new(transaction_id)?),
-                None,
-                state,
-                Some(GatewayDiagnostic::new("condition")),
-                Some(GatewayDiagnostic::new("diagnostic action")),
-                Some(effective_at),
-            )
-            .unwrap(),
-        ))
-    }
-
-    async fn insert_host_attempt(
-        pool: &PgPool,
-        fixture: crate::test_support::GatewayAccountFixture,
-        subscriber_id: Uuid,
-        target_id: Uuid,
-        transaction_id: &str,
-        amount_cents: i32,
-        resolved_at: DateTime<Utc>,
-    ) -> Result<Uuid, sqlx::Error> {
-        let attempt_id = Uuid::now_v7();
-        sqlx::query(
-            r#"
-            INSERT INTO billing_payment_attempts (
-                required_gateway_account_mode,
-                id,
-                billing_scope_id,
-                subscriber_id,
-                host_charge_target_id,
-                attempt_kind,
-                status,
-                idempotency_key,
-                request_fingerprint,
-                amount_cents,
-                gateway_account_id,
-                gateway_configuration_id,
-                gateway_order_id,
-                gateway_transaction_id,
-                submitted_at,
-                resolved_at
-            ) VALUES (
-                'live',
-                $1, $2, $3, $4, 'host_charge', 'approved', $5, $6, $7,
-                $8, $9, $10, $11, $12, $12
-            )
-            "#,
-        )
-        .bind(attempt_id)
-        .bind(fixture.billing_scope_id)
-        .bind(subscriber_id)
-        .bind(target_id)
-        .bind(format!("idempotency-{attempt_id}"))
-        .bind(format!("fingerprint-{attempt_id}"))
-        .bind(amount_cents)
-        .bind(fixture.gateway_account_id)
-        .bind(fixture.gateway_configuration_id)
-        .bind(format!("order-{attempt_id}"))
-        .bind(transaction_id)
-        .bind(resolved_at)
-        .execute(pool)
-        .await?;
-        Ok(attempt_id)
-    }
-
-    #[tokio::test]
-    async fn report_lifecycle_is_crash_safe_monotonic_and_exact_targeted()
-    -> Result<(), Box<dyn Error>> {
-        let database = TestDatabase::start("rail_lifecycle").await?;
-        let fixture = create_gateway_account(&database.pool, "nmi").await?;
-        let account = lifecycle_account(fixture, "nmi");
-        let host_targets = ExactHostTargets::default();
-        sqlx::query(
-            r#"
-            CREATE TABLE host_charge_targets (
-                id uuid PRIMARY KEY,
-                billing_scope_id uuid NOT NULL,
-                subscriber_id uuid NOT NULL,
-                status text NOT NULL,
-                reversal_kind text,
-                paid_at timestamptz,
-                reversed_at timestamptz
-            )
-            "#,
-        )
-        .execute(&database.pool)
-        .await?;
-
-        let staged_at = Utc::now() - chrono::Duration::minutes(3);
-        let staged = reconcile_gateway_transaction_reports(
-            &database.pool,
-            &host_targets,
-            &account,
-            vec![evidence(
-                "txn-late",
-                GatewayLifecycleState::Settled {
-                    cumulative_refunded_cents: Some(CumulativeRefundCents::new(125)?),
-                },
-                staged_at,
-            )?],
-        )
-        .await?;
-        assert_eq!(staged.staged(), 1);
-        let pending_state: (String, Option<i32>, String) = sqlx::query_as(
-            r#"
-            SELECT gateway_lifecycle_status, refunded_amount_cents,
-                gateway_lifecycle_action
-            FROM billing_gateway_lifecycle_pending_updates
-            WHERE gateway_account_id = $1
-            "#,
-        )
-        .bind(fixture.gateway_account_id)
-        .fetch_one(&database.pool)
-        .await?;
-        assert_eq!(
-            pending_state,
-            (
-                "settled".to_owned(),
-                Some(125),
-                "diagnostic action".to_owned()
-            )
-        );
-
-        let late_subscriber = Uuid::now_v7();
-        let late_target = Uuid::now_v7();
-        insert_host_attempt(
-            &database.pool,
-            fixture,
-            late_subscriber,
-            late_target,
-            "txn-late",
-            1_000,
-            staged_at - chrono::Duration::minutes(1),
-        )
-        .await?;
-        let applied =
-            apply_staged_gateway_lifecycle_evidence(&database.pool, &host_targets, &account)
-                .await?;
-        assert_eq!(applied.applied(), 1);
-        let stored: (String, i32, String) = sqlx::query_as(
-            r#"
-            SELECT gateway_lifecycle_status, refunded_amount_cents,
-                gateway_lifecycle_action
-            FROM billing_payment_attempts
-            WHERE gateway_transaction_id = 'txn-late'
-            "#,
-        )
-        .fetch_one(&database.pool)
-        .await?;
-        assert_eq!(
-            stored,
-            ("settled".to_owned(), 125, "diagnostic action".to_owned())
-        );
-        assert_eq!(host_targets.calls.load(Ordering::SeqCst), 0);
-
-        let subscriber_id = Uuid::now_v7();
-        let target_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO host_charge_targets (id, billing_scope_id, subscriber_id, status) VALUES ($1, $2, $3, 'paid')",
-        )
-        .bind(target_id)
-        .bind(fixture.billing_scope_id)
-        .bind(subscriber_id)
-        .execute(&database.pool)
-        .await?;
-        insert_host_attempt(
-            &database.pool,
-            fixture,
-            subscriber_id,
-            target_id,
-            "txn-refund",
-            2_500,
-            staged_at,
-        )
-        .await?;
-        let refunded_at = Utc::now();
-        let report = evidence(
-            "txn-refund",
-            GatewayLifecycleState::Refunded {
-                cumulative_refunded_cents: CumulativeRefundCents::new(2_500)?,
-            },
-            refunded_at,
-        )?;
-        let first = reconcile_gateway_transaction_reports(
-            &database.pool,
-            &host_targets,
-            &account,
-            vec![report.clone()],
-        )
-        .await?;
-        let replay = reconcile_gateway_transaction_reports(
-            &database.pool,
-            &host_targets,
-            &account,
-            vec![report],
-        )
-        .await?;
-        assert_eq!(first.applied(), 1);
-        assert_eq!(replay.applied(), 0);
-        assert_eq!(host_targets.calls.load(Ordering::SeqCst), 1);
-        let target: (String, String, DateTime<Utc>) = sqlx::query_as(
-            "SELECT status, reversal_kind, reversed_at FROM host_charge_targets WHERE id = $1",
-        )
-        .bind(target_id)
-        .fetch_one(&database.pool)
-        .await?;
-        assert_eq!(target.0, "reversed");
-        assert_eq!(target.1, "refunded");
-        assert_eq!(target.2, postgres_timestamp_precision(refunded_at));
-
-        let refused_subscriber_id = Uuid::now_v7();
-        let refused_target_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO host_charge_targets (id, billing_scope_id, subscriber_id, status) VALUES ($1, $2, $3, 'pending')",
-        )
-        .bind(refused_target_id)
-        .bind(fixture.billing_scope_id)
-        .bind(refused_subscriber_id)
-        .execute(&database.pool)
-        .await?;
-        insert_host_attempt(
-            &database.pool,
-            fixture,
-            refused_subscriber_id,
-            refused_target_id,
-            "txn-refund-refused",
-            800,
-            staged_at,
-        )
-        .await?;
-        let refused_attempt_before: (Option<String>, Option<i32>) = sqlx::query_as(
-            "SELECT gateway_lifecycle_status, refunded_amount_cents FROM billing_payment_attempts WHERE gateway_transaction_id = 'txn-refund-refused'",
-        )
-        .fetch_one(&database.pool)
-        .await?;
-        let following_subscriber_id = Uuid::now_v7();
-        let following_target_id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO host_charge_targets (id, billing_scope_id, subscriber_id, status) VALUES ($1, $2, $3, 'paid')",
-        )
-        .bind(following_target_id)
-        .bind(fixture.billing_scope_id)
-        .bind(following_subscriber_id)
-        .execute(&database.pool)
-        .await?;
-        insert_host_attempt(
-            &database.pool,
-            fixture,
-            following_subscriber_id,
-            following_target_id,
-            "txn-refund-following",
-            900,
-            staged_at,
-        )
-        .await?;
-        let refused_evidence = evidence(
-            "txn-refund-refused",
-            GatewayLifecycleState::Refunded {
-                cumulative_refunded_cents: CumulativeRefundCents::new(800)?,
-            },
-            Utc::now(),
-        )?;
-        let summary = reconcile_gateway_transaction_reports(
-            &database.pool,
-            &host_targets,
-            &account,
-            vec![
-                refused_evidence.clone(),
-                evidence(
-                    "txn-refund-following",
-                    GatewayLifecycleState::Refunded {
-                        cumulative_refunded_cents: CumulativeRefundCents::new(900)?,
-                    },
-                    Utc::now(),
-                )?,
-            ],
-        )
-        .await?;
-        assert_eq!(summary.skipped(), 1);
-        assert_eq!(summary.staged(), 1);
-        assert_eq!(summary.applied(), 1);
-        let redelivery = reconcile_gateway_transaction_reports(
-            &database.pool,
-            &host_targets,
-            &account,
-            vec![refused_evidence],
-        )
-        .await?;
-        assert_eq!(redelivery.skipped(), 1);
-        assert_eq!(redelivery.staged(), 0);
-        assert_eq!(redelivery.applied(), 0);
-        let refused_attempt_state: (Option<String>, Option<i32>) = sqlx::query_as(
-            "SELECT gateway_lifecycle_status, refunded_amount_cents FROM billing_payment_attempts WHERE gateway_transaction_id = 'txn-refund-refused'",
-        )
-        .fetch_one(&database.pool)
-        .await?;
-        assert_eq!(refused_attempt_state, refused_attempt_before);
-        let refused_pending_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM billing_gateway_lifecycle_pending_updates WHERE gateway_account_id = $1 AND gateway_transaction_id = 'txn-refund-refused'",
-        )
-        .bind(fixture.gateway_account_id)
-        .fetch_one(&database.pool)
-        .await?;
-        assert_eq!(refused_pending_count, 1);
-        let staged_retry =
-            apply_staged_gateway_lifecycle_evidence(&database.pool, &host_targets, &account)
-                .await?;
-        assert_eq!(staged_retry.skipped(), 1);
-        assert_eq!(staged_retry.staged(), 0);
-        let following_target_state: String =
-            sqlx::query_scalar("SELECT status FROM host_charge_targets WHERE id = $1")
-                .bind(following_target_id)
-                .fetch_one(&database.pool)
-                .await?;
-        assert_eq!(following_target_state, "reversed");
-
-        let cursor_key = GatewayLifecycleCursorKey::new("approved_lifecycle")?;
-        let initial =
-            gateway_lifecycle_reconciliation_start(&database.pool, &account, &cursor_key).await?;
-        assert!(initial.is_some());
-        let later = Utc::now() + chrono::Duration::minutes(5);
-        save_gateway_lifecycle_reconciliation_cursor(&database.pool, &account, &cursor_key, later)
-            .await?;
-        save_gateway_lifecycle_reconciliation_cursor(
-            &database.pool,
-            &account,
-            &cursor_key,
-            staged_at,
-        )
-        .await?;
-        assert_eq!(
-            gateway_lifecycle_reconciliation_start(&database.pool, &account, &cursor_key).await?,
-            Some(postgres_timestamp_precision(later))
-        );
-
-        let wrong_provider = lifecycle_account(fixture, "other");
-        assert!(matches!(
-            gateway_lifecycle_reconciliation_start(&database.pool, &wrong_provider, &cursor_key)
-                .await,
-            Err(GatewayLifecycleReconciliationError::AccountNotFound)
-        ));
-
-        database.cleanup().await?;
-        Ok(())
-    }
-}
+mod tests;

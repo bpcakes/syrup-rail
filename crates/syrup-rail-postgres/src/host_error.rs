@@ -27,8 +27,8 @@ mod tests {
     use std::{error::Error, fmt};
 
     use crate::{
-        BillingEventWriteError, BillingTransactionError, ExternalReversalHostStoreError,
-        HostChargeTargetError, ManualAttemptFailureHostStoreError, SubscriptionBillingServiceError,
+        BillingEventWriteError, BillingTransactionError, HostChargeTargetError,
+        OperatorReviewError, SubscriptionBillingServiceError,
     };
 
     const SENTINEL: &str = "host-error-secret-sentinel";
@@ -64,13 +64,15 @@ mod tests {
         assert_ambiently_redacted(&target);
         assert_eq!(target.into_source().to_string(), SENTINEL);
 
-        let manual = ManualAttemptFailureHostStoreError::new(SensitiveHostError);
-        assert_ambiently_redacted(&manual);
-        assert_eq!(manual.into_source().to_string(), SENTINEL);
-
-        let reversal = ExternalReversalHostStoreError::new(SensitiveHostError);
-        assert_ambiently_redacted(&reversal);
-        assert_eq!(reversal.into_source().to_string(), SENTINEL);
+        let operator = OperatorReviewError::from(HostChargeTargetError::new(SensitiveHostError));
+        assert!(!operator.to_string().contains(SENTINEL));
+        assert!(!format!("{operator:?}").contains(SENTINEL));
+        assert!(
+            operator
+                .source()
+                .and_then(|source| source.source())
+                .is_none()
+        );
     }
 
     #[test]

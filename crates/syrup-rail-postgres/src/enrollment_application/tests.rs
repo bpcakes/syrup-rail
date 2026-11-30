@@ -22,15 +22,14 @@ use syrup_rail::{
     GatewayPaymentOutcome, GatewayPaymentStatus, GatewayProviderKey, GatewayQueryRequest,
     GatewayResolutionError, GatewayResolver, GatewaySaleRequest, GatewayStorePaymentMethodRequest,
     GatewayTransactionId, GatewayTransactionReport, GatewayTransactionReportRequest,
-    IdempotencyKey, ManualAttemptFailureOutcome, ManualFailureHostCharge, Money, PaymentAttempt,
-    PaymentAttemptFingerprint, PaymentAttemptId, PaymentAttemptIdentity, PaymentAttemptLifecycle,
-    PaymentAttemptRequest, PaymentAttemptState, PaymentAttemptTarget, PaymentAttemptTimestamps,
-    PaymentCardBrand, PaymentGateway, PaymentToken, PercentOffBasisPoints,
-    RecoverSubscriptionPayment, ReplaceSubscriptionPaymentMethod, ResolvedGateway,
-    SubscriptionDiscountCode, SubscriptionDiscountDuration, SubscriptionDiscountKind,
-    SubscriptionDiscountSnapshot, SubscriptionEnrollmentExpectedTerms,
-    SubscriptionEnrollmentReservationOutcome, SubscriptionPaymentMethodReplacement,
-    SubscriptionPaymentMethodReplacementRejection,
+    IdempotencyKey, ManualAttemptFailureOutcome, Money, PaymentAttempt, PaymentAttemptFingerprint,
+    PaymentAttemptId, PaymentAttemptIdentity, PaymentAttemptLifecycle, PaymentAttemptRequest,
+    PaymentAttemptState, PaymentAttemptTarget, PaymentAttemptTimestamps, PaymentCardBrand,
+    PaymentGateway, PaymentToken, PercentOffBasisPoints, RecoverSubscriptionPayment,
+    ReplaceSubscriptionPaymentMethod, ResolvedGateway, SubscriptionDiscountCode,
+    SubscriptionDiscountDuration, SubscriptionDiscountKind, SubscriptionDiscountSnapshot,
+    SubscriptionEnrollmentExpectedTerms, SubscriptionEnrollmentReservationOutcome,
+    SubscriptionPaymentMethodReplacement, SubscriptionPaymentMethodReplacementRejection,
     SubscriptionPaymentMethodReplacementReservationOutcome, SubscriptionRecoveryReservationOutcome,
     SubscriptionRecoveryReservationRejection, SubscriptionRenewalOutcome,
     SubscriptionRenewalReservationOutcome, SubscriptionRenewalReservationRejection,
@@ -41,9 +40,8 @@ use tokio::sync::Mutex;
 use super::*;
 use crate::{
     BillingEventWriteError, BillingTransaction, BillingTransactionCoordinator,
-    BillingTransactionSubjectState, GatewayMutationCooldownScope, ManualAttemptFailureHostStore,
-    ManualAttemptFailureHostStoreError, ManualAttemptFailureHostTransitionOutcome,
-    SubscriptionBillingService, SubscriptionBillingServiceError, SubscriptionOfferStore,
+    BillingTransactionSubjectState, GatewayMutationCooldownScope, SubscriptionBillingService,
+    SubscriptionBillingServiceError, SubscriptionOfferStore, UnconfiguredHostChargeTargetStore,
     due_renewals, fail_review_required_attempt, reserve_subscription_enrollment_in_transaction,
     reserve_subscription_payment_method_replacement_in_transaction,
     reserve_subscription_recovery_in_transaction, reserve_subscription_renewal_in_transaction,
@@ -452,27 +450,6 @@ struct TestCoordinator {
     events: Arc<Mutex<Vec<BillingEvent>>>,
     fail_begin: bool,
     fail_event: bool,
-}
-
-struct NeverManualFailureHost;
-
-#[async_trait]
-impl ManualAttemptFailureHostStore for NeverManualFailureHost {
-    async fn lock_payment_failure_target(
-        &self,
-        _connection: &mut PgConnection,
-        _charge: ManualFailureHostCharge,
-    ) -> Result<(), ManualAttemptFailureHostStoreError> {
-        panic!("subscription enrollment review does not have a host-charge target")
-    }
-
-    async fn mark_payment_failed(
-        &self,
-        _connection: &mut PgConnection,
-        _charge: ManualFailureHostCharge,
-    ) -> Result<ManualAttemptFailureHostTransitionOutcome, ManualAttemptFailureHostStoreError> {
-        panic!("subscription enrollment review does not have a host-charge target")
-    }
 }
 
 #[async_trait]

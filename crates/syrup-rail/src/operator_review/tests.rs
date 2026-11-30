@@ -2,6 +2,7 @@ use chrono::TimeZone;
 use uuid::Uuid;
 
 use super::*;
+use crate::{HostChargeTargetId, SubscriberId};
 
 fn review_attempt(
     target: crate::PaymentAttemptTarget,

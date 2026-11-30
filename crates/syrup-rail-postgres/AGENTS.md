@@ -132,9 +132,11 @@ and transaction orchestration.
   facade; `src/processor_charges/storage.rs` owns exact replay,
   transactionless identification, progression derivation, and bounded
   compensating persistence support.
-- `src/host_charges.rs` — host target extension port, canonical attempt
-  reservation/final admission, and typed caller-transaction access to the
-  host-charge `Reserve`, `Submit`, and `Release` ledger modes.
+- `src/host_charges.rs` — host target extension port (`HostChargeTargetStore`,
+  including `lock_target`, and `UnconfiguredHostChargeTargetStore`), canonical
+  attempt reservation/final admission, and `src/host_charges/ledger_admission.rs`
+  for typed caller-transaction access to the host-charge `Reserve`, `Submit`,
+  and `Release` ledger modes.
 
 ## Edit here for X
 

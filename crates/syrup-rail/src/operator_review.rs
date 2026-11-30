@@ -6,9 +6,9 @@ use thiserror::Error;
 
 use crate::{
     ActorId, BillingScopeId, ChargeAmount, GatewayAccountId, GatewayConfigurationId,
-    GatewayDiagnostic, GatewayOrderId, GatewayTransactionId, HostChargeTargetId, Money,
-    PaymentAttempt, PaymentAttemptId, PaymentAttemptKind, PaymentAttemptStatus,
-    PaymentResolutionCode, ProcessorChargeId, ProcessorEvidence, SubscriberId,
+    GatewayDiagnostic, GatewayOrderId, GatewayTransactionId, Money, PaymentAttempt,
+    PaymentAttemptId, PaymentAttemptKind, PaymentAttemptStatus, PaymentResolutionCode,
+    PaymentReversalKind, ProcessorChargeId, ProcessorEvidence,
 };
 
 pub const OPERATOR_REVIEW_PAGE_LIMIT: i64 = 100;
@@ -113,6 +113,13 @@ impl ExternalReversalKind {
         match self {
             Self::Refund => "refund",
             Self::Void => "void",
+        }
+    }
+
+    pub const fn payment_reversal_kind(self) -> PaymentReversalKind {
+        match self {
+            Self::Refund => PaymentReversalKind::Refunded,
+            Self::Void => PaymentReversalKind::Voided,
         }
     }
 }
@@ -360,39 +367,6 @@ impl ProcessorChargeReviewPage {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ManualFailureHostCharge {
-    billing_scope_id: BillingScopeId,
-    subscriber_id: SubscriberId,
-    target_id: HostChargeTargetId,
-}
-
-impl ManualFailureHostCharge {
-    pub const fn new(
-        billing_scope_id: BillingScopeId,
-        subscriber_id: SubscriberId,
-        target_id: HostChargeTargetId,
-    ) -> Self {
-        Self {
-            billing_scope_id,
-            subscriber_id,
-            target_id,
-        }
-    }
-
-    pub const fn billing_scope_id(self) -> BillingScopeId {
-        self.billing_scope_id
-    }
-
-    pub const fn subscriber_id(self) -> SubscriberId {
-        self.subscriber_id
-    }
-
-    pub const fn target_id(self) -> HostChargeTargetId {
-        self.target_id
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManualAttemptFailureOutcome {
     Failed(PaymentAttempt),
@@ -595,36 +569,6 @@ impl ExternalReversalAttestation {
     }
     pub const fn attested_at(&self) -> DateTime<Utc> {
         self.attested_at
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ExternalReversalHostChargeRelease {
-    billing_scope_id: BillingScopeId,
-    subscriber_id: SubscriberId,
-    target_id: HostChargeTargetId,
-}
-
-impl ExternalReversalHostChargeRelease {
-    pub const fn new(
-        billing_scope_id: BillingScopeId,
-        subscriber_id: SubscriberId,
-        target_id: HostChargeTargetId,
-    ) -> Self {
-        Self {
-            billing_scope_id,
-            subscriber_id,
-            target_id,
-        }
-    }
-    pub const fn billing_scope_id(self) -> BillingScopeId {
-        self.billing_scope_id
-    }
-    pub const fn subscriber_id(self) -> SubscriberId {
-        self.subscriber_id
-    }
-    pub const fn target_id(self) -> HostChargeTargetId {
-        self.target_id
     }
 }
 

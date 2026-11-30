@@ -104,8 +104,9 @@ pub use gateway_value::{
 pub use host_charge::{
     ChargeHostTarget, HostChargePaymentDecision, HostChargePaymentResult,
     HostChargePaymentResultBuildError, HostChargeReservation, HostChargeReservationBuildError,
-    HostChargeTargetNoChange, HostChargeTargetRejection, HostChargeTargetSnapshot,
-    HostChargeTargetTransition, HostChargeTargetTransitionKind, HostChargeTargetTransitionOutcome,
+    HostChargeTargetLock, HostChargeTargetNoChange, HostChargeTargetRejection,
+    HostChargeTargetSnapshot, HostChargeTargetTransition, HostChargeTargetTransitionKind,
+    HostChargeTargetTransitionOutcome,
 };
 pub use identity::{
     ActorId, BillingScopeId, DiscountClaimId, DiscountCodeId, GatewayAccountId,
@@ -123,10 +124,9 @@ pub use money::{
     CurrencyCodeError, Money, MoneyError,
 };
 pub use operator_review::{
-    AttemptReviewCursor, AttemptReviewPage, ExternalReversalAttestation,
-    ExternalReversalHostChargeRelease, ExternalReversalKind, ExternalReversalReason,
-    ExternalReversalReasonError, MANUAL_ATTEMPT_FAILURE_NOTE, ManualAttemptFailureOutcome,
-    ManualFailureHostCharge, OPERATOR_REVIEW_PAGE_LIMIT, OperatorReviewPageLimit,
+    AttemptReviewCursor, AttemptReviewPage, ExternalReversalAttestation, ExternalReversalKind,
+    ExternalReversalReason, ExternalReversalReasonError, MANUAL_ATTEMPT_FAILURE_NOTE,
+    ManualAttemptFailureOutcome, OPERATOR_REVIEW_PAGE_LIMIT, OperatorReviewPageLimit,
     OperatorReviewPageLimitError, PAYMENT_METHOD_UPDATE_MANUAL_CLOSURE_NOTE, ProcessorCharge,
     ProcessorChargeProgression, ProcessorChargeReviewCursor, ProcessorChargeReviewItem,
     ProcessorChargeReviewPage, ProcessorChargeRole, ProcessorChargeStateCode,

@@ -40,7 +40,13 @@ async fn card_metadata_lifecycle_reconciliation_during_query_preserves_repair()
         None,
         Some(Utc::now()),
     )?;
-    crate::apply_gateway_lifecycle_evidence(&db.pool, &NoHostTargets, &account, &evidence).await?;
+    crate::apply_gateway_lifecycle_evidence(
+        &db.pool,
+        &crate::UnconfiguredHostChargeTargetStore,
+        &account,
+        &evidence,
+    )
+    .await?;
     let status: String = sqlx::query_scalar(
         "SELECT gateway_lifecycle_status FROM billing_payment_attempts WHERE id = $1",
     )
@@ -63,41 +69,4 @@ async fn card_metadata_lifecycle_reconciliation_during_query_preserves_repair()
     );
     db.cleanup().await?;
     Ok(())
-}
-
-struct NoHostTargets;
-
-#[async_trait]
-impl crate::HostChargeTargetStore for NoHostTargets {
-    async fn preflight_target(
-        &self,
-        _: &mut PgConnection,
-        _: &crate::HostChargeTargetReservation,
-    ) -> Result<crate::HostChargeReservationDecision, crate::HostChargeTargetError> {
-        panic!("subscription settlement does not preflight host targets")
-    }
-
-    async fn reserve_target(
-        &self,
-        _: &mut PgConnection,
-        _: &crate::HostChargeTargetReservation,
-    ) -> Result<crate::HostChargeReservationDecision, crate::HostChargeTargetError> {
-        panic!("subscription settlement does not reserve host targets")
-    }
-
-    async fn ensure_submission_admitted(
-        &self,
-        _: &mut PgConnection,
-        _: &crate::HostChargeSubmissionAdmission,
-    ) -> Result<crate::HostChargeSubmissionDecision, crate::HostChargeTargetError> {
-        panic!("subscription settlement does not submit host charges")
-    }
-
-    async fn apply_transition(
-        &self,
-        _: &mut PgConnection,
-        _: syrup_rail::HostChargeTargetTransition,
-    ) -> Result<syrup_rail::HostChargeTargetTransitionOutcome, crate::HostChargeTargetError> {
-        panic!("subscription settlement does not transition host targets")
-    }
 }

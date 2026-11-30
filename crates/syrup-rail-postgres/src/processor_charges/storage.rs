@@ -305,8 +305,7 @@ pub(super) fn map_operator_error(error: OperatorReviewError) -> ProcessorChargeS
         OperatorReviewError::InvalidState(message) => {
             ProcessorChargeStoreError::InvalidState(message)
         }
-        OperatorReviewError::Host(_)
-        | OperatorReviewError::ManualFailureHost(_)
+        OperatorReviewError::HostChargeTarget(_)
         | OperatorReviewError::BillingTransaction(_)
         | OperatorReviewError::BillingEvent(_) => {
             ProcessorChargeStoreError::InvalidState(INVALID_CHARGE_STATE)

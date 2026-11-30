@@ -82,7 +82,7 @@ async fn indeterminate_processor_error_exits_empty_reconciliation_through_manual
     let manual = fail_review_required_attempt(
         &fixture.database.pool,
         &fixture.coordinator,
-        &NeverManualFailureHost,
+        &UnconfiguredHostChargeTargetStore,
         result.attempt().identity().attempt_id(),
     )
     .await?;

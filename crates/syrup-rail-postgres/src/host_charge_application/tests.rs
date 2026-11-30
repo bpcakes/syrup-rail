@@ -416,6 +416,14 @@ struct AdmissionMustNotRun;
 
 #[async_trait]
 impl HostChargeTargetStore for AdmissionMustNotRun {
+    async fn lock_target(
+        &self,
+        _connection: &mut PgConnection,
+        _target: syrup_rail::HostChargeTargetLock,
+    ) -> Result<(), HostChargeTargetError> {
+        panic!("terminal admission replay must not lock the host target")
+    }
+
     async fn preflight_target(
         &self,
         _connection: &mut PgConnection,
@@ -451,6 +459,27 @@ impl HostChargeTargetStore for AdmissionMustNotRun {
 
 #[async_trait]
 impl HostChargeTargetStore for TestTargets {
+    async fn lock_target(
+        &self,
+        connection: &mut PgConnection,
+        target: syrup_rail::HostChargeTargetLock,
+    ) -> Result<(), HostChargeTargetError> {
+        sqlx::query_scalar::<_, Uuid>(
+            r#"
+            SELECT id FROM host_charge_targets
+            WHERE id = $1 AND billing_scope_id = $2 AND subscriber_id = $3
+            FOR UPDATE
+            "#,
+        )
+        .bind(target.target_id().as_uuid())
+        .bind(target.billing_scope_id().as_uuid())
+        .bind(target.subscriber_id().as_uuid())
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(HostChargeTargetError::new)?;
+        Ok(())
+    }
+
     async fn preflight_target(
         &self,
         connection: &mut PgConnection,
@@ -620,6 +649,14 @@ struct RefusingTransitionTargets;
 
 #[async_trait]
 impl HostChargeTargetStore for RefusingTransitionTargets {
+    async fn lock_target(
+        &self,
+        connection: &mut PgConnection,
+        target: syrup_rail::HostChargeTargetLock,
+    ) -> Result<(), HostChargeTargetError> {
+        TestTargets.lock_target(connection, target).await
+    }
+
     async fn preflight_target(
         &self,
         connection: &mut PgConnection,

@@ -11,6 +11,19 @@ unchanged.
 
 ### Action required for hosts
 
+- Unify operator-review host-target callbacks onto `HostChargeTargetStore`:
+  `ExternalReversalHostStore`, `ExternalReversalHostStoreError`,
+  `ExternalReversalHostTransitionOutcome`, `ExternalReversalHostChargeRelease`,
+  `ManualAttemptFailureHostStore`, `ManualAttemptFailureHostStoreError`,
+  `ManualAttemptFailureHostTransitionOutcome`, and `ManualFailureHostCharge` are
+  removed. Implement `HostChargeTargetStore::lock_target` (acquiring the host
+  target row lock on the supplied connection without mutating business state)
+  and handle `HostChargeTargetTransitionKind::ReleasedAfterExternalReversal { kind }`
+  in `HostChargeTargetStore::apply_transition`. Pass `&dyn HostChargeTargetStore`
+  to `attest_external_reversal` and `fail_review_required_attempt` (or
+  `&UnconfiguredHostChargeTargetStore` on subscription-only deployments), and
+  handle `ExternalReversalAttestationOutcome::HostTargetTransitionSkipped` and
+  `OperatorReviewError::HostChargeTarget`.
 - Audit any caller of `SubscriptionEnrollmentPaymentResult::is_confirmation_pending`
   or `HostChargePaymentResult::is_confirmation_pending` that intended to detect
   only lock-free unattached approved evidence rather than all open
@@ -47,6 +60,15 @@ unchanged.
 
 ### Added
 
+- `HostChargeTargetLock`, `HostChargeTargetStore::lock_target`,
+  `UnconfiguredHostChargeTargetStore`, `ExternalReversalKind::payment_reversal_kind`,
+  and `ExternalReversalAttestationOutcome::HostTargetTransitionSkipped`.
+  `attest_external_reversal`, `fail_review_required_attempt`, and gateway
+  lifecycle full-reversal reconciliation now acquire `lock_target` before
+  canonical attempt/charge locks (preserving the `target -> attempt -> charge`
+  lock order), pass `attempt_id`-fenced `HostChargeTargetTransition` values
+  (`ReleasedAfterExternalReversal`, `ReleasedBeforeSubmission`, `PaymentFailed`),
+  and roll back canonical ledger mutations when a target refuses the transition.
 - Explicit payment-outcome and attempt-lifecycle state enums in `syrup-rail`:
   `PaymentResolutionCategory` (`PaymentResolutionCode::category`),
   `PaymentAttemptPhase` (`PaymentAttemptState::phase` / `PaymentAttempt::phase`),
