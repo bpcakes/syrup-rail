@@ -31,16 +31,6 @@ unchanged.
   `admit_subscription_renewal_submission_with_transaction`, and
   `admit_subscription_recovery_submission_with_policy` /
   `admit_subscription_recovery_submission_with_transaction`).
-- Audit `HostChargeTargetStore::apply_transition` for
-  `HostChargeTargetTransitionKind::PaymentFailed` during operator manual
-  failure: `review_required_attempt_can_be_manually_failed` and
-  `fail_review_required_attempt` now accept a `submitted_at IS NOT NULL`
-  `HostCharge` attempt in `ReviewRequired` when it carries no gateway reference,
-  no approval evidence, and no blocking `billing_processor_charges` row,
-  transitioning the attempt to `Failed` (preserving `submitted_at`, so
-  `host_charge_ledger_admission` continues to refuse `Release` / `Reserve` on
-  that target ID) and invoking `PaymentFailed` rather than
-  `ReleasedBeforeSubmission`.
 - Unify operator-review host-target callbacks onto `HostChargeTargetStore`:
   `ExternalReversalHostStore`, `ExternalReversalHostStoreError`,
   `ExternalReversalHostTransitionOutcome`, `ExternalReversalHostChargeRelease`,
@@ -114,7 +104,13 @@ unchanged.
   `resolve_subscription_payment_method_replacement_readiness_failure`,
   `resolve_subscription_renewal_readiness_failure`,
   `resolve_host_charge_readiness_failure`,
-  `resolve_*_cooldown_before_submission`, and `abort_admitted_*_for_cooldown`).
+  `resolve_*_cooldown_before_submission`, and `abort_admitted_*_for_cooldown`),
+  plus `host_charge_review_can_retire_submission` and durable pre-submission
+  fencing in `submit_admitted_host_charge` /
+  `restore_admitted_host_charge_before_submission` so stale `AdmittedHostCharge`
+  capabilities cannot send a sale after reconciliation moves an attempt out of
+  `Pending` and retiring an unsubmitted capability clears `submitted_at` to
+  unlock manual failure.
 - `HostChargeTargetLock`, `HostChargeTargetStore::lock_target`,
   `UnconfiguredHostChargeTargetStore`, `ExternalReversalKind::payment_reversal_kind`,
   and `ExternalReversalAttestationOutcome::HostTargetTransitionSkipped`.

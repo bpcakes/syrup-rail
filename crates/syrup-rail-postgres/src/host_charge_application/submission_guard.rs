@@ -74,8 +74,10 @@ pub async fn admit_host_charge_submission_with_transaction(
 
 /// Consumes an admitted host-charge capability when the caller aborts before
 /// contacting the gateway, atomically clearing `submitted_at` while keeping the
-/// host target claimed so a same-key retry can resume it. Concurrent terminal
-/// outcomes remain canonical.
+/// host target claimed when still `Pending` (so a same-key retry can resume it),
+/// or retiring submission authority on a reference-free `ReviewRequired` row
+/// moved by exact reconciliation so operator manual failure can safely release
+/// it. Concurrent terminal outcomes remain canonical.
 pub async fn restore_admitted_host_charge_before_submission(
     pool: &PgPool,
     admission: AdmittedHostCharge,
@@ -97,10 +99,33 @@ pub(super) async fn restore_admitted_host_charge_for_retry(
     let mut transaction = pool.begin().await?;
     set_application_timeouts(&mut transaction).await?;
     let attempt = lock_expected_host_charge(&mut transaction, reservation).await?;
-    let restored = attempt.status() == PaymentAttemptStatus::Pending
-        && attempt.state().timestamps().submitted_at().is_some();
-    if restored {
+    let mut restored = false;
+    let mut retired_review_authority = false;
+    if attempt.status() == PaymentAttemptStatus::Pending
+        && attempt.state().timestamps().submitted_at().is_some()
+    {
         restore_prepared_attempt_submission(&mut transaction, &attempt).await?;
+        restored = true;
+    } else if syrup_rail::host_charge_review_can_retire_submission(&attempt) {
+        let updated = sqlx::query(
+            r#"
+            UPDATE billing_payment_attempts
+            SET submitted_at = NULL,
+                updated_at = clock_timestamp()
+            WHERE id = $1
+                AND status = 'review_required'
+                AND submitted_at IS NOT NULL
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM billing_processor_charges
+                    WHERE attempt_id = $1
+                )
+            "#,
+        )
+        .bind(identity.attempt_id().as_uuid())
+        .execute(&mut *transaction)
+        .await?;
+        retired_review_authority = updated.rows_affected() == 1;
     }
     let attempt = find_payment_attempt_by_id_on_connection(
         &mut transaction,
@@ -112,12 +137,13 @@ pub(super) async fn restore_admitted_host_charge_for_retry(
         INVALID_HOST_CHARGE_STATE,
     ))?;
     transaction.commit().await?;
-    if restored {
+    if restored || retired_review_authority {
         tracing::warn!(
             target: "syrup_rail::gateway_control_plane",
             attempt_id = %identity.attempt_id().as_uuid(),
             attempt_kind = attempt.kind().as_str(),
             required_gateway_account_mode = identity.required_gateway_account_mode().as_str(),
+            retired_review_authority,
             "restored admitted host charge after pre-submission control-plane failure"
         );
     }

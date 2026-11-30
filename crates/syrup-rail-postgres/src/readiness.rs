@@ -100,12 +100,57 @@ impl<T> PreparedAttemptReadinessResolution<T> {
 }
 
 /// Pre-admission readiness resolution for a resumable subscription attempt
-/// (initial enrollment, recovery, or payment-method replacement).
+/// (initial enrollment or payment-method replacement).
 pub type SubscriptionReadinessResolution =
     PreparedAttemptReadinessResolution<SubscriptionEnrollmentPaymentResult>;
 
-/// Pre-admission readiness resolution for a subscription recovery attempt.
-pub type SubscriptionRecoveryReadinessResolution = SubscriptionReadinessResolution;
+/// What became of a prepared subscription recovery whose gateway readiness
+/// check failed before admission.
+#[derive(Debug)]
+pub enum SubscriptionRecoveryReadinessResolution {
+    /// A transient provider outage: nothing was recorded, and the prepared
+    /// attempt stays resumable by an exact replay.
+    Retained,
+    /// The attempt resolved before submission with the resolution code
+    /// [`crate::SubscriptionBillingService::recover`] records for the same
+    /// failure. A rate-limited readiness query also recorded the
+    /// provider-scoped cooldown that fences every subscriber mutation on that
+    /// provider.
+    Resolved(Box<SubscriptionEnrollmentPaymentResult>),
+}
+
+impl SubscriptionRecoveryReadinessResolution {
+    /// Returns `true` when the prepared recovery attempt was kept pending for retry.
+    pub const fn is_retained(&self) -> bool {
+        matches!(self, Self::Retained)
+    }
+
+    /// Borrows the resolved payment result when the readiness failure resolved
+    /// the attempt terminally.
+    pub fn resolved(&self) -> Option<&SubscriptionEnrollmentPaymentResult> {
+        match self {
+            Self::Retained => None,
+            Self::Resolved(payment) => Some(payment),
+        }
+    }
+
+    /// Consumes `self`, returning the resolved payment result when terminal.
+    pub fn into_resolved(self) -> Option<SubscriptionEnrollmentPaymentResult> {
+        match self {
+            Self::Retained => None,
+            Self::Resolved(payment) => Some(*payment),
+        }
+    }
+}
+
+impl From<SubscriptionReadinessResolution> for SubscriptionRecoveryReadinessResolution {
+    fn from(resolution: SubscriptionReadinessResolution) -> Self {
+        match resolution {
+            SubscriptionReadinessResolution::Retained => Self::Retained,
+            SubscriptionReadinessResolution::Resolved(payment) => Self::Resolved(payment),
+        }
+    }
+}
 
 /// Pre-admission readiness resolution for a prepared host-charge attempt.
 pub type HostChargeReadinessResolution =
@@ -201,6 +246,7 @@ pub async fn resolve_subscription_recovery_readiness_failure(
         error,
     )
     .await
+    .map(SubscriptionRecoveryReadinessResolution::from)
 }
 
 /// Applies [`crate::SubscriptionBillingService::replace_payment_method`]'s

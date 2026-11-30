@@ -385,8 +385,25 @@ pub fn review_required_attempt_can_be_manually_failed(attempt: &PaymentAttempt) 
             .payment_method_update_snapshot()
             .is_some();
     }
+    if attempt.kind() == PaymentAttemptKind::HostCharge
+        && attempt.state().timestamps().submitted_at().is_some()
+    {
+        return false;
+    }
     let evidence = attempt.state().processor_evidence();
     !evidence.has_gateway_reference() && !processor_evidence_indicates_approval(evidence)
+}
+
+/// Returns `true` when a `ReviewRequired` host-charge attempt carries no
+/// processor reference or approval evidence, allowing a caller that still holds
+/// the unsubmitted `AdmittedHostCharge` capability to retire `submitted_at`
+/// before manual failure.
+pub fn host_charge_review_can_retire_submission(attempt: &PaymentAttempt) -> bool {
+    attempt.kind() == PaymentAttemptKind::HostCharge
+        && attempt.status() == PaymentAttemptStatus::ReviewRequired
+        && attempt.state().timestamps().submitted_at().is_some()
+        && !attempt.state().processor_evidence().has_gateway_reference()
+        && !processor_evidence_indicates_approval(attempt.state().processor_evidence())
 }
 
 pub fn review_required_manual_failure_evidence(attempt: &PaymentAttempt) -> ProcessorEvidence {

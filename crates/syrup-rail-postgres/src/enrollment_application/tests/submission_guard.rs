@@ -5,6 +5,8 @@ use syrup_rail::{
     SubscriptionRenewalReservationRejection,
 };
 
+use crate::SubscriptionRecoveryReadinessResolution::{Resolved, Retained};
+
 use super::*;
 
 #[tokio::test]
@@ -349,6 +351,17 @@ async fn low_level_renewal_recovery_and_replacement_guards_enforce_policy_and_re
         rec_restored.decision(),
         SubscriptionPaymentDecision::Prepared
     );
+
+    let rec_retained = crate::resolve_subscription_recovery_readiness_failure(
+        &fixture.database.pool,
+        &rec_res,
+        crate::GatewayAccountModeVerificationError::Gateway(GatewayError::Unavailable(
+            GatewayDiagnostic::new("transient recovery outage"),
+        )),
+    )
+    .await?;
+    assert!(matches!(rec_retained, Retained));
+    assert!(!matches!(rec_retained, Resolved(_)));
 
     crate::record_gateway_provider_rate_limit_cooldown(
         &fixture.database.pool,

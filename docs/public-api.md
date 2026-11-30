@@ -439,15 +439,19 @@ with `attempt_id` fencing (`ReleasedAfterExternalReversal`,
 other charges or another attempt's target intact, whereas `Missing` or
 `InapplicableState` rolls back and returns
 `ExternalReversalAttestationOutcome::HostTargetTransitionSkipped`. In
-`fail_review_required_attempt`, an unsubmitted `HostCharge` applies
+`fail_review_required_attempt`, a `HostCharge` remains ineligible while
+`submitted_at IS NOT NULL`, because a negative provider query alone does not
+prove that an in-process `AdmittedHostCharge` capability is gone; consuming an
+unsubmitted `AdmittedHostCharge` via
+`restore_admitted_host_charge_before_submission` retires `submitted_at` (even if
+exact reconciliation already moved the stale attempt to `ReviewRequired` with no
+gateway reference, approval evidence, or processor charge), and
+`submit_admitted_host_charge` rechecks the durable attempt before contacting the
+gateway so a stale capability cannot submit after reconciliation moves the
+attempt out of `Pending`. Once `submitted_at` is absent, manual failure applies
 `ReleasedBeforeSubmission` (leaving `host_charge_ledger_admission` `Safe` for
-`Release` / `Reserve`), whereas a `submitted_at IS NOT NULL` `HostCharge` with
-no gateway reference, no approval evidence, and no blocking processor charge
-applies `PaymentFailed` (preserving `submitted_at` so
-`host_charge_ledger_admission` continues to refuse `Release` / `Reserve` on that
-target ID, matching a submitted `GatewayPaymentStatus::Failed`); a refused
-target transition rolls back the attempt update and returns
-`ManualAttemptFailureOutcome::KeptOpen`.
+`Release` / `Reserve`); a refused target transition rolls back the attempt
+update and returns `ManualAttemptFailureOutcome::KeptOpen`.
 
 Hosts upgrading from 0.2.0 must add the subscription-charge and host-charge
 cleanup phases to their existing loop when applicable.

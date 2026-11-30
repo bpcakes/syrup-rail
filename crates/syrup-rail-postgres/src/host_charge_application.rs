@@ -264,6 +264,29 @@ pub async fn submit_admitted_host_charge(
     let Some(gateway) = gateway.authorize_attempt(&admission.reservation.identity()) else {
         return Err(HostChargeApplicationError::SubmissionIdentityMismatch);
     };
+    let mut check = pool.begin().await?;
+    let current = crate::find_payment_attempt_by_id_in_transaction(
+        &mut check,
+        admission.reservation.identity().billing_scope_id(),
+        admission.reservation.identity().attempt_id(),
+    )
+    .await?
+    .ok_or(HostChargeApplicationError::InvalidState(
+        INVALID_HOST_CHARGE_STATE,
+    ))?;
+    check.commit().await?;
+    if !host_charge_attempt_matches_reservation(&current, &admission.reservation) {
+        return Err(HostChargeApplicationError::InvalidState(
+            INVALID_HOST_CHARGE_STATE,
+        ));
+    }
+    if current.status() != PaymentAttemptStatus::Pending
+        || current.state().timestamps().submitted_at().is_none()
+    {
+        return Ok(HostChargeProviderResult::Payment(
+            HostChargePaymentResult::new(current)?,
+        ));
+    }
     let request = GatewaySaleRequest::new(
         admission.reservation.snapshot().charge(),
         admission.attempt.request().gateway_order_id().clone(),

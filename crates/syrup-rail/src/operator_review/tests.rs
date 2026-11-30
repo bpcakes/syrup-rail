@@ -112,9 +112,15 @@ fn manual_failure_policy_refuses_charge_risk_and_preserves_update_evidence() {
     assert!(review_required_attempt_can_be_manually_failed(
         &review_attempt(host(), 500, None, ProcessorEvidence::default())
     ));
-    assert!(review_required_attempt_can_be_manually_failed(
+    assert!(!review_required_attempt_can_be_manually_failed(
         &review_attempt(host(), 500, submitted_at, ProcessorEvidence::default())
     ));
+    assert!(host_charge_review_can_retire_submission(&review_attempt(
+        host(),
+        500,
+        submitted_at,
+        ProcessorEvidence::default()
+    )));
     let with_gateway_reference = ProcessorEvidence::new(
         Some(GatewayTransactionId::new("txn-host-review").unwrap()),
         None,
@@ -124,9 +130,12 @@ fn manual_failure_policy_refuses_charge_risk_and_preserves_update_evidence() {
         None,
         crate::GatewayPaymentDescriptor::default(),
     );
-    assert!(!review_required_attempt_can_be_manually_failed(
-        &review_attempt(host(), 500, submitted_at, with_gateway_reference)
-    ));
+    assert!(!host_charge_review_can_retire_submission(&review_attempt(
+        host(),
+        500,
+        submitted_at,
+        with_gateway_reference
+    )));
     let approved = ProcessorEvidence::new(
         None,
         None,
@@ -139,9 +148,12 @@ fn manual_failure_policy_refuses_charge_risk_and_preserves_update_evidence() {
     assert!(!review_required_attempt_can_be_manually_failed(
         &review_attempt(host(), 500, None, approved.clone())
     ));
-    assert!(!review_required_attempt_can_be_manually_failed(
-        &review_attempt(host(), 500, submitted_at, approved)
-    ));
+    assert!(!host_charge_review_can_retire_submission(&review_attempt(
+        host(),
+        500,
+        submitted_at,
+        approved
+    )));
 
     let update_evidence = ProcessorEvidence::new(
         Some(GatewayTransactionId::new("txn-update-review").unwrap()),

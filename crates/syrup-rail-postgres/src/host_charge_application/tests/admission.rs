@@ -501,6 +501,124 @@ async fn low_level_host_charge_submission_guard_restores_or_resolves_readiness_a
             .await?,
             Some(crate::GatewayMutationCooldownScope::Provider)
         );
+
+        // Stale submission-authority fencing: if exact reconciliation moves an
+        // admitted HostCharge to ReviewRequired while a caller still holds
+        // `AdmittedHostCharge`, `submit_admitted_host_charge` must NOT contact
+        // the gateway, and `restore_admitted_host_charge_before_submission` on
+        // another stalled capability retires `submitted_at` so manual failure
+        // becomes eligible.
+        let fenced_target = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO host_charge_targets VALUES ($1, $2, $3, 'pending', 1250, 'USD', NULL)",
+        )
+        .bind(fenced_target)
+        .bind(account.billing_scope_id)
+        .bind(subscriber_id)
+        .execute(&database.pool)
+        .await?;
+        let scripted = Arc::new(ScriptedGateway {
+            account_mode: GatewayAccountMode::Live,
+            sale_calls: AtomicUsize::new(0),
+            outcome: Mutex::new(Some(approved_outcome("txn_must_not_be_sent"))),
+        });
+        let fenced_gateway =
+            resolved_gateway(account, Arc::clone(&scripted) as Arc<dyn PaymentGateway>);
+        let fenced_snapshot = syrup_rail::HostChargeTargetSnapshot::new(
+            HostChargeTargetId::new(fenced_target),
+            ChargeAmount::new(1250, CurrencyCode::new("USD")?)?,
+        );
+        let fenced_cmd = ChargeHostTarget::new(
+            command.billing_scope_id(),
+            command.subscriber_id(),
+            HostChargeTargetId::new(fenced_target),
+            command.gateway_configuration_id(),
+            PaymentToken::new("tok_fenced_stale")?,
+            IdempotencyKey::new("host-subguard-fenced")?,
+            None,
+        );
+        let fenced_res = HostChargeReservation::from_command(
+            &fenced_cmd,
+            fenced_snapshot,
+            &fenced_gateway,
+            PaymentAttemptId::new(Uuid::now_v7()),
+            GatewayAccountMode::Live,
+        )?;
+        let mut tx = database.pool.begin().await?;
+        assert!(matches!(
+            reserve_host_charge_in_transaction(&mut tx, &TestTargets, &fenced_res).await?,
+            HostChargeReservationOutcome::Reserved(_)
+        ));
+        tx.commit().await?;
+        let HostChargeAdmissionOutcome::Admitted(stale_submit_cap) =
+            crate::admit_host_charge_submission(&database.pool, &TestTargets, &fenced_res).await?
+        else {
+            return Err("expected fenced host charge admission".into());
+        };
+        // Simulate exact reconciliation moving the stale admitted attempt to ReviewRequired.
+        sqlx::query(
+            "UPDATE billing_payment_attempts SET status = 'review_required', review_required_at = clock_timestamp() WHERE id = $1",
+        )
+        .bind(fenced_res.identity().attempt_id().as_uuid())
+        .execute(&database.pool)
+        .await?;
+        let verified =
+            crate::verify_gateway_account_mode(&fenced_gateway, GatewayAccountMode::Live).await?;
+        let coordinator = TestCoordinator {
+            pool: database.pool.clone(),
+            events: Arc::new(Mutex::new(Vec::new())),
+        };
+        let fenced_result = crate::submit_admitted_host_charge(
+            &database.pool,
+            &coordinator,
+            &TestTargets,
+            *stale_submit_cap,
+            &fenced_cmd,
+            verified,
+        )
+        .await?;
+        assert_eq!(scripted.sale_calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            fenced_result,
+            HostChargeProviderResult::Payment(ref p)
+                if p.status() == PaymentAttemptStatus::ReviewRequired
+        ));
+
+        // Reset to `pending` briefly only to mint a fresh capability, then move
+        // to `review_required` again and prove `restore_admitted_host_charge_before_submission`
+        // retires `submitted_at` so `review_required_attempt_can_be_manually_failed` unlocks.
+        sqlx::query(
+            "UPDATE billing_payment_attempts SET status = 'pending', submitted_at = NULL, review_required_at = NULL WHERE id = $1",
+        )
+        .bind(fenced_res.identity().attempt_id().as_uuid())
+        .execute(&database.pool)
+        .await?;
+        let HostChargeAdmissionOutcome::Admitted(retire_cap) =
+            crate::admit_host_charge_submission(&database.pool, &TestTargets, &fenced_res).await?
+        else {
+            return Err("expected second admission for retirement check".into());
+        };
+        sqlx::query(
+            "UPDATE billing_payment_attempts SET status = 'review_required', review_required_at = clock_timestamp() WHERE id = $1",
+        )
+        .bind(fenced_res.identity().attempt_id().as_uuid())
+        .execute(&database.pool)
+        .await?;
+        let retired =
+            crate::restore_admitted_host_charge_before_submission(&database.pool, *retire_cap)
+                .await?;
+        assert_eq!(retired.status(), PaymentAttemptStatus::ReviewRequired);
+        assert!(
+            retired
+                .attempt()
+                .state()
+                .timestamps()
+                .submitted_at()
+                .is_none()
+        );
+        assert!(syrup_rail::review_required_attempt_can_be_manually_failed(
+            retired.attempt()
+        ));
         Ok::<_, Box<dyn Error>>(())
     }
     .await;
