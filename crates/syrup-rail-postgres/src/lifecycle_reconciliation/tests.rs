@@ -25,6 +25,23 @@ impl HostChargeTargetStore for ExactHostTargets {
         connection: &mut PgConnection,
         target: HostChargeTargetLock,
     ) -> Result<(), crate::HostChargeTargetError> {
+        let held_attempt_locks: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)
+            FROM pg_locks
+            WHERE pid = pg_backend_pid()
+                AND granted
+                AND mode <> 'AccessShareLock'
+                AND relation = 'billing_payment_attempts'::regclass
+            "#,
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(crate::HostChargeTargetError::new)?;
+        assert_eq!(
+            held_attempt_locks, 0,
+            "lock_target must run before holding row locks on billing_payment_attempts"
+        );
         self.locks.fetch_add(1, Ordering::SeqCst);
         sqlx::query_scalar::<_, Uuid>(
             r#"
@@ -475,3 +492,5 @@ async fn report_lifecycle_is_crash_safe_monotonic_and_exact_targeted() -> Result
     database.cleanup().await?;
     Ok(())
 }
+
+mod race;

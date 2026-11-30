@@ -16,6 +16,7 @@ const PENDING_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
 const PENDING_MAX_CHECKS: i32 = 24;
 const PENDING_CLEANUP_BATCH_SIZE: i64 = 500;
 const STAGED_APPLICATION_BATCH_SIZE: i64 = 100;
+const CANDIDATE_LOCK_RACE_ATTEMPTS: usize = 4;
 const INVALID_STORED_STATE: &str = "canonical gateway lifecycle state is invalid";
 
 use crate::{HostChargeTargetError, HostChargeTargetStore};
@@ -366,6 +367,17 @@ pub async fn apply_staged_gateway_lifecycle_evidence(
     Ok(summary)
 }
 
+#[cfg(test)]
+#[async_trait::async_trait]
+pub(crate) trait CandidateReadRaceHook: Send + Sync {
+    async fn after_unlocked_candidate_read(&self);
+}
+
+enum EvidenceApplicationAttempt {
+    Completed(EvidenceApplication),
+    RetryTargetLockOrder,
+}
+
 async fn apply_or_stage_evidence(
     pool: &PgPool,
     host_charge_targets: &dyn HostChargeTargetStore,
@@ -373,12 +385,69 @@ async fn apply_or_stage_evidence(
     evidence: StoredEvidence,
     pending_id: Option<Uuid>,
 ) -> Result<EvidenceApplication, GatewayLifecycleReconciliationError> {
+    apply_or_stage_evidence_inner(
+        pool,
+        host_charge_targets,
+        account,
+        evidence,
+        pending_id,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+async fn apply_or_stage_evidence_inner(
+    pool: &PgPool,
+    host_charge_targets: &dyn HostChargeTargetStore,
+    account: &GatewayLifecycleAccount,
+    evidence: StoredEvidence,
+    pending_id: Option<Uuid>,
+    #[cfg(test)] race_hook: Option<&dyn CandidateReadRaceHook>,
+) -> Result<EvidenceApplication, GatewayLifecycleReconciliationError> {
+    for _ in 0..CANDIDATE_LOCK_RACE_ATTEMPTS {
+        match try_apply_or_stage_evidence(
+            pool,
+            host_charge_targets,
+            account,
+            &evidence,
+            pending_id,
+            #[cfg(test)]
+            race_hook,
+        )
+        .await?
+        {
+            EvidenceApplicationAttempt::Completed(application) => return Ok(application),
+            EvidenceApplicationAttempt::RetryTargetLockOrder => continue,
+        }
+    }
+    tracing::warn!(
+        target: "syrup_rail::gateway_lifecycle_reconciliation",
+        billing_scope_id = %account.billing_scope_id().as_uuid(),
+        gateway_account_id = %account.gateway_account_id().as_uuid(),
+        "host-charge reversal candidate kept changing across lock-order retries; leaving lifecycle evidence staged"
+    );
+    let newly_staged = stage_unapplied_evidence(pool, account, &evidence, pending_id).await?;
+    Ok(EvidenceApplication {
+        outcome: GatewayLifecycleApplyOutcome::HostTargetTransitionSkipped,
+        newly_staged,
+    })
+}
+
+async fn try_apply_or_stage_evidence(
+    pool: &PgPool,
+    host_charge_targets: &dyn HostChargeTargetStore,
+    account: &GatewayLifecycleAccount,
+    evidence: &StoredEvidence,
+    pending_id: Option<Uuid>,
+    #[cfg(test)] race_hook: Option<&dyn CandidateReadRaceHook>,
+) -> Result<EvidenceApplicationAttempt, GatewayLifecycleReconciliationError> {
     let mut transaction = pool.begin().await?;
     set_timeouts(&mut transaction).await?;
     ensure_account(&mut transaction, account).await?;
     let prelocked_target = if evidence.state.full_reversal_kind().is_some() {
         let unlocked =
-            attempt_candidates(&mut transaction, account, &evidence, CandidateLookup::Read).await?;
+            attempt_candidates(&mut transaction, account, evidence, CandidateLookup::Read).await?;
         if let Some(selected_index) = select_attempt_candidate_index(&unlocked) {
             let selected = &unlocked[selected_index];
             if selected.kind == PaymentAttemptKind::HostCharge {
@@ -403,29 +472,33 @@ async fn apply_or_stage_evidence(
     } else {
         None
     };
+    #[cfg(test)]
+    if let Some(hook) = race_hook {
+        hook.after_unlocked_candidate_read().await;
+    }
     let mut candidates = attempt_candidates(
         &mut transaction,
         account,
-        &evidence,
+        evidence,
         CandidateLookup::LockForUpdate,
     )
     .await?;
     let candidate_count = candidates.len();
     let Some(selected_index) = select_attempt_candidate_index(&candidates) else {
         let newly_staged = if pending_id.is_none() {
-            stage_evidence(&mut transaction, account, &evidence).await?
+            stage_evidence(&mut transaction, account, evidence).await?
         } else {
             false
         };
         transaction.commit().await?;
-        return Ok(EvidenceApplication {
+        return Ok(EvidenceApplicationAttempt::Completed(EvidenceApplication {
             outcome: if candidate_count == 0 {
                 GatewayLifecycleApplyOutcome::StagedNoMatch
             } else {
                 GatewayLifecycleApplyOutcome::StagedAmbiguous
             },
             newly_staged,
-        });
+        }));
     };
     let candidate = candidates.swap_remove(selected_index);
     if evidence.state.full_reversal_kind().is_some()
@@ -440,9 +513,8 @@ async fn apply_or_stage_evidence(
             target_id,
         );
         if prelocked_target != Some((candidate.id, expected_lock)) {
-            return Err(GatewayLifecycleReconciliationError::InvalidState(
-                INVALID_STORED_STATE,
-            ));
+            transaction.rollback().await?;
+            return Ok(EvidenceApplicationAttempt::RetryTargetLockOrder);
         }
     }
     let transition = lifecycle_transition(
@@ -545,7 +617,7 @@ async fn apply_or_stage_evidence(
 
     match outcome {
         GatewayLifecycleApplyOutcome::Applied | GatewayLifecycleApplyOutcome::AlreadySuperseded => {
-            resolve_matching_quarantines(&mut transaction, account, &evidence).await?;
+            resolve_matching_quarantines(&mut transaction, account, evidence).await?;
         }
         GatewayLifecycleApplyOutcome::InvalidRefundEconomics
         | GatewayLifecycleApplyOutcome::ConflictingLifecycleEvidence => {
@@ -563,20 +635,12 @@ async fn apply_or_stage_evidence(
             // A provider page may advance its cursor after this batch succeeds.
             // Preserve first-seen evidence before allowing later reports to
             // continue; an already-pending row was restored by the rollback.
-            let newly_staged = if pending_id.is_none() {
-                let mut staging = pool.begin().await?;
-                set_timeouts(&mut staging).await?;
-                ensure_account(&mut staging, account).await?;
-                let newly_staged = stage_evidence(&mut staging, account, &evidence).await?;
-                staging.commit().await?;
-                newly_staged
-            } else {
-                false
-            };
-            return Ok(EvidenceApplication {
+            let newly_staged =
+                stage_unapplied_evidence(pool, account, evidence, pending_id).await?;
+            return Ok(EvidenceApplicationAttempt::Completed(EvidenceApplication {
                 outcome,
                 newly_staged,
-            });
+            }));
         }
         GatewayLifecycleApplyOutcome::StagedAmbiguous
         | GatewayLifecycleApplyOutcome::StagedNoMatch => unreachable!("handled before selection"),
@@ -592,10 +656,27 @@ async fn apply_or_stage_evidence(
         delete_pending(&mut transaction, account, pending_id).await?;
     }
     transaction.commit().await?;
-    Ok(EvidenceApplication {
+    Ok(EvidenceApplicationAttempt::Completed(EvidenceApplication {
         outcome,
         newly_staged: false,
-    })
+    }))
+}
+
+async fn stage_unapplied_evidence(
+    pool: &PgPool,
+    account: &GatewayLifecycleAccount,
+    evidence: &StoredEvidence,
+    pending_id: Option<Uuid>,
+) -> Result<bool, GatewayLifecycleReconciliationError> {
+    if pending_id.is_some() {
+        return Ok(false);
+    }
+    let mut staging = pool.begin().await?;
+    set_timeouts(&mut staging).await?;
+    ensure_account(&mut staging, account).await?;
+    let newly_staged = stage_evidence(&mut staging, account, evidence).await?;
+    staging.commit().await?;
+    Ok(newly_staged)
 }
 
 #[derive(Clone, Copy)]
