@@ -86,9 +86,9 @@ pub async fn reserve_subscription_enrollment_in_transaction(
             ));
         }
         if matches!(
-            attempt_replay_disposition(&existing),
-            AttemptReplayDisposition::RepairUnsubmittedReview
-                | AttemptReplayDisposition::ReturnCanonical
+            existing.replay_disposition(),
+            PaymentAttemptReplayDisposition::RepairUnsubmittedReview
+                | PaymentAttemptReplayDisposition::ReturnCanonical
         ) {
             return Ok(SubscriptionEnrollmentReservationOutcome::Replay(existing));
         }
@@ -153,9 +153,9 @@ pub async fn reserve_subscription_enrollment_in_transaction(
     )
     .await?
         && matches!(
-            attempt_replay_disposition(&existing),
-            AttemptReplayDisposition::RepairUnsubmittedReview
-                | AttemptReplayDisposition::ReturnCanonical
+            existing.replay_disposition(),
+            PaymentAttemptReplayDisposition::RepairUnsubmittedReview
+                | PaymentAttemptReplayDisposition::ReturnCanonical
         )
     {
         if replay_matches_reservation_without_required_mode(&existing, reservation) {
@@ -337,12 +337,12 @@ pub async fn preflight_subscription_enrollment_in_transaction(
         return Ok(SubscriptionEnrollmentPreflightOutcome::IdempotencyConflict);
     }
     if !initial_attempt_is_stale(transaction, existing.identity().attempt_id()).await? {
-        match attempt_replay_disposition(&existing) {
-            AttemptReplayDisposition::ResumePrepared => {
+        match existing.replay_disposition() {
+            PaymentAttemptReplayDisposition::ResumePrepared => {
                 return Ok(SubscriptionEnrollmentPreflightOutcome::Continue);
             }
-            AttemptReplayDisposition::RepairUnsubmittedReview
-            | AttemptReplayDisposition::ReturnCanonical => {
+            PaymentAttemptReplayDisposition::RepairUnsubmittedReview
+            | PaymentAttemptReplayDisposition::ReturnCanonical => {
                 return Ok(SubscriptionEnrollmentPreflightOutcome::Replay(Box::new(
                     existing,
                 )));

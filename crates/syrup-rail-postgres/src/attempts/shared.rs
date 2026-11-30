@@ -33,32 +33,6 @@ pub(crate) const STALE_UNSUBMITTED_RENEWAL_TEXT: &str =
 pub(crate) const STALE_UNSUBMITTED_RECOVERY_TEXT: &str =
     "Subscription recovery was abandoned before gateway submission.";
 
-/// The replay action for a durable payment attempt.
-///
-/// Provider submission and storage status are separate dimensions. A prepared
-/// attempt can resume, while a `review_required` attempt that never crossed the
-/// provider boundary must first be checked for local expiry. Once an attempt
-/// was submitted or terminalized, its immutable request and durable result are
-/// the canonical idempotency response even if the surrounding subscription
-/// later changes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AttemptReplayDisposition {
-    ResumePrepared,
-    RepairUnsubmittedReview,
-    ReturnCanonical,
-}
-
-impl AttemptReplayDisposition {
-    /// Whether replay can still continue to a first provider submission.
-    ///
-    /// Unsubmitted review-required attempts are locally repairable, but the
-    /// repair path can only expire or return their canonical result. They no
-    /// longer need the deployment mode that was captured at reservation.
-    pub(crate) const fn may_reach_provider(self) -> bool {
-        matches!(self, Self::ResumePrepared)
-    }
-}
-
 /// The database policy for attempts that are still wholly local.
 ///
 /// The status classification is global because provider submission and replay
@@ -106,11 +80,8 @@ impl LocalAttemptPolicy {
         status: PaymentAttemptStatus,
         submitted_at: Option<DateTime<Utc>>,
     ) -> bool {
-        matches!(
-            attempt_replay_disposition_for(status, submitted_at),
-            AttemptReplayDisposition::ResumePrepared
-                | AttemptReplayDisposition::RepairUnsubmittedReview
-        )
+        PaymentAttemptReplayDisposition::for_status_and_submission(status, submitted_at)
+            .is_locally_expirable()
     }
 }
 
@@ -126,13 +97,6 @@ pub(super) enum ExistingAttemptPreflight {
     RequiresLockedContext,
 }
 
-pub(crate) fn attempt_replay_disposition(attempt: &PaymentAttempt) -> AttemptReplayDisposition {
-    attempt_replay_disposition_for(
-        attempt.status(),
-        attempt.state().timestamps().submitted_at(),
-    )
-}
-
 /// Whether a replay can still reach the provider but its requested deployment
 /// mode differs from the mode captured by the durable attempt.
 ///
@@ -143,21 +107,8 @@ pub(crate) fn prepared_replay_required_mode_changed(
     attempt: &PaymentAttempt,
     requested_mode: GatewayAccountMode,
 ) -> bool {
-    attempt_replay_disposition(attempt).may_reach_provider()
+    attempt.replay_disposition().may_reach_provider()
         && attempt.identity().required_gateway_account_mode() != requested_mode
-}
-
-const fn attempt_replay_disposition_for(
-    status: PaymentAttemptStatus,
-    submitted_at: Option<DateTime<Utc>>,
-) -> AttemptReplayDisposition {
-    match (status, submitted_at) {
-        (PaymentAttemptStatus::Pending, None) => AttemptReplayDisposition::ResumePrepared,
-        (PaymentAttemptStatus::ReviewRequired, None) => {
-            AttemptReplayDisposition::RepairUnsubmittedReview
-        }
-        _ => AttemptReplayDisposition::ReturnCanonical,
-    }
 }
 
 pub(super) async fn preflight_existing_attempt(
@@ -181,12 +132,12 @@ pub(super) async fn preflight_existing_attempt(
     if !matches_command(&existing) {
         return Ok(ExistingAttemptPreflight::IdempotencyConflict);
     }
-    Ok(match attempt_replay_disposition(&existing) {
-        AttemptReplayDisposition::ReturnCanonical => {
+    Ok(match existing.replay_disposition() {
+        PaymentAttemptReplayDisposition::ReturnCanonical => {
             ExistingAttemptPreflight::ReplayCanonical(Box::new(existing))
         }
-        AttemptReplayDisposition::ResumePrepared
-        | AttemptReplayDisposition::RepairUnsubmittedReview => {
+        PaymentAttemptReplayDisposition::ResumePrepared
+        | PaymentAttemptReplayDisposition::RepairUnsubmittedReview => {
             ExistingAttemptPreflight::RequiresLockedContext
         }
     })
@@ -592,26 +543,41 @@ mod replay_disposition_tests {
     #[test]
     fn replay_disposition_keeps_local_review_distinct_from_prepared_and_canonical() {
         assert_eq!(
-            attempt_replay_disposition_for(PaymentAttemptStatus::Pending, None),
-            AttemptReplayDisposition::ResumePrepared,
+            PaymentAttemptReplayDisposition::for_status_and_submission(
+                PaymentAttemptStatus::Pending,
+                None
+            ),
+            PaymentAttemptReplayDisposition::ResumePrepared,
         );
         assert_eq!(
-            attempt_replay_disposition_for(PaymentAttemptStatus::ReviewRequired, None),
-            AttemptReplayDisposition::RepairUnsubmittedReview,
+            PaymentAttemptReplayDisposition::for_status_and_submission(
+                PaymentAttemptStatus::ReviewRequired,
+                None
+            ),
+            PaymentAttemptReplayDisposition::RepairUnsubmittedReview,
         );
         assert!(
-            attempt_replay_disposition_for(PaymentAttemptStatus::Pending, None)
-                .may_reach_provider()
+            PaymentAttemptReplayDisposition::for_status_and_submission(
+                PaymentAttemptStatus::Pending,
+                None
+            )
+            .may_reach_provider()
         );
         assert!(
-            !attempt_replay_disposition_for(PaymentAttemptStatus::ReviewRequired, None)
-                .may_reach_provider()
+            !PaymentAttemptReplayDisposition::for_status_and_submission(
+                PaymentAttemptStatus::ReviewRequired,
+                None
+            )
+            .may_reach_provider()
         );
 
         for status in PaymentAttemptStatus::ALL {
             assert_eq!(
-                attempt_replay_disposition_for(status, Some(DateTime::UNIX_EPOCH)),
-                AttemptReplayDisposition::ReturnCanonical,
+                PaymentAttemptReplayDisposition::for_status_and_submission(
+                    status,
+                    Some(DateTime::UNIX_EPOCH)
+                ),
+                PaymentAttemptReplayDisposition::ReturnCanonical,
             );
         }
         for status in [
@@ -621,8 +587,8 @@ mod replay_disposition_tests {
             PaymentAttemptStatus::Failed,
         ] {
             assert_eq!(
-                attempt_replay_disposition_for(status, None),
-                AttemptReplayDisposition::ReturnCanonical,
+                PaymentAttemptReplayDisposition::for_status_and_submission(status, None),
+                PaymentAttemptReplayDisposition::ReturnCanonical,
             );
         }
     }

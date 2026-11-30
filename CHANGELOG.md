@@ -11,6 +11,16 @@ unchanged.
 
 ### Action required for hosts
 
+- Audit any caller of `SubscriptionEnrollmentPaymentResult::is_confirmation_pending`
+  or `HostChargePaymentResult::is_confirmation_pending` that intended to detect
+  only lock-free unattached approved evidence rather than all open
+  confirmation-pending attempts: `is_confirmation_pending()` now matches
+  `SubscriptionPaymentDecision::ConfirmationPending` /
+  `HostChargePaymentDecision::ConfirmationPending` (including durable `Unknown`,
+  submitted-pending, and non-parked `ReviewRequired` rows, while keeping
+  unsubmitted `Prepared` reservations and `ParkedApproval` rows `false`). Use
+  `has_unattached_approved_evidence()` for the narrower fallback check, and
+  prefer matching `result.decision()` exhaustively.
 - Deploy 0.6.0, whose startup assertion accepts v6 or v7, as the bridge to
   every serving and rollback-target host, then commit the online
   `schema/v7/upgrade_from_v6.sql` following `schema/v7/README.md` before
@@ -37,6 +47,14 @@ unchanged.
 
 ### Added
 
+- Explicit payment-outcome and attempt-lifecycle state enums in `syrup-rail`:
+  `PaymentResolutionCategory` (`PaymentResolutionCode::category`),
+  `PaymentAttemptPhase` (`PaymentAttemptState::phase` / `PaymentAttempt::phase`),
+  `PaymentAttemptReplayDisposition` (`PaymentAttemptState::replay_disposition` /
+  `PaymentAttempt::replay_disposition`), `SubscriptionPaymentDecision`
+  (`SubscriptionEnrollmentPaymentResult::decision`),
+  `HostChargePaymentDecision` (`HostChargePaymentResult::decision`), and
+  `has_unattached_approved_evidence` on both payment-result types.
 - `GatewayAvsResponse`, a provider AVS result code: exactly one ASCII letter or
   digit, case preserved. Any other value parses to `None` and is never
   shortened into a code. Ordinary `Debug` and `Display` formatting are

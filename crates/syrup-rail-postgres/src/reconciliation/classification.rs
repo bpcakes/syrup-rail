@@ -232,15 +232,9 @@ pub(super) async fn classify_pending_charge(
     }
 
     let terminal_external_reversal = attempt.status == PaymentAttemptStatus::Failed
-        && matches!(
-            attempt.resolution_code,
-            Some(
-                PaymentResolutionCode::SubscriptionInitialExternallyRefunded
-                    | PaymentResolutionCode::SubscriptionInitialExternallyVoided
-                    | PaymentResolutionCode::ProcessorChargeExternallyRefunded
-                    | PaymentResolutionCode::ProcessorChargeExternallyVoided
-            )
-        );
+        && attempt.resolution_code.is_some_and(|code| {
+            code.category() == syrup_rail::PaymentResolutionCategory::ExternallyReversed
+        });
     let initial_grant_conflict = attempt.locator.kind == PaymentAttemptKind::SubscriptionInitial
         && attempt.resolution_code
             == Some(PaymentResolutionCode::SubscriptionInitialCurrentGrantConflict);

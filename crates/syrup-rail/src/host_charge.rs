@@ -5,9 +5,9 @@ use crate::{
     ApprovedProcessorEvidence, BillingContact, BillingContactSnapshot, BillingScopeId,
     ChargeAmount, GatewayAccountMode, GatewayConfigurationId, GatewayPaymentDiagnostic,
     HostChargeTargetId, IdempotencyKey, PaymentAttempt, PaymentAttemptFingerprint,
-    PaymentAttemptId, PaymentAttemptIdentity, PaymentAttemptKind, PaymentAttemptRequest,
-    PaymentAttemptStatus, PaymentAttemptTarget, PaymentReversalKind, PaymentToken,
-    ProcessorEvidence, ResolvedGateway, SubscriberId,
+    PaymentAttemptId, PaymentAttemptIdentity, PaymentAttemptKind, PaymentAttemptPhase,
+    PaymentAttemptRequest, PaymentAttemptStatus, PaymentAttemptTarget, PaymentResolutionCode,
+    PaymentReversalKind, PaymentToken, ProcessorEvidence, ResolvedGateway, SubscriberId,
 };
 use thiserror::Error;
 
@@ -290,6 +290,47 @@ impl HostChargeTargetTransitionOutcome {
     }
 }
 
+/// Exhaustive host-facing decision for a [`HostChargePaymentResult`].
+///
+/// Separates durably paid charges, unsubmitted reservations, pending
+/// confirmation (both lock-free fallback observations and durable `Unknown`,
+/// submitted-pending, or non-parked `ReviewRequired` rows), parked approvals
+/// awaiting external reversal, and terminal failures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostChargePaymentDecision {
+    /// The payment was approved and applied atomically to the host target.
+    Paid,
+    /// The attempt remains a token-free prepared reservation (`Pending` without
+    /// `submitted_at`) and has not crossed the provider boundary.
+    Prepared,
+    /// Payment outcome confirmation is pending: either approved evidence could
+    /// not yet be attached under the application lock, or the durable attempt
+    /// is submitted-pending, `Unknown`, or in non-parked operator/reconciliation
+    /// review.
+    ConfirmationPending,
+    /// A provider-approved charge could not be applied to current target state
+    /// and was parked for external refund or void.
+    ParkedApproval {
+        /// Canonical reason the approved outcome was parked.
+        code: PaymentResolutionCode,
+    },
+    /// The attempt was deterministically stopped before provider submission.
+    StoppedBeforeSubmission {
+        /// Canonical pre-submission stop code.
+        code: PaymentResolutionCode,
+    },
+    /// The processor deterministically declined the payment.
+    Declined,
+    /// A previously observed charge was attested or reconciled as externally
+    /// refunded or voided.
+    ExternallyReversed {
+        /// Canonical external-reversal code.
+        code: PaymentResolutionCode,
+    },
+    /// The attempt failed terminally without marking the target paid.
+    Failed,
+}
+
 /// Durable result of applying one host-target payment outcome.
 ///
 /// Equality compares the durable attempt and pending-confirmation evidence.
@@ -400,7 +441,50 @@ impl HostChargePaymentResult {
             .unwrap_or_else(|| self.attempt.state().processor_evidence())
     }
 
+    /// Returns the exhaustive payment decision for this host-charge result.
+    pub const fn decision(&self) -> HostChargePaymentDecision {
+        if self.pending_confirmation_evidence.is_some() {
+            return HostChargePaymentDecision::ConfirmationPending;
+        }
+        match self.attempt.phase() {
+            PaymentAttemptPhase::Approved => HostChargePaymentDecision::Paid,
+            PaymentAttemptPhase::Prepared => HostChargePaymentDecision::Prepared,
+            PaymentAttemptPhase::SubmittedPending
+            | PaymentAttemptPhase::OutcomeUnknown
+            | PaymentAttemptPhase::UnsubmittedReview
+            | PaymentAttemptPhase::SubmittedReviewRequired => {
+                HostChargePaymentDecision::ConfirmationPending
+            }
+            PaymentAttemptPhase::ParkedApproval { code } => {
+                HostChargePaymentDecision::ParkedApproval { code }
+            }
+            PaymentAttemptPhase::StoppedBeforeSubmission { code } => {
+                HostChargePaymentDecision::StoppedBeforeSubmission { code }
+            }
+            PaymentAttemptPhase::Declined => HostChargePaymentDecision::Declined,
+            PaymentAttemptPhase::ExternallyReversed { code } => {
+                HostChargePaymentDecision::ExternallyReversed { code }
+            }
+            PaymentAttemptPhase::Failed => HostChargePaymentDecision::Failed,
+        }
+    }
+
+    /// Returns whether payment outcome confirmation is still pending, covering
+    /// both unattached approved evidence and durable submitted-pending,
+    /// `Unknown`, or non-parked `ReviewRequired` attempts.
+    ///
+    /// Prepared reservations (`Pending` without `submitted_at`) and parked
+    /// approvals awaiting external reversal return `false`.
     pub const fn is_confirmation_pending(&self) -> bool {
+        matches!(
+            self.decision(),
+            HostChargePaymentDecision::ConfirmationPending
+        )
+    }
+
+    /// Returns whether this result carries approved processor evidence that
+    /// could not yet be attached to the locked attempt row in this call.
+    pub const fn has_unattached_approved_evidence(&self) -> bool {
         self.pending_confirmation_evidence.is_some()
     }
 }
