@@ -14,11 +14,11 @@ use syrup_rail::{
 
 use super::*;
 use crate::{
-    ExternalReversalAttestationOutcome, ExternalReversalHostStore, ExternalReversalHostStoreError,
-    ExternalReversalHostTransitionOutcome, SubscriptionEnrollmentApplicationError,
-    admit_subscription_recovery_submission_with_transaction, attest_external_reversal,
-    change_subscription_past_due_access_in_transaction, claim_exact_reconciliation_attempts,
-    retire_expired_subscription_period_in_transaction, test_support::immediate_offer,
+    ExternalReversalAttestationOutcome, SubscriptionEnrollmentApplicationError,
+    UnconfiguredHostChargeTargetStore, admit_subscription_recovery_submission_with_transaction,
+    attest_external_reversal, change_subscription_past_due_access_in_transaction,
+    claim_exact_reconciliation_attempts, retire_expired_subscription_period_in_transaction,
+    test_support::immediate_offer,
 };
 
 mod restart;
@@ -69,20 +69,6 @@ impl BillingTransactionCoordinator for UnavailableCoordinator {
 
     fn subscription_period_expiry_policy(&self) -> SubscriptionPeriodExpiryPolicy {
         ENFORCE
-    }
-}
-
-/// Subscription reversals never release a host-charge target.
-struct SubscriptionReversalHost;
-
-#[async_trait]
-impl ExternalReversalHostStore for SubscriptionReversalHost {
-    async fn release(
-        &self,
-        _connection: &mut PgConnection,
-        _release: syrup_rail::ExternalReversalHostChargeRelease,
-    ) -> Result<ExternalReversalHostTransitionOutcome, ExternalReversalHostStoreError> {
-        panic!("a subscription charge reversal must not release a host-charge target")
     }
 }
 
@@ -411,7 +397,7 @@ async fn attest_refund(
 ) -> Result<ExternalReversalAttestationOutcome, Box<dyn Error>> {
     Ok(attest_external_reversal(
         harness.pool(),
-        &SubscriptionReversalHost,
+        &UnconfiguredHostChargeTargetStore,
         ProcessorChargeId::new(charge_id),
         ActorId::new(Uuid::from_u128(77)),
         ExternalReversalKind::Refund,

@@ -149,6 +149,14 @@ struct LockFirstAttemptTargets {
 
 #[async_trait]
 impl HostChargeTargetStore for LockFirstAttemptTargets {
+    async fn lock_target(
+        &self,
+        connection: &mut PgConnection,
+        target: syrup_rail::HostChargeTargetLock,
+    ) -> Result<(), HostChargeTargetError> {
+        ReconciliationTargets.lock_target(connection, target).await
+    }
+
     async fn preflight_target(
         &self,
         connection: &mut PgConnection,

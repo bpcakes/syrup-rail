@@ -4,66 +4,16 @@ use syrup_rail::{
     SubscriptionPaymentFailureDisposition,
 };
 
-/// Value-redacted failure returned by the host's manual-failure store.
-#[derive(Debug)]
-pub struct ManualAttemptFailureHostStoreError {
-    source: RedactedHostErrorSource,
-}
-
-impl ManualAttemptFailureHostStoreError {
-    /// Wraps a host error without exposing its value through ordinary error
-    /// formatting or the standard error-source chain.
-    pub fn new(source: impl Error + Send + Sync + 'static) -> Self {
-        Self {
-            source: RedactedHostErrorSource::new(source),
-        }
-    }
-
-    /// Returns the host error for explicit application-level inspection.
-    pub fn into_source(self) -> BoxError {
-        self.source.into_inner()
-    }
-}
-
-impl fmt::Display for ManualAttemptFailureHostStoreError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("manual attempt failure host target transition failed")
-    }
-}
-
-impl Error for ManualAttemptFailureHostStoreError {}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ManualAttemptFailureHostTransitionOutcome {
-    Changed,
-    Unchanged,
-}
-
-#[async_trait]
-pub trait ManualAttemptFailureHostStore: Send + Sync {
-    async fn lock_payment_failure_target(
-        &self,
-        connection: &mut PgConnection,
-        charge: ManualFailureHostCharge,
-    ) -> Result<(), ManualAttemptFailureHostStoreError>;
-
-    async fn mark_payment_failed(
-        &self,
-        connection: &mut PgConnection,
-        charge: ManualFailureHostCharge,
-    ) -> Result<ManualAttemptFailureHostTransitionOutcome, ManualAttemptFailureHostStoreError>;
-}
-
 pub async fn fail_review_required_attempt(
     pool: &PgPool,
     coordinator: &dyn BillingTransactionCoordinator,
-    host: &dyn ManualAttemptFailureHostStore,
+    host_charge_targets: &dyn HostChargeTargetStore,
     attempt_id: PaymentAttemptId,
 ) -> Result<ManualAttemptFailureOutcome, OperatorReviewError> {
     fail_review_required(
         pool,
         coordinator,
-        ManualFailureMode::Ordinary(host),
+        ManualFailureMode::Ordinary(host_charge_targets),
         attempt_id,
     )
     .await
@@ -102,7 +52,7 @@ pub async fn fail_review_required_renewal_for_retry(
 
 #[derive(Clone, Copy)]
 enum ManualFailureMode<'a> {
-    Ordinary(&'a dyn ManualAttemptFailureHostStore),
+    Ordinary(&'a dyn HostChargeTargetStore),
     RetryRenewal,
 }
 
@@ -114,6 +64,15 @@ impl ManualFailureMode<'_> {
                     && attempt.state().timestamps().submitted_at().is_some()
                     && attempt.state().resolution_code().is_none()))
     }
+}
+
+enum ManualFailureAction {
+    Failed {
+        attempt: Box<PaymentAttempt>,
+        events: Vec<BillingEvent>,
+    },
+    KeepOpen(Box<PaymentAttempt>),
+    NotFound,
 }
 
 async fn fail_review_required(
@@ -140,18 +99,19 @@ async fn fail_review_required(
         let target = preloaded.request().target();
         if let Some(plan_key) = target.plan_key() {
             lock_subscription_aggregate(connection, identity.subscriber_id(), plan_key).await?;
-        } else if let (Some(target_id), ManualFailureMode::Ordinary(host)) =
+        } else if let (Some(target_id), ManualFailureMode::Ordinary(targets)) =
             (target.host_charge_target_id(), mode)
         {
-            host.lock_payment_failure_target(
-                connection,
-                ManualFailureHostCharge::new(
-                    identity.billing_scope_id(),
-                    identity.subscriber_id(),
-                    target_id,
-                ),
-            )
-            .await?;
+            targets
+                .lock_target(
+                    connection,
+                    HostChargeTargetLock::new(
+                        identity.billing_scope_id(),
+                        identity.subscriber_id(),
+                        target_id,
+                    ),
+                )
+                .await?;
         }
 
         let Some(current) = lock_payment_attempt_by_id_on_connection(
@@ -161,7 +121,7 @@ async fn fail_review_required(
         )
         .await?
         else {
-            return Ok((ManualAttemptFailureOutcome::NotFound, Vec::new()));
+            return Ok(ManualFailureAction::NotFound);
         };
         if current.identity() != preloaded.identity() || current.request() != preloaded.request() {
             return Err(OperatorReviewError::InvalidState(INVALID_OPERATOR_STATE));
@@ -170,13 +130,13 @@ async fn fail_review_required(
             || (current.kind() != PaymentAttemptKind::SubscriptionPaymentMethodUpdate
                 && processor_charge_blocks_failure(connection, attempt_id, mode).await?)
         {
-            return Ok((ManualAttemptFailureOutcome::KeptOpen(current), Vec::new()));
+            return Ok(ManualFailureAction::KeepOpen(Box::new(current)));
         }
 
         if matches!(mode, ManualFailureMode::RetryRenewal)
             && !lock_retryable_subscription(connection, &current).await?
         {
-            return Ok((ManualAttemptFailureOutcome::KeptOpen(current), Vec::new()));
+            return Ok(ManualFailureAction::KeepOpen(Box::new(current)));
         }
 
         let evidence = review_required_manual_failure_evidence(&current);
@@ -185,19 +145,6 @@ async fn fail_review_required(
             return Err(OperatorReviewError::InvalidState(INVALID_OPERATOR_STATE));
         }
 
-        if let (Some(target_id), ManualFailureMode::Ordinary(host)) =
-            (current.request().target().host_charge_target_id(), mode)
-        {
-            host.mark_payment_failed(
-                connection,
-                ManualFailureHostCharge::new(
-                    identity.billing_scope_id(),
-                    identity.subscriber_id(),
-                    target_id,
-                ),
-            )
-            .await?;
-        }
         let attempt = lock_payment_attempt_by_id_on_connection(
             connection,
             identity.billing_scope_id(),
@@ -205,6 +152,48 @@ async fn fail_review_required(
         )
         .await?
         .ok_or(OperatorReviewError::InvalidState(INVALID_OPERATOR_STATE))?;
+
+        if let (Some(target_id), ManualFailureMode::Ordinary(targets)) =
+            (attempt.request().target().host_charge_target_id(), mode)
+        {
+            let resolved_at = attempt
+                .state()
+                .timestamps()
+                .resolved_at()
+                .ok_or(OperatorReviewError::InvalidState(INVALID_OPERATOR_STATE))?;
+            let transition_kind = if attempt.state().timestamps().submitted_at().is_some() {
+                HostChargeTargetTransitionKind::PaymentFailed
+            } else {
+                HostChargeTargetTransitionKind::ReleasedBeforeSubmission
+            };
+            let target_outcome = targets
+                .apply_transition(
+                    connection,
+                    HostChargeTargetTransition::new(
+                        identity.billing_scope_id(),
+                        identity.subscriber_id(),
+                        attempt_id,
+                        target_id,
+                        transition_kind,
+                        resolved_at,
+                    ),
+                )
+                .await?;
+            if !target_outcome.is_applied() {
+                tracing::warn!(
+                    target: "syrup_rail::host_charge_target",
+                    billing_scope_id = %identity.billing_scope_id().as_uuid(),
+                    subscriber_id = %identity.subscriber_id().as_uuid(),
+                    attempt_id = %attempt_id.as_uuid(),
+                    target_id = %target_id.as_uuid(),
+                    boundary = "manual_attempt_failure",
+                    ?target_outcome,
+                    "host target refused manual failure transition; keeping attempt open"
+                );
+                return Ok(ManualFailureAction::KeepOpen(Box::new(current)));
+            }
+        }
+
         let events = if attempt.kind() == PaymentAttemptKind::SubscriptionRenewal
             && attempt.state().timestamps().submitted_at().is_some()
             && attempt.state().resolution_code().is_none()
@@ -236,25 +225,40 @@ async fn fail_review_required(
         } else {
             Vec::new()
         };
-        Ok((ManualAttemptFailureOutcome::Failed(attempt), events))
+        Ok(ManualFailureAction::Failed {
+            attempt: Box::new(attempt),
+            events,
+        })
     }
     .await;
 
-    let (outcome, events) = match result {
+    let action = match result {
         Ok(value) => value,
         Err(error) => {
             let _ = transaction.rollback().await;
             return Err(error);
         }
     };
-    for event in &events {
-        if let Err(error) = transaction.append_event(event).await {
-            let _ = transaction.rollback().await;
-            return Err(error.into());
+    match action {
+        ManualFailureAction::Failed { attempt, events } => {
+            for event in &events {
+                if let Err(error) = transaction.append_event(event).await {
+                    let _ = transaction.rollback().await;
+                    return Err(error.into());
+                }
+            }
+            transaction.commit().await?;
+            Ok(ManualAttemptFailureOutcome::Failed(*attempt))
+        }
+        ManualFailureAction::KeepOpen(current) => {
+            transaction.rollback().await?;
+            Ok(ManualAttemptFailureOutcome::KeptOpen(*current))
+        }
+        ManualFailureAction::NotFound => {
+            transaction.rollback().await?;
+            Ok(ManualAttemptFailureOutcome::NotFound)
         }
     }
-    transaction.commit().await?;
-    Ok(outcome)
 }
 
 async fn lock_retryable_subscription(

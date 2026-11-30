@@ -414,8 +414,14 @@ otherwise the cycle's causal failure boundary.
 
 An operator resolves a parked late approval by refunding or voiding the exact
 charge outside Syrup Rail, verifying the full original amount, and calling
-`attest_external_reversal`; the attestation records
-`subscription_approved_period_expired` as its prior resolution. A verified
+`attest_external_reversal` with the host's `HostChargeTargetStore` (or
+`&UnconfiguredHostChargeTargetStore` when host charges are not configured); the
+attestation records `subscription_approved_period_expired` as its prior
+resolution. For host charges, `attest_external_reversal`,
+`fail_review_required_attempt`, and gateway lifecycle full-reversal
+reconciliation all acquire `HostChargeTargetStore::lock_target` before locking
+canonical attempt or processor-charge rows and apply fenced
+`HostChargeTargetTransition` values on the same transaction. A verified
 renewal or recovery reversal is stable terminal history: reconciliation no
 longer reclaims it, and a later observation of the original approval neither
 fails nor reopens review. The period can then be retired.

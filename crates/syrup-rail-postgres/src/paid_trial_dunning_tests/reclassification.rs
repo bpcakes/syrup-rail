@@ -1,26 +1,11 @@
 use super::*;
 use syrup_rail::{
-    ActorId, ExternalReversalHostChargeRelease, ExternalReversalKind, ExternalReversalReason,
-    GatewayTransactionId, ProcessorChargeId,
+    ActorId, ExternalReversalKind, ExternalReversalReason, GatewayTransactionId, ProcessorChargeId,
 };
 
 use crate::{
-    ExternalReversalAttestationOutcome, ExternalReversalHostStore, ExternalReversalHostStoreError,
-    ExternalReversalHostTransitionOutcome, attest_external_reversal,
+    ExternalReversalAttestationOutcome, UnconfiguredHostChargeTargetStore, attest_external_reversal,
 };
-
-struct NoHostTarget;
-
-#[async_trait]
-impl ExternalReversalHostStore for NoHostTarget {
-    async fn release(
-        &self,
-        _connection: &mut PgConnection,
-        _release: ExternalReversalHostChargeRelease,
-    ) -> Result<ExternalReversalHostTransitionOutcome, ExternalReversalHostStoreError> {
-        Ok(ExternalReversalHostTransitionOutcome::Unchanged)
-    }
-}
 
 #[tokio::test]
 async fn late_approval_and_reversal_preserve_terminal_failure_history_and_cancellation()
@@ -123,7 +108,7 @@ async fn late_approval_and_reversal_preserve_terminal_failure_history_and_cancel
     assert!(matches!(
         attest_external_reversal(
             &database.pool,
-            &NoHostTarget,
+            &UnconfiguredHostChargeTargetStore,
             ProcessorChargeId::new(charge_id),
             ActorId::new(Uuid::now_v7()),
             ExternalReversalKind::Refund,

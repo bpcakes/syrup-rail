@@ -348,7 +348,7 @@ async fn operator_retry_never_accelerates_past_provider_advice() -> Result<(), B
             fail_review_required_attempt(
                 &database.pool,
                 &coordinator,
-                &ExactManualFailureHost,
+                &UnconfiguredHostChargeTargetStore,
                 PaymentAttemptId::new(attempt_id),
             )
             .await?,

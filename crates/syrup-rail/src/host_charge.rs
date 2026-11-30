@@ -199,6 +199,41 @@ pub enum HostChargeTargetRejection {
     LedgerUnsafe,
 }
 
+/// Identifies one host-owned target whose row lock must be acquired before
+/// entering the canonical attempt and processor-charge ledgers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostChargeTargetLock {
+    billing_scope_id: BillingScopeId,
+    subscriber_id: SubscriberId,
+    target_id: HostChargeTargetId,
+}
+
+impl HostChargeTargetLock {
+    pub const fn new(
+        billing_scope_id: BillingScopeId,
+        subscriber_id: SubscriberId,
+        target_id: HostChargeTargetId,
+    ) -> Self {
+        Self {
+            billing_scope_id,
+            subscriber_id,
+            target_id,
+        }
+    }
+
+    pub const fn billing_scope_id(self) -> BillingScopeId {
+        self.billing_scope_id
+    }
+
+    pub const fn subscriber_id(self) -> SubscriberId {
+        self.subscriber_id
+    }
+
+    pub const fn target_id(self) -> HostChargeTargetId {
+        self.target_id
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostChargeTargetTransitionKind {
     Paid,
@@ -206,6 +241,8 @@ pub enum HostChargeTargetTransitionKind {
     /// submitted. This can occur before or after submission admission.
     ReleasedBeforeSubmission,
     PaymentFailed,
+    /// Releases a non-paid target after an operator attests that a parked or
+    /// compensating processor charge was externally refunded or voided.
     ReleasedAfterExternalReversal {
         kind: PaymentReversalKind,
     },

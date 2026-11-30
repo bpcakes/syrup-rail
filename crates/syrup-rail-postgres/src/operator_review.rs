@@ -1,14 +1,12 @@
-use std::{error::Error, fmt};
-
-use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use syrup_rail::{
     ActorId, AttemptReviewCursor, AttemptReviewPage, BillingEventSubject, BillingScopeId,
-    CurrencyCode, ExternalReversalAttestation, ExternalReversalHostChargeRelease,
-    ExternalReversalKind, ExternalReversalReason, GatewayAccountId, GatewayAvsResponse,
-    GatewayDiagnostic, GatewayOrderId, GatewayPaymentDescriptor, GatewayPaymentMethodReference,
-    GatewayTransactionId, HostChargeTargetId, ManualAttemptFailureOutcome, ManualFailureHostCharge,
+    CurrencyCode, ExternalReversalAttestation, ExternalReversalKind, ExternalReversalReason,
+    GatewayAccountId, GatewayAvsResponse, GatewayDiagnostic, GatewayOrderId,
+    GatewayPaymentDescriptor, GatewayPaymentMethodReference, GatewayTransactionId,
+    HostChargeTargetId, HostChargeTargetLock, HostChargeTargetNoChange, HostChargeTargetTransition,
+    HostChargeTargetTransitionKind, HostChargeTargetTransitionOutcome, ManualAttemptFailureOutcome,
     Money, OperatorReviewPageLimit, PaymentAttempt, PaymentAttemptId, PaymentAttemptKind,
     PaymentAttemptStatus, PaymentResolutionCode, PlanKey, ProcessorCharge, ProcessorChargeId,
     ProcessorChargeProgression, ProcessorChargeReviewCursor, ProcessorChargeReviewItem,
@@ -25,7 +23,7 @@ use crate::attempts::{
     lock_payment_attempt_by_id_on_connection, lock_subscription_aggregate,
     payment_attempt_from_row, set_enrollment_timeouts,
 };
-use crate::host_error::{BoxError, RedactedHostErrorSource};
+use crate::host_charges::{HostChargeTargetError, HostChargeTargetStore};
 use crate::processor_charge_persistence::{
     attestation_by_charge, attestation_matches_source, expected_final_resolution_code,
     expected_prior_resolution_code, parse_charge_state_code, parse_kind, parse_progression,
@@ -42,15 +40,8 @@ mod external_reversal;
 mod manual_failure;
 mod pages;
 
-pub use external_reversal::{
-    ExternalReversalAttestationOutcome, ExternalReversalHostStore, ExternalReversalHostStoreError,
-    ExternalReversalHostTransitionOutcome, attest_external_reversal,
-};
-pub use manual_failure::{
-    ManualAttemptFailureHostStore, ManualAttemptFailureHostStoreError,
-    ManualAttemptFailureHostTransitionOutcome, fail_review_required_attempt,
-    fail_review_required_renewal_for_retry,
-};
+pub use external_reversal::{ExternalReversalAttestationOutcome, attest_external_reversal};
+pub use manual_failure::{fail_review_required_attempt, fail_review_required_renewal_for_retry};
 pub use pages::{attempt_review_page, processor_charge_review_page};
 
 #[cfg(test)]
@@ -65,9 +56,7 @@ pub enum OperatorReviewError {
     #[error("{0}")]
     InvalidState(&'static str),
     #[error(transparent)]
-    Host(#[from] ExternalReversalHostStoreError),
-    #[error(transparent)]
-    ManualFailureHost(#[from] ManualAttemptFailureHostStoreError),
+    HostChargeTarget(#[from] HostChargeTargetError),
     #[error(transparent)]
     BillingTransaction(#[from] BillingTransactionError),
     #[error(transparent)]

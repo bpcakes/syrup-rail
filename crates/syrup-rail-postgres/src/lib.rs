@@ -120,7 +120,7 @@ pub use host_charges::{
     HostChargeLedgerAdmissionQuery, HostChargePreflightOutcome, HostChargeReservationDecision,
     HostChargeReservationOutcome, HostChargeStoreError, HostChargeSubmissionAdmission,
     HostChargeSubmissionDecision, HostChargeSubmissionOutcome, HostChargeTargetError,
-    HostChargeTargetReservation, HostChargeTargetStore,
+    HostChargeTargetReservation, HostChargeTargetStore, UnconfiguredHostChargeTargetStore,
     admit_host_charge_submission_in_transaction, host_charge_ledger_admission,
     preflight_host_charge_in_transaction, reserve_host_charge_in_transaction,
 };
@@ -141,11 +141,8 @@ pub use mode_verified_gateway::{
     GatewayAccountModeVerificationError, ModeVerifiedGateway, verify_gateway_account_mode,
 };
 pub use operator_review::{
-    ExternalReversalAttestationOutcome, ExternalReversalHostStore, ExternalReversalHostStoreError,
-    ExternalReversalHostTransitionOutcome, ManualAttemptFailureHostStore,
-    ManualAttemptFailureHostStoreError, ManualAttemptFailureHostTransitionOutcome,
-    OperatorReviewError, attempt_review_page, attest_external_reversal,
-    fail_review_required_attempt, fail_review_required_renewal_for_retry,
+    ExternalReversalAttestationOutcome, OperatorReviewError, attempt_review_page,
+    attest_external_reversal, fail_review_required_attempt, fail_review_required_renewal_for_retry,
     processor_charge_review_page,
 };
 pub use payment_attempt_diagnostics::{

@@ -8,10 +8,16 @@ use std::{
     time::Duration,
 };
 
+use async_trait::async_trait;
+use tokio::sync::Mutex;
+
 use super::*;
+use crate::host_charges::{
+    HostChargeReservationDecision, HostChargeSubmissionAdmission, HostChargeSubmissionDecision,
+    HostChargeTargetReservation, UnconfiguredHostChargeTargetStore,
+};
 use crate::test_support::{TestDatabase, create_gateway_account};
 use crate::transactions::{BillingTransaction, BillingTransactionSubjectState};
-use tokio::sync::Mutex;
 
 #[derive(Debug)]
 struct InjectedTestError;
@@ -94,46 +100,115 @@ impl BillingTransaction for TestTransaction {
     }
 }
 
-struct ExactManualFailureHost;
+#[derive(Default)]
+struct ExactManualFailureHost {
+    locks: AtomicU64,
+    transitions: AtomicU64,
+}
 
 #[async_trait]
-impl ManualAttemptFailureHostStore for ExactManualFailureHost {
-    async fn lock_payment_failure_target(
+impl HostChargeTargetStore for ExactManualFailureHost {
+    async fn lock_target(
         &self,
         connection: &mut PgConnection,
-        charge: ManualFailureHostCharge,
-    ) -> Result<(), ManualAttemptFailureHostStoreError> {
+        target: HostChargeTargetLock,
+    ) -> Result<(), HostChargeTargetError> {
+        self.locks.fetch_add(1, Ordering::SeqCst);
+        let locked_attempts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM pg_locks WHERE pid = pg_backend_pid() AND mode <> 'AccessShareLock' AND relation = 'billing_payment_attempts'::regclass",
+        )
+        .fetch_one(&mut *connection)
+        .await
+        .map_err(HostChargeTargetError::new)?;
+        assert_eq!(
+            locked_attempts, 0,
+            "host target lock must precede billing_payment_attempts locks"
+        );
         sqlx::query_scalar::<_, Uuid>(
-                "SELECT id FROM manual_failure_host_targets WHERE id = $1 AND billing_scope_id = $2 AND subscriber_id = $3 FOR UPDATE",
-            )
-            .bind(charge.target_id().as_uuid())
-            .bind(charge.billing_scope_id().as_uuid())
-            .bind(charge.subscriber_id().as_uuid())
-            .fetch_optional(connection)
-            .await
-            .map_err(ManualAttemptFailureHostStoreError::new)?;
+            "SELECT id FROM manual_failure_host_targets WHERE id = $1 AND billing_scope_id = $2 AND subscriber_id = $3 FOR UPDATE",
+        )
+        .bind(target.target_id().as_uuid())
+        .bind(target.billing_scope_id().as_uuid())
+        .bind(target.subscriber_id().as_uuid())
+        .fetch_optional(connection)
+        .await
+        .map_err(HostChargeTargetError::new)?;
         Ok(())
     }
 
-    async fn mark_payment_failed(
+    async fn preflight_target(
+        &self,
+        _connection: &mut PgConnection,
+        _reservation: &HostChargeTargetReservation,
+    ) -> Result<HostChargeReservationDecision, HostChargeTargetError> {
+        unreachable!("operator review never preflights reservation")
+    }
+
+    async fn reserve_target(
+        &self,
+        _connection: &mut PgConnection,
+        _reservation: &HostChargeTargetReservation,
+    ) -> Result<HostChargeReservationDecision, HostChargeTargetError> {
+        unreachable!("operator review never reserves target")
+    }
+
+    async fn ensure_submission_admitted(
+        &self,
+        _connection: &mut PgConnection,
+        _admission: &HostChargeSubmissionAdmission,
+    ) -> Result<HostChargeSubmissionDecision, HostChargeTargetError> {
+        unreachable!("operator review never admits submission")
+    }
+
+    async fn apply_transition(
         &self,
         connection: &mut PgConnection,
-        charge: ManualFailureHostCharge,
-    ) -> Result<ManualAttemptFailureHostTransitionOutcome, ManualAttemptFailureHostStoreError> {
-        let result = sqlx::query(
-                "UPDATE manual_failure_host_targets SET status = 'payment_failed' WHERE id = $1 AND billing_scope_id = $2 AND subscriber_id = $3 AND status = 'pending'",
-            )
-            .bind(charge.target_id().as_uuid())
-            .bind(charge.billing_scope_id().as_uuid())
-            .bind(charge.subscriber_id().as_uuid())
+        transition: HostChargeTargetTransition,
+    ) -> Result<HostChargeTargetTransitionOutcome, HostChargeTargetError> {
+        self.transitions.fetch_add(1, Ordering::SeqCst);
+        let current = sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT attempt_id, status FROM manual_failure_host_targets WHERE id = $1 AND billing_scope_id = $2 AND subscriber_id = $3 FOR UPDATE",
+        )
+        .bind(transition.target_id().as_uuid())
+        .bind(transition.billing_scope_id().as_uuid())
+        .bind(transition.subscriber_id().as_uuid())
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(HostChargeTargetError::new)?;
+        let Some((attempt_id, status)) = current else {
+            return Ok(HostChargeTargetTransitionOutcome::Unchanged {
+                reason: HostChargeTargetNoChange::Missing,
+            });
+        };
+        if attempt_id != transition.attempt_id().into_uuid() {
+            return Ok(HostChargeTargetTransitionOutcome::StaleTarget);
+        }
+        let next_status = match transition.kind() {
+            HostChargeTargetTransitionKind::ReleasedBeforeSubmission => {
+                "released_before_submission"
+            }
+            HostChargeTargetTransitionKind::PaymentFailed => "payment_failed",
+            _ => {
+                return Ok(HostChargeTargetTransitionOutcome::Unchanged {
+                    reason: HostChargeTargetNoChange::InapplicableState,
+                });
+            }
+        };
+        if status == next_status {
+            return Ok(HostChargeTargetTransitionOutcome::ExactReplay);
+        }
+        if status != "pending" {
+            return Ok(HostChargeTargetTransitionOutcome::Unchanged {
+                reason: HostChargeTargetNoChange::InapplicableState,
+            });
+        }
+        sqlx::query("UPDATE manual_failure_host_targets SET status = $2 WHERE id = $1")
+            .bind(transition.target_id().as_uuid())
+            .bind(next_status)
             .execute(connection)
             .await
-            .map_err(ManualAttemptFailureHostStoreError::new)?;
-        Ok(if result.rows_affected() == 1 {
-            ManualAttemptFailureHostTransitionOutcome::Changed
-        } else {
-            ManualAttemptFailureHostTransitionOutcome::Unchanged
-        })
+            .map_err(HostChargeTargetError::new)?;
+        Ok(HostChargeTargetTransitionOutcome::Applied)
     }
 }
 

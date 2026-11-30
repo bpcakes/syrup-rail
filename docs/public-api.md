@@ -408,7 +408,19 @@ operators, or provide an operator interface.
 who has independently established that an attempt with no gateway reference
 and no approval evidence had no financial effect. Attempts with either kind of
 evidence remain open for stronger reconciliation or reversal evidence rather
-than being expired automatically.
+than being expired automatically. Both `attest_external_reversal` and
+`fail_review_required_attempt` accept `&dyn HostChargeTargetStore` (pass
+`&UnconfiguredHostChargeTargetStore` on subscription-only deployments): they
+invoke `HostChargeTargetStore::lock_target` before locking canonical attempt or
+processor-charge rows, then route target transitions through `apply_transition`
+with `attempt_id` fencing (`ReleasedAfterExternalReversal`,
+`ReleasedBeforeSubmission`, or `PaymentFailed`). In `attest_external_reversal`,
+`ReleaseUnsafe` and `StaleTarget` commit the charge attestation while leaving
+other charges or another attempt's target intact, whereas `Missing` or
+`InapplicableState` rolls back and returns
+`ExternalReversalAttestationOutcome::HostTargetTransitionSkipped`. In
+`fail_review_required_attempt`, a refused target transition rolls back the
+attempt update and returns `ManualAttemptFailureOutcome::KeptOpen`.
 
 Hosts upgrading from 0.2.0 must add the subscription-charge and host-charge
 cleanup phases to their existing loop when applicable.

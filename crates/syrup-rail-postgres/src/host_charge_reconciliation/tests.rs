@@ -24,6 +24,27 @@ struct ReconciliationTargets;
 
 #[async_trait]
 impl HostChargeTargetStore for ReconciliationTargets {
+    async fn lock_target(
+        &self,
+        connection: &mut PgConnection,
+        target: syrup_rail::HostChargeTargetLock,
+    ) -> Result<(), HostChargeTargetError> {
+        sqlx::query_scalar::<_, Uuid>(
+            r#"
+            SELECT id FROM host_reconciliation_targets
+            WHERE id = $1 AND billing_scope_id = $2 AND subscriber_id = $3
+            FOR UPDATE
+            "#,
+        )
+        .bind(target.target_id().as_uuid())
+        .bind(target.billing_scope_id().as_uuid())
+        .bind(target.subscriber_id().as_uuid())
+        .fetch_optional(connection)
+        .await
+        .map_err(HostChargeTargetError::new)?;
+        Ok(())
+    }
+
     async fn preflight_target(
         &self,
         _connection: &mut PgConnection,
