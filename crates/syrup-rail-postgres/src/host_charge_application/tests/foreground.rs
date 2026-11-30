@@ -549,13 +549,12 @@ async fn host_charge_persists_avs_allows_retry_after_decline_and_replays_cross_r
             HostChargeReservationOutcome::Reserved(_)
         ));
         tx.commit().await?;
-        let mut tx = database.pool.begin().await?;
+        let tx = database.pool.begin().await?;
         assert!(matches!(
-            admit_host_charge_submission_in_transaction(&mut tx, &TestTargets, &replay_reservation)
+            admit_host_charge_submission_with_transaction(tx, &TestTargets, &replay_reservation)
                 .await?,
-            HostChargeSubmissionOutcome::Admitted(_)
+            HostChargeAdmissionOutcome::Admitted(_)
         ));
-        tx.commit().await?;
         let parked_without_avs = approved_outcome("host_txn_avs_parked");
         let parked = park_host_charge_approved(
             &database.pool,

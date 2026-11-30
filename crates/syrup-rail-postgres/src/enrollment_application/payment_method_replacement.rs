@@ -11,7 +11,6 @@ use syrup_rail::{
     PaymentCardDisplay, PaymentMethodId, PaymentResolutionCode, ProcessorChargeProgression,
     ProcessorChargeRole, ProcessorEvidence, ReplaceSubscriptionPaymentMethod,
     SubscriptionEnrollmentPaymentResult, SubscriptionPaymentMethodReplacement,
-    SubscriptionPaymentMethodReplacementSubmissionOutcome,
     SubscriptionPaymentMethodReplacementSubmissionRejection,
 };
 
@@ -50,12 +49,27 @@ use approval::{
 
 /// One committed final-admission result authorizing exactly one immediate
 /// Customer Vault mutation.
+#[must_use = "admitted attempts durably record submission authority and must be submitted or explicitly restored before provider I/O"]
 pub struct AdmittedSubscriptionPaymentMethodReplacement {
     reservation: SubscriptionPaymentMethodReplacement,
     attempt: PaymentAttempt,
 }
 
 impl AdmittedSubscriptionPaymentMethodReplacement {
+    pub(super) const fn new(
+        reservation: SubscriptionPaymentMethodReplacement,
+        attempt: PaymentAttempt,
+    ) -> Self {
+        Self {
+            reservation,
+            attempt,
+        }
+    }
+
+    pub const fn reservation(&self) -> &SubscriptionPaymentMethodReplacement {
+        &self.reservation
+    }
+
     pub const fn attempt(&self) -> &PaymentAttempt {
         &self.attempt
     }
@@ -71,6 +85,7 @@ impl fmt::Debug for AdmittedSubscriptionPaymentMethodReplacement {
     }
 }
 
+#[must_use]
 #[derive(Debug)]
 pub enum SubscriptionPaymentMethodReplacementAdmissionOutcome {
     Admitted(Box<AdmittedSubscriptionPaymentMethodReplacement>),
@@ -105,40 +120,6 @@ impl SubscriptionPaymentMethodReplacementProviderResult {
             Self::Payment(payment) | Self::NotSubmitted { payment, .. } => payment,
         }
     }
-}
-
-/// Commits final payment-method replacement admission before exposing its
-/// one-shot Customer Vault capability.
-pub async fn admit_subscription_payment_method_replacement(
-    pool: &PgPool,
-    reservation: &SubscriptionPaymentMethodReplacement,
-) -> Result<
-    SubscriptionPaymentMethodReplacementAdmissionOutcome,
-    SubscriptionEnrollmentApplicationError,
-> {
-    let mut transaction = pool.begin().await?;
-    let outcome = crate::admit_subscription_payment_method_replacement_in_transaction(
-        &mut transaction,
-        reservation,
-    )
-    .await?;
-    transaction.commit().await?;
-    Ok(match outcome {
-        SubscriptionPaymentMethodReplacementSubmissionOutcome::Admitted(attempt) => {
-            SubscriptionPaymentMethodReplacementAdmissionOutcome::Admitted(Box::new(
-                AdmittedSubscriptionPaymentMethodReplacement {
-                    reservation: reservation.clone(),
-                    attempt,
-                },
-            ))
-        }
-        SubscriptionPaymentMethodReplacementSubmissionOutcome::AlreadyAdmitted(attempt) => {
-            SubscriptionPaymentMethodReplacementAdmissionOutcome::AlreadyAdmitted(attempt)
-        }
-        SubscriptionPaymentMethodReplacementSubmissionOutcome::Rejected { attempt, reason } => {
-            SubscriptionPaymentMethodReplacementAdmissionOutcome::Rejected { attempt, reason }
-        }
-    })
 }
 
 /// Performs the one Customer Vault mutation authorized by committed admission.

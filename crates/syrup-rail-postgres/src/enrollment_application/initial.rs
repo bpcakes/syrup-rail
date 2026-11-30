@@ -9,9 +9,7 @@ use syrup_rail::{
     PaymentAttemptId, PaymentAttemptStatus, PaymentMethodId, PaymentResolutionCode,
     ProcessorChargeProgression, ProcessorChargeRole, ProcessorEvidence,
     SubscriptionDiscountDuration, SubscriptionDiscountKind, SubscriptionEnrollmentPaymentResult,
-    SubscriptionEnrollmentReservation, SubscriptionEnrollmentSubmissionOutcome,
-    SubscriptionEnrollmentSubmissionRejection, SubscriptionId, SubscriptionPhase,
-    next_billing_period,
+    SubscriptionEnrollmentReservation, SubscriptionId, SubscriptionPhase, next_billing_period,
 };
 use uuid::Uuid;
 
@@ -48,12 +46,27 @@ use approval::apply_approved_outcome;
 
 /// One committed final-admission result that authorizes exactly one immediate
 /// provider submission by consuming this value.
+#[must_use = "admitted attempts durably record submission authority and must be submitted or explicitly restored before provider I/O"]
 pub struct AdmittedSubscriptionEnrollment {
     reservation: SubscriptionEnrollmentReservation,
     attempt: PaymentAttempt,
 }
 
 impl AdmittedSubscriptionEnrollment {
+    pub(super) const fn new(
+        reservation: SubscriptionEnrollmentReservation,
+        attempt: PaymentAttempt,
+    ) -> Self {
+        Self {
+            reservation,
+            attempt,
+        }
+    }
+
+    pub const fn reservation(&self) -> &SubscriptionEnrollmentReservation {
+        &self.reservation
+    }
+
     pub const fn attempt(&self) -> &PaymentAttempt {
         &self.attempt
     }
@@ -69,13 +82,14 @@ impl fmt::Debug for AdmittedSubscriptionEnrollment {
     }
 }
 
+#[must_use]
 #[derive(Debug)]
 pub enum SubscriptionEnrollmentAdmissionOutcome {
     Admitted(Box<AdmittedSubscriptionEnrollment>),
     AlreadyAdmitted(PaymentAttempt),
     Rejected {
         attempt: PaymentAttempt,
-        reason: SubscriptionEnrollmentSubmissionRejection,
+        reason: syrup_rail::SubscriptionEnrollmentSubmissionRejection,
     },
 }
 
@@ -103,39 +117,6 @@ impl SubscriptionEnrollmentProviderResult {
             Self::Payment(payment) | Self::NotSubmitted { payment, .. } => payment,
         }
     }
-}
-/// Owns and commits final enrollment admission before exposing a one-shot
-/// submission capability. A rolled-back transaction can never yield the
-/// capability consumed by [`submit_admitted_subscription_enrollment`].
-pub async fn admit_subscription_enrollment_submission(
-    pool: &PgPool,
-    offers: &dyn crate::SubscriptionOfferStore,
-    reservation: &SubscriptionEnrollmentReservation,
-) -> Result<SubscriptionEnrollmentAdmissionOutcome, SubscriptionEnrollmentApplicationError> {
-    let mut transaction = pool.begin().await?;
-    let outcome = crate::admit_subscription_enrollment_submission_in_transaction(
-        &mut transaction,
-        offers,
-        reservation,
-    )
-    .await?;
-    transaction.commit().await?;
-    Ok(match outcome {
-        SubscriptionEnrollmentSubmissionOutcome::Admitted(attempt) => {
-            SubscriptionEnrollmentAdmissionOutcome::Admitted(Box::new(
-                AdmittedSubscriptionEnrollment {
-                    reservation: reservation.clone(),
-                    attempt,
-                },
-            ))
-        }
-        SubscriptionEnrollmentSubmissionOutcome::AlreadyAdmitted(attempt) => {
-            SubscriptionEnrollmentAdmissionOutcome::AlreadyAdmitted(attempt)
-        }
-        SubscriptionEnrollmentSubmissionOutcome::Rejected { attempt, reason } => {
-            SubscriptionEnrollmentAdmissionOutcome::Rejected { attempt, reason }
-        }
-    })
 }
 
 /// Performs the one provider sale authorized by a committed final admission,

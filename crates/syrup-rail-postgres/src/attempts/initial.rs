@@ -391,7 +391,7 @@ pub async fn preflight_subscription_enrollment_in_transaction(
 /// the caller invokes the sale. A wrong-mode caller leaves the prepared attempt
 /// intact for the matching deployment; other semantic rejections terminally
 /// fail it.
-pub async fn admit_subscription_enrollment_submission_in_transaction(
+pub(crate) async fn admit_subscription_enrollment_submission_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     offers: &dyn crate::SubscriptionOfferStore,
     reservation: &SubscriptionEnrollmentReservation,

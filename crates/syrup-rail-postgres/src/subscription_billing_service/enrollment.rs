@@ -128,13 +128,10 @@ impl SubscriptionBillingService {
         };
 
         if let Some(scope) = self.active_cooldown(&account).await? {
-            return self
-                .resolve_subscriber_readiness_failure(
-                    SubscriberInitiatedReservation::Initial(&reservation),
-                    SubscriberReadinessFailure::Cooldown(scope),
-                    OutcomeResolutionBoundary::AdmittedNotSubmitted,
-                )
-                .await;
+            let payment =
+                abort_admitted_subscription_enrollment_for_cooldown(&self.pool, admission, scope)
+                    .await?;
+            return Self::surface_subscriber_cooldown(scope, payment);
         }
         match submit_admitted_subscription_enrollment(
             &self.pool,

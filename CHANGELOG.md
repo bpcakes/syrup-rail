@@ -11,6 +11,26 @@ unchanged.
 
 ### Action required for hosts
 
+- Replace any low-level call to `admit_subscription_enrollment_submission_in_transaction`,
+  `admit_subscription_payment_method_replacement_in_transaction`,
+  `admit_subscription_recovery_submission_in_transaction`,
+  `admit_subscription_renewal_submission_in_transaction`, or
+  `admit_host_charge_submission_in_transaction` (and `HostChargeSubmissionOutcome`)
+  with the committing `admit_*` or top-level transaction-consuming
+  `admit_*_with_transaction` functions that mint `#[must_use]` `Admitted*`
+  capabilities. Do not silently drop an `Admitted*` capability if a pre-I/O
+  check fails: pass it to `restore_admitted_*_before_submission`,
+  `abort_admitted_subscription_renewal_before_submission`, or
+  `abort_admitted_*_for_cooldown`. Also migrate calls to the deprecated
+  implicit-`Disabled` wrappers (`reserve_subscription_renewal_in_transaction`,
+  `admit_subscription_renewal_submission`, and
+  `admit_subscription_recovery_submission`) to their explicit
+  `SubscriptionPeriodExpiryPolicy` counterparts
+  (`reserve_subscription_renewal_with_policy_in_transaction`,
+  `admit_subscription_renewal_submission_with_policy` /
+  `admit_subscription_renewal_submission_with_transaction`, and
+  `admit_subscription_recovery_submission_with_policy` /
+  `admit_subscription_recovery_submission_with_transaction`).
 - Unify operator-review host-target callbacks onto `HostChargeTargetStore`:
   `ExternalReversalHostStore`, `ExternalReversalHostStoreError`,
   `ExternalReversalHostTransitionOutcome`, `ExternalReversalHostChargeRelease`,
@@ -60,6 +80,37 @@ unchanged.
 
 ### Added
 
+- Explicit low-level submission-authority, readiness, and cooldown primitives in
+  `syrup-rail-postgres`: `#[must_use]` on all five `Admitted*` capabilities and
+  `*AdmissionOutcome` enums (`reservation()` accessors added); top-level
+  transaction-consuming `admit_subscription_enrollment_submission_with_transaction`,
+  `admit_subscription_payment_method_replacement_with_transaction`,
+  `admit_subscription_renewal_submission_with_transaction`, and
+  `admit_host_charge_submission_with_transaction`; explicit expiry-policy
+  `reserve_subscription_renewal_with_policy_in_transaction`,
+  `admit_subscription_renewal_submission_with_policy`, and
+  `admit_subscription_recovery_submission_with_policy`; pre-I/O capability
+  restoration/abort functions
+  (`restore_admitted_subscription_enrollment_before_submission`,
+  `restore_admitted_subscription_recovery_before_submission`,
+  `restore_admitted_subscription_payment_method_replacement_before_submission`,
+  `restore_admitted_host_charge_before_submission`, and
+  `abort_admitted_subscription_renewal_before_submission`); and unified
+  cooldown/readiness helpers (`GatewayCooldownError`,
+  `PreparedAttemptReadinessResolution`, `SubscriptionReadinessResolution`,
+  `HostChargeReadinessResolution`, `check_gateway_mutation_cooldown`,
+  `record_gateway_provider_rate_limit_cooldown`,
+  `resolve_subscription_enrollment_readiness_failure`,
+  `resolve_subscription_payment_method_replacement_readiness_failure`,
+  `resolve_subscription_renewal_readiness_failure`,
+  `resolve_host_charge_readiness_failure`,
+  `resolve_*_cooldown_before_submission`, and `abort_admitted_*_for_cooldown`),
+  plus `host_charge_review_can_retire_submission` and durable pre-submission
+  fencing in `submit_admitted_host_charge` /
+  `restore_admitted_host_charge_before_submission` so stale `AdmittedHostCharge`
+  capabilities cannot send a sale after reconciliation moves an attempt out of
+  `Pending` and retiring an unsubmitted capability clears `submitted_at` to
+  unlock manual failure.
 - `HostChargeTargetLock`, `HostChargeTargetStore::lock_target`,
   `UnconfiguredHostChargeTargetStore`, `ExternalReversalKind::payment_reversal_kind`,
   and `ExternalReversalAttestationOutcome::HostTargetTransitionSkipped`.

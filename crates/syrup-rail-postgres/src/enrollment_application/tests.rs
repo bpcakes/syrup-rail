@@ -1,4 +1,5 @@
 // agentic-loc-exception: Shared test fixtures remain under the absolute limit; split follow-up is tracked separately.
+#![allow(deprecated)]
 
 use std::{
     collections::VecDeque,
@@ -695,4 +696,5 @@ mod fixture;
 mod foreground;
 use fixture::{application_fixture, enrollment_fixture};
 mod statement_descriptor;
+mod submission_guard;
 mod unit;

@@ -335,7 +335,7 @@ pub enum HostChargeReservationOutcome {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum HostChargeSubmissionOutcome {
+pub(crate) enum HostChargeSubmissionOutcome {
     Admitted(PaymentAttempt),
     AlreadyAdmitted(PaymentAttempt),
     Rejected {
@@ -566,7 +566,7 @@ pub async fn reserve_host_charge_in_transaction(
     })
 }
 
-pub async fn admit_host_charge_submission_in_transaction(
+pub(crate) async fn admit_host_charge_submission_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     targets: &dyn HostChargeTargetStore,
     reservation: &HostChargeReservation,

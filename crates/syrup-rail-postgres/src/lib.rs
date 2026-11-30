@@ -30,6 +30,7 @@ mod payment_method_metadata;
 mod period_expiry;
 mod processor_charge_persistence;
 mod processor_charges;
+mod readiness;
 mod reconciliation;
 mod renewal;
 mod renewal_failure;
@@ -47,17 +48,21 @@ mod subscription_persistence;
 mod test_support;
 mod transactions;
 
+#[allow(deprecated)]
+pub use attempts::reserve_subscription_renewal_in_transaction;
 pub use attempts::{
-    PaymentAttemptStoreError, admit_subscription_enrollment_submission_in_transaction,
-    admit_subscription_payment_method_replacement_in_transaction,
-    admit_subscription_recovery_submission_in_transaction,
-    admit_subscription_renewal_submission_in_transaction,
-    find_payment_attempt_by_id_in_transaction, lock_payment_attempt_by_idempotency_in_transaction,
+    PaymentAttemptStoreError, find_payment_attempt_by_id_in_transaction,
+    lock_payment_attempt_by_idempotency_in_transaction,
     preflight_subscription_enrollment_in_transaction,
     preflight_subscription_payment_method_replacement_in_transaction,
     preflight_subscription_recovery_in_transaction, reserve_subscription_enrollment_in_transaction,
     reserve_subscription_payment_method_replacement_in_transaction,
-    reserve_subscription_recovery_in_transaction, reserve_subscription_renewal_in_transaction,
+    reserve_subscription_recovery_in_transaction,
+    reserve_subscription_renewal_with_policy_in_transaction,
+};
+pub(crate) use attempts::{
+    admit_subscription_enrollment_submission_in_transaction,
+    admit_subscription_payment_method_replacement_in_transaction,
 };
 pub use billing_portal::{
     SubscriptionBillingPortalQueryError, subscription_billing_portal,
@@ -85,9 +90,15 @@ pub use enrollment_application::{
     SubscriptionEnrollmentProviderResult, SubscriptionPaymentMethodReplacementAdmissionOutcome,
     SubscriptionPaymentMethodReplacementProviderResult, SubscriptionRecoveryAdmissionOutcome,
     SubscriptionRecoveryProviderResult, SubscriptionRenewalAdmissionOutcome,
-    SubscriptionRenewalProviderResult, admit_subscription_enrollment_submission,
-    admit_subscription_payment_method_replacement, admit_subscription_recovery_submission,
-    admit_subscription_recovery_submission_with_transaction, admit_subscription_renewal_submission,
+    SubscriptionRenewalProviderResult, abort_admitted_subscription_renewal_before_submission,
+    admit_subscription_enrollment_submission,
+    admit_subscription_enrollment_submission_with_transaction,
+    admit_subscription_payment_method_replacement,
+    admit_subscription_payment_method_replacement_with_transaction,
+    admit_subscription_recovery_submission_with_policy,
+    admit_subscription_recovery_submission_with_transaction,
+    admit_subscription_renewal_submission_with_policy,
+    admit_subscription_renewal_submission_with_transaction,
     apply_reconciled_subscription_enrollment_gateway_outcome,
     apply_reconciled_subscription_payment_method_replacement_gateway_outcome,
     apply_reconciled_subscription_recovery_gateway_outcome,
@@ -95,9 +106,16 @@ pub use enrollment_application::{
     apply_subscription_enrollment_gateway_outcome,
     apply_subscription_payment_method_replacement_gateway_outcome,
     apply_subscription_recovery_gateway_outcome, apply_subscription_renewal_gateway_outcome,
+    restore_admitted_subscription_enrollment_before_submission,
+    restore_admitted_subscription_payment_method_replacement_before_submission,
+    restore_admitted_subscription_recovery_before_submission,
     submit_admitted_subscription_enrollment,
     submit_admitted_subscription_payment_method_replacement, submit_admitted_subscription_recovery,
     submit_admitted_subscription_renewal,
+};
+#[allow(deprecated)]
+pub use enrollment_application::{
+    admit_subscription_recovery_submission, admit_subscription_renewal_submission,
 };
 pub use entitlement::{
     AdmittedEntitlementWriteTransaction, EntitlementGuardError, EntitlementQueryError,
@@ -109,8 +127,10 @@ pub use grants::{
 };
 pub use host_charge_application::{
     AdmittedHostCharge, HostChargeAdmissionOutcome, HostChargeApplicationError,
-    HostChargeProviderResult, admit_host_charge_submission, apply_host_charge_gateway_outcome,
-    apply_reconciled_host_charge_gateway_outcome, submit_admitted_host_charge,
+    HostChargeProviderResult, admit_host_charge_submission,
+    admit_host_charge_submission_with_transaction, apply_host_charge_gateway_outcome,
+    apply_reconciled_host_charge_gateway_outcome, restore_admitted_host_charge_before_submission,
+    submit_admitted_host_charge,
 };
 pub use host_charge_reconciliation::{
     StaleHostChargeCleanupSummary, fail_stale_unsubmitted_host_charges,
@@ -119,10 +139,12 @@ pub use host_charges::{
     HostChargeLedgerAdmission, HostChargeLedgerAdmissionError, HostChargeLedgerAdmissionMode,
     HostChargeLedgerAdmissionQuery, HostChargePreflightOutcome, HostChargeReservationDecision,
     HostChargeReservationOutcome, HostChargeStoreError, HostChargeSubmissionAdmission,
-    HostChargeSubmissionDecision, HostChargeSubmissionOutcome, HostChargeTargetError,
-    HostChargeTargetReservation, HostChargeTargetStore, UnconfiguredHostChargeTargetStore,
-    admit_host_charge_submission_in_transaction, host_charge_ledger_admission,
+    HostChargeSubmissionDecision, HostChargeTargetError, HostChargeTargetReservation,
+    HostChargeTargetStore, UnconfiguredHostChargeTargetStore, host_charge_ledger_admission,
     preflight_host_charge_in_transaction, reserve_host_charge_in_transaction,
+};
+pub(crate) use host_charges::{
+    HostChargeSubmissionOutcome, admit_host_charge_submission_in_transaction,
 };
 pub use lifecycle_quarantine::{
     GatewayLifecycleQuarantineAlert, GatewayLifecycleQuarantineResolutionOutcome,
@@ -164,6 +186,24 @@ pub use processor_charges::{
     ProcessorChargeStoreError, observe_processor_charge_in_transaction,
     store_compensating_processor_charge, transition_processor_charge_in_transaction,
 };
+pub use readiness::{
+    GatewayCooldownError, HostChargeReadinessResolution, PreparedAttemptReadinessResolution,
+    SubscriptionReadinessResolution, SubscriptionRecoveryReadinessResolution,
+    abort_admitted_host_charge_for_cooldown, abort_admitted_subscription_enrollment_for_cooldown,
+    abort_admitted_subscription_payment_method_replacement_for_cooldown,
+    abort_admitted_subscription_recovery_for_cooldown,
+    abort_admitted_subscription_renewal_for_cooldown, check_gateway_mutation_cooldown,
+    record_gateway_provider_rate_limit_cooldown, resolve_host_charge_cooldown_before_submission,
+    resolve_host_charge_readiness_failure,
+    resolve_subscription_enrollment_cooldown_before_submission,
+    resolve_subscription_enrollment_readiness_failure,
+    resolve_subscription_payment_method_replacement_cooldown_before_submission,
+    resolve_subscription_payment_method_replacement_readiness_failure,
+    resolve_subscription_recovery_cooldown_before_submission,
+    resolve_subscription_recovery_readiness_failure,
+    resolve_subscription_renewal_cooldown_before_submission,
+    resolve_subscription_renewal_readiness_failure,
+};
 pub use reconciliation::{
     ExactQueryObservation, ProcessorChargeClassificationSummary, apply_exact_query_observation,
     claim_exact_reconciliation_attempts, classify_pending_processor_charges,
@@ -186,8 +226,7 @@ pub use schema_contract::{
 };
 pub use subscription_billing_service::{
     GatewayMutationCooldownScope, SubscriptionBillingService, SubscriptionBillingServiceError,
-    SubscriptionBillingServiceErrorDisposition, SubscriptionRecoveryReadinessResolution,
-    resolve_subscription_recovery_readiness_failure,
+    SubscriptionBillingServiceErrorDisposition,
 };
 pub use transactions::{
     BillingEventWriteError, BillingTransaction, BillingTransactionCoordinator,

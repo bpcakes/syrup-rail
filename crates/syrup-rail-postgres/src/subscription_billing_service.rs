@@ -8,16 +8,16 @@ use syrup_rail::{
     ChargeHostTarget, ChargeRenewal, ClearSubscriptionDiscount, EndUserMutationAdmission,
     EndUserMutationAdmissionResult, EndUserMutationCommand, EndUserMutationOperation,
     EnrollSubscription, GatewayAccountId, GatewayAccountMode, GatewayDiagnostic, GatewayError,
-    GatewayNotSubmittedError, GatewayPaymentDescriptor, GatewayPaymentOutcome, GatewayProviderKey,
-    GatewayResolutionError, GatewayResolver, HostChargePaymentResult, HostChargeReservation,
-    HostChargeTargetRejection, PaymentAttempt, PaymentAttemptId, PaymentAttemptKind,
-    PaymentAttemptStatus, PaymentResolutionCode, ProcessorEvidence, RecoverSubscriptionPayment,
-    ReplaceSubscriptionPaymentMethod, SubscriptionDiscountClaim, SubscriptionDiscountClaimOutcome,
-    SubscriptionDiscountClearOutcome, SubscriptionEnrollmentPaymentResult,
-    SubscriptionEnrollmentPreflightOutcome, SubscriptionEnrollmentReservation,
-    SubscriptionEnrollmentReservationBuildError, SubscriptionEnrollmentReservationOutcome,
-    SubscriptionEnrollmentReservationRejection, SubscriptionEnrollmentSubmissionRejection,
-    SubscriptionPaymentMethodReplacement, SubscriptionPaymentMethodReplacementPreflightOutcome,
+    GatewayNotSubmittedError, GatewayPaymentOutcome, GatewayProviderKey, GatewayResolutionError,
+    GatewayResolver, HostChargePaymentResult, HostChargeReservation, HostChargeTargetRejection,
+    PaymentAttempt, PaymentAttemptId, PaymentAttemptKind, PaymentAttemptStatus,
+    PaymentResolutionCode, RecoverSubscriptionPayment, ReplaceSubscriptionPaymentMethod,
+    SubscriptionDiscountClaim, SubscriptionDiscountClaimOutcome, SubscriptionDiscountClearOutcome,
+    SubscriptionEnrollmentPaymentResult, SubscriptionEnrollmentPreflightOutcome,
+    SubscriptionEnrollmentReservation, SubscriptionEnrollmentReservationBuildError,
+    SubscriptionEnrollmentReservationOutcome, SubscriptionEnrollmentReservationRejection,
+    SubscriptionEnrollmentSubmissionRejection, SubscriptionPaymentMethodReplacement,
+    SubscriptionPaymentMethodReplacementPreflightOutcome,
     SubscriptionPaymentMethodReplacementRejection,
     SubscriptionPaymentMethodReplacementReservationOutcome,
     SubscriptionPaymentMethodReplacementSubmissionRejection, SubscriptionRecoveryPreflightOutcome,
@@ -50,20 +50,26 @@ use crate::{
     apply_reconciled_subscription_payment_method_replacement_gateway_outcome,
     apply_reconciled_subscription_recovery_gateway_outcome,
     apply_reconciled_subscription_renewal_gateway_outcome,
-    attempts::{AttemptResolutionStatus, LocalAttemptPolicy},
+    attempts::LocalAttemptPolicy,
     enrollment_application::admit_subscription_renewal_submission_with_policy,
     enrollment_application::{
-        OutcomeApplication, OutcomeResolutionBoundary, OutcomeResolutionCommand, RateLimitCooldown,
-        RateLimitCooldownPersistence, payment_result_for_attempt,
-        persist_bound_provider_rate_limit_cooldown, resolve_non_approved_outcome,
-        resolve_payment_method_replacement_non_approved_outcome,
-        resolve_recovery_non_approved_outcome, resolve_renewal_non_approved_outcome,
-        set_application_timeouts,
+        OutcomeResolutionBoundary, RateLimitCooldown, payment_result_for_attempt,
     },
     preflight_host_charge_in_transaction, preflight_subscription_enrollment_in_transaction,
     preflight_subscription_payment_method_replacement_in_transaction,
-    preflight_subscription_recovery_in_transaction, reserve_host_charge_in_transaction,
-    reserve_subscription_enrollment_in_transaction,
+    preflight_subscription_recovery_in_transaction,
+    readiness::{
+        SubscriberInitiatedReservation, SubscriberReadinessFailure,
+        abort_admitted_host_charge_for_cooldown,
+        abort_admitted_subscription_enrollment_for_cooldown,
+        abort_admitted_subscription_payment_method_replacement_for_cooldown,
+        abort_admitted_subscription_recovery_for_cooldown,
+        abort_admitted_subscription_renewal_for_cooldown, clone_gateway_error,
+        host_charge_cooldown_detail_and_code, record_gateway_provider_rate_limit_cooldown,
+        record_readiness_failure, resolve_renewal_before_submission_with_policy,
+        subscriber_cooldown_detail_and_code,
+    },
+    reserve_host_charge_in_transaction, reserve_subscription_enrollment_in_transaction,
     reserve_subscription_payment_method_replacement_in_transaction,
     reserve_subscription_recovery_in_transaction, submit_admitted_host_charge,
     submit_admitted_subscription_enrollment,
@@ -81,9 +87,6 @@ mod reconciliation;
 mod recovery;
 mod renewal;
 mod subscriber;
-pub use subscriber::{
-    SubscriptionRecoveryReadinessResolution, resolve_subscription_recovery_readiness_failure,
-};
 mod subscriber_mutation;
 
 const INVALID_SERVICE_STATE: &str = "canonical subscription billing service state is invalid";
@@ -98,7 +101,7 @@ pub enum GatewayMutationCooldownScope {
 }
 
 impl GatewayMutationCooldownScope {
-    const fn from_rate_limit_cooldown(cooldown: RateLimitCooldown) -> Self {
+    pub(crate) const fn from_rate_limit_cooldown(cooldown: RateLimitCooldown) -> Self {
         match cooldown {
             RateLimitCooldown::Account => Self::Account,
             RateLimitCooldown::Provider => Self::Provider,
@@ -495,164 +498,6 @@ impl SubscriptionBillingService {
     pub fn with_host_charge_targets(mut self, targets: Arc<dyn HostChargeTargetStore>) -> Self {
         self.host_charge_targets = Some(targets);
         self
-    }
-}
-
-/// The subscriber-initiated reservation families share readiness resolution,
-/// while keeping their operation-specific durable application functions
-/// explicit.
-enum SubscriberInitiatedReservation<'a> {
-    Initial(&'a SubscriptionEnrollmentReservation),
-    Recovery(&'a SubscriptionRecoveryReservation),
-    PaymentMethodReplacement(&'a SubscriptionPaymentMethodReplacement),
-}
-
-impl SubscriberInitiatedReservation<'_> {
-    async fn resolve_non_approved(
-        self,
-        pool: &PgPool,
-        evidence: &ProcessorEvidence,
-        code: PaymentResolutionCode,
-        cooldown: Option<RateLimitCooldown>,
-        boundary: OutcomeResolutionBoundary,
-    ) -> Result<SubscriptionEnrollmentPaymentResult, SubscriptionEnrollmentApplicationError> {
-        match self {
-            Self::Initial(reservation) => {
-                resolve_non_approved_outcome(
-                    pool,
-                    reservation,
-                    evidence,
-                    AttemptResolutionStatus::Failed,
-                    Some(code),
-                    cooldown,
-                    boundary,
-                )
-                .await
-            }
-            Self::Recovery(reservation) => {
-                resolve_recovery_non_approved_outcome(
-                    pool,
-                    reservation,
-                    evidence,
-                    AttemptResolutionStatus::Failed,
-                    Some(code),
-                    cooldown,
-                    boundary,
-                )
-                .await
-            }
-            Self::PaymentMethodReplacement(reservation) => {
-                resolve_payment_method_replacement_non_approved_outcome(
-                    pool,
-                    reservation,
-                    evidence,
-                    AttemptResolutionStatus::Failed,
-                    Some(code),
-                    cooldown,
-                    boundary,
-                )
-                .await
-            }
-        }
-    }
-}
-
-/// A closed representation of the only pre-submission readiness failures
-/// shared by subscriber-initiated mutations.
-enum SubscriberReadinessFailure {
-    Cooldown(GatewayMutationCooldownScope),
-    Gateway(GatewayError),
-    AccountMode(GatewayAccountMode),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct SubscriberReadinessPolicy {
-    resolution_code: PaymentResolutionCode,
-    cooldown: Option<RateLimitCooldown>,
-    cooldown_error_scope: Option<GatewayMutationCooldownScope>,
-}
-
-impl SubscriberReadinessPolicy {
-    const fn resolution_code(self) -> PaymentResolutionCode {
-        self.resolution_code
-    }
-
-    const fn cooldown(self) -> Option<RateLimitCooldown> {
-        self.cooldown
-    }
-
-    const fn cooldown_error_scope(self) -> Option<GatewayMutationCooldownScope> {
-        self.cooldown_error_scope
-    }
-}
-
-impl SubscriberReadinessFailure {
-    fn gateway_error(&self) -> Option<GatewayError> {
-        let Self::Gateway(error) = self else {
-            return None;
-        };
-        Some(clone_gateway_error(error))
-    }
-
-    fn into_detail(self) -> GatewayDiagnostic {
-        match self {
-            Self::Cooldown(GatewayMutationCooldownScope::Account) => {
-                GatewayDiagnostic::new("gateway account mutation cooldown is active")
-            }
-            Self::Cooldown(GatewayMutationCooldownScope::Provider) => {
-                GatewayDiagnostic::new("gateway provider cooldown is active")
-            }
-            Self::Gateway(error) => error.detail().clone(),
-            Self::AccountMode(_) => gateway_account_mode_mismatch_detail(),
-        }
-    }
-
-    const fn policy(&self) -> SubscriberReadinessPolicy {
-        match self {
-            Self::Cooldown(GatewayMutationCooldownScope::Account) => SubscriberReadinessPolicy {
-                resolution_code:
-                    PaymentResolutionCode::GatewayAccountMutationCooldownBeforeSubmission,
-                cooldown: None,
-                cooldown_error_scope: Some(GatewayMutationCooldownScope::Account),
-            },
-            Self::Cooldown(GatewayMutationCooldownScope::Provider) => SubscriberReadinessPolicy {
-                resolution_code: PaymentResolutionCode::GatewayProviderRateLimitedBeforeSubmission,
-                cooldown: None,
-                cooldown_error_scope: Some(GatewayMutationCooldownScope::Provider),
-            },
-            Self::Gateway(error) => {
-                let policy = GatewayNotSubmittedPolicy::for_readiness_error(error);
-                let cooldown = policy.cooldown();
-                SubscriberReadinessPolicy {
-                    resolution_code: policy.resolution_code(),
-                    cooldown,
-                    cooldown_error_scope: match cooldown {
-                        Some(cooldown) => Some(
-                            GatewayMutationCooldownScope::from_rate_limit_cooldown(cooldown),
-                        ),
-                        None => None,
-                    },
-                }
-            }
-            Self::AccountMode(required) => {
-                let policy = GatewayNotSubmittedPolicy::for_account_mode_mismatch(*required);
-                SubscriberReadinessPolicy {
-                    resolution_code: policy.resolution_code(),
-                    cooldown: policy.cooldown(),
-                    cooldown_error_scope: None,
-                }
-            }
-        }
-    }
-}
-
-fn clone_gateway_error(error: &GatewayError) -> GatewayError {
-    match error {
-        GatewayError::RequestRejected(detail) => GatewayError::RequestRejected(detail.clone()),
-        GatewayError::Malformed(detail) => GatewayError::Malformed(detail.clone()),
-        GatewayError::Configuration(detail) => GatewayError::Configuration(detail.clone()),
-        GatewayError::Unavailable(detail) => GatewayError::Unavailable(detail.clone()),
-        GatewayError::RateLimited(detail) => GatewayError::RateLimited(detail.clone()),
     }
 }
 

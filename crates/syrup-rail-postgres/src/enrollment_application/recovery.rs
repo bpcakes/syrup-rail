@@ -1,13 +1,11 @@
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
-use sqlx_core::transaction::TransactionManager;
+use sqlx::{PgConnection, PgPool};
 use syrup_rail::{
     ApprovedProcessorEvidence, BillingEvent, BillingEventSubject, BillingScopeId,
     GatewayMutationError, GatewayNotSubmittedError, GatewayPaymentOutcome, GatewayPaymentStatus,
     GatewayProviderKey, PaymentAttempt, PaymentAttemptId, PaymentAttemptStatus,
     PaymentResolutionCode, ProcessorChargeProgression, ProcessorChargeRole, ProcessorEvidence,
     RecoverSubscriptionPayment, SubscriptionEnrollmentPaymentResult,
-    SubscriptionPeriodExpiryPolicy, SubscriptionRecoveryReservation,
-    SubscriptionRecoverySubmissionOutcome, SubscriptionRecoverySubmissionRejection,
+    SubscriptionRecoveryReservation, SubscriptionRecoverySubmissionRejection,
 };
 
 use crate::{
@@ -41,17 +39,29 @@ use super::{
 mod evidence;
 use evidence::observe_recovery_approved_evidence_with_retry;
 
-const NESTED_RECOVERY_ADMISSION_TEXT: &str =
-    "subscription recovery admission requires a top-level transaction";
-
 /// One committed final-admission result authorizing exactly one immediate
 /// subscription-recovery submission.
+#[must_use = "admitted attempts durably record submission authority and must be submitted or explicitly restored before provider I/O"]
 pub struct AdmittedSubscriptionRecovery {
     reservation: SubscriptionRecoveryReservation,
     attempt: PaymentAttempt,
 }
 
 impl AdmittedSubscriptionRecovery {
+    pub(super) const fn new(
+        reservation: SubscriptionRecoveryReservation,
+        attempt: PaymentAttempt,
+    ) -> Self {
+        Self {
+            reservation,
+            attempt,
+        }
+    }
+
+    pub const fn reservation(&self) -> &SubscriptionRecoveryReservation {
+        &self.reservation
+    }
+
     pub const fn attempt(&self) -> &PaymentAttempt {
         &self.attempt
     }
@@ -67,6 +77,7 @@ impl std::fmt::Debug for AdmittedSubscriptionRecovery {
     }
 }
 
+#[must_use]
 #[derive(Debug)]
 pub enum SubscriptionRecoveryAdmissionOutcome {
     Admitted(Box<AdmittedSubscriptionRecovery>),
@@ -101,77 +112,6 @@ impl SubscriptionRecoveryProviderResult {
             Self::Payment(payment) | Self::NotSubmitted { payment, .. } => payment,
         }
     }
-}
-
-/// Commits final recovery admission before exposing its one-shot capability.
-///
-/// This historical entrypoint opens its own transaction and admits with
-/// [`SubscriptionPeriodExpiryPolicy::Disabled`].
-pub async fn admit_subscription_recovery_submission(
-    pool: &PgPool,
-    reservation: &SubscriptionRecoveryReservation,
-) -> Result<SubscriptionRecoveryAdmissionOutcome, SubscriptionEnrollmentApplicationError> {
-    let transaction = pool.begin().await?;
-    admit_subscription_recovery_submission_with_transaction(
-        transaction,
-        reservation,
-        SubscriptionPeriodExpiryPolicy::Disabled,
-    )
-    .await
-}
-
-/// Runs final recovery admission on a caller-owned transaction, commits that
-/// transaction, and only then exposes the one-shot submission capability.
-///
-/// A host may first take its own locks and repeat its own target,
-/// accepted-terms, and cancellation checks on `transaction`; the same commit
-/// then publishes those checks together with the admission. The transaction is
-/// consumed: an admission error or a failed commit returns an error, drops the
-/// transaction so it rolls back, and never yields authority. No provider I/O
-/// happens here, and an already-admitted attempt never yields another
-/// capability.
-///
-/// `transaction` must be a top-level transaction. A nested transaction would
-/// commit only a savepoint, so its outer transaction could still roll back
-/// after authority was returned; it is rejected before any admission work.
-///
-/// As with [`admit_subscription_recovery_submission`], a semantic rejection
-/// terminalizes the prepared attempt and commits that rejection. Under
-/// [`SubscriptionPeriodExpiryPolicy::RejectExpiredPeriods`], a reserved period
-/// that ended at or before the database clock is rejected as
-/// [`SubscriptionRecoverySubmissionRejection::BillingPeriodExpired`].
-pub async fn admit_subscription_recovery_submission_with_transaction(
-    mut transaction: Transaction<'_, Postgres>,
-    reservation: &SubscriptionRecoveryReservation,
-    expiry_policy: SubscriptionPeriodExpiryPolicy,
-) -> Result<SubscriptionRecoveryAdmissionOutcome, SubscriptionEnrollmentApplicationError> {
-    if <Postgres as sqlx::Database>::TransactionManager::get_transaction_depth(&transaction) != 1 {
-        return Err(SubscriptionEnrollmentApplicationError::InvalidState(
-            NESTED_RECOVERY_ADMISSION_TEXT,
-        ));
-    }
-    let outcome =
-        crate::attempts::admit_subscription_recovery_submission_with_policy_in_transaction(
-            &mut transaction,
-            reservation,
-            expiry_policy,
-        )
-        .await?;
-    transaction.commit().await?;
-    Ok(match outcome {
-        SubscriptionRecoverySubmissionOutcome::Admitted(attempt) => {
-            SubscriptionRecoveryAdmissionOutcome::Admitted(Box::new(AdmittedSubscriptionRecovery {
-                reservation: reservation.clone(),
-                attempt,
-            }))
-        }
-        SubscriptionRecoverySubmissionOutcome::AlreadyAdmitted(attempt) => {
-            SubscriptionRecoveryAdmissionOutcome::AlreadyAdmitted(attempt)
-        }
-        SubscriptionRecoverySubmissionOutcome::Rejected { attempt, reason } => {
-            SubscriptionRecoveryAdmissionOutcome::Rejected { attempt, reason }
-        }
-    })
 }
 
 /// Performs the one provider sale authorized by committed recovery admission,

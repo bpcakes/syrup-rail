@@ -51,7 +51,12 @@ and transaction orchestration.
   support lives in `src/attempts/initial/support.rs`.
 - `src/enrollment_application.rs` — stable facade plus shared outcome,
   application, locking, and persistence support for subscription payment
-  workflows.
+  workflows; `src/enrollment_application/submission_guard.rs` owns top-level
+  transaction-consuming final admission and pre-I/O capability restoration/abort.
+- `src/readiness.rs` — shared durable gateway cooldown inspection/persistence
+  and low-level pre-submission readiness/cooldown resolution across all five
+  payment workflows (`src/readiness/policy.rs` owns shared subscriber/renewal/host
+  cooldown and readiness policy helpers).
 - `src/enrollment_application/{initial,recovery,renewal,payment_method_replacement}.rs`
   — workflow-owned provider submission, foreground/reconciled outcome
   application, and compensation paths. Initial, renewal, and payment-method replacement
@@ -84,9 +89,10 @@ and transaction orchestration.
   subscriber-admission boundary. The
   `subscriber_mutation.rs` owner runs cancellation through the host-prepared
   event transaction and keeps discount claim/clear gateway-free.
-- `src/host_charge_application.rs` — host-charge final admission, one-shot
-  provider submission, atomic host target/attempt/charge/event application,
-  exact reconciliation, and approved-failure compensation.
+- `src/host_charge_application.rs` — host-charge one-shot provider submission,
+  atomic host target/attempt/charge/event application, exact reconciliation, and
+  approved-failure compensation; `src/host_charge_application/submission_guard.rs`
+  owns top-level transaction-consuming final admission and pre-I/O restoration.
 - `src/host_charge_reconciliation.rs` — bounded stale-unsubmitted host-charge
   claiming, host-target release, and atomic local attempt failure without
   gateway I/O.

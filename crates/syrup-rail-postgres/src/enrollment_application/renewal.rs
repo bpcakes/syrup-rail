@@ -11,7 +11,7 @@ use syrup_rail::{
     GatewayProviderKey, GatewaySaleIntent, GatewaySaleRequest, PaymentAttempt, PaymentAttemptId,
     PaymentAttemptStatus, PaymentResolutionCode, ProcessorChargeProgression, ProcessorChargeRole,
     ProcessorEvidence, SubscriptionEnrollmentPaymentResult, SubscriptionRenewalReservation,
-    SubscriptionRenewalSubmissionOutcome, SubscriptionRenewalSubmissionRejection,
+    SubscriptionRenewalSubmissionRejection,
 };
 
 use crate::{
@@ -43,6 +43,7 @@ use super::{
 
 /// One committed final-admission result authorizing exactly one immediate
 /// automatic recurring charge.
+#[must_use = "admitted attempts durably record submission authority and must be submitted or explicitly aborted before provider I/O"]
 pub struct AdmittedSubscriptionRenewal {
     reservation: SubscriptionRenewalReservation,
     attempt: PaymentAttempt,
@@ -55,6 +56,27 @@ pub struct AdmittedSubscriptionRenewal {
 }
 
 impl AdmittedSubscriptionRenewal {
+    pub(super) const fn new(
+        reservation: SubscriptionRenewalReservation,
+        attempt: PaymentAttempt,
+        payment_method_reference: syrup_rail::GatewayPaymentMethodReference,
+        phase: syrup_rail::SubscriptionPhase,
+    ) -> Self {
+        Self {
+            reservation,
+            attempt,
+            payment_method_reference,
+            first_charge_after_paid_trial: matches!(
+                phase,
+                syrup_rail::SubscriptionPhase::PaidTrial
+            ),
+        }
+    }
+
+    pub const fn reservation(&self) -> &SubscriptionRenewalReservation {
+        &self.reservation
+    }
+
     pub const fn attempt(&self) -> &PaymentAttempt {
         &self.attempt
     }
@@ -81,6 +103,7 @@ impl fmt::Debug for AdmittedSubscriptionRenewal {
     }
 }
 
+#[must_use]
 #[derive(Debug)]
 pub enum SubscriptionRenewalAdmissionOutcome {
     Admitted(Box<AdmittedSubscriptionRenewal>),
@@ -101,102 +124,6 @@ pub enum SubscriptionRenewalProviderResult {
         payment: SubscriptionEnrollmentPaymentResult,
         error: GatewayNotSubmittedError,
     },
-}
-
-/// Commits final automatic-renewal admission and captures the exact stored credential.
-///
-/// This historical entrypoint admits with
-/// [`syrup_rail::SubscriptionPeriodExpiryPolicy::Disabled`].
-pub async fn admit_subscription_renewal_submission(
-    pool: &PgPool,
-    reservation: &SubscriptionRenewalReservation,
-) -> Result<SubscriptionRenewalAdmissionOutcome, SubscriptionEnrollmentApplicationError> {
-    admit_subscription_renewal_submission_with_policy(
-        pool,
-        reservation,
-        syrup_rail::SubscriptionPeriodExpiryPolicy::Disabled,
-    )
-    .await
-}
-
-/// Final automatic-renewal admission under an explicit expiry policy.
-pub(crate) async fn admit_subscription_renewal_submission_with_policy(
-    pool: &PgPool,
-    reservation: &SubscriptionRenewalReservation,
-    expiry_policy: syrup_rail::SubscriptionPeriodExpiryPolicy,
-) -> Result<SubscriptionRenewalAdmissionOutcome, SubscriptionEnrollmentApplicationError> {
-    let mut transaction = pool.begin().await?;
-    let outcome =
-        crate::attempts::admit_subscription_renewal_submission_with_policy_in_transaction(
-            &mut transaction,
-            reservation,
-            expiry_policy,
-        )
-        .await?;
-    let outcome = match outcome {
-        SubscriptionRenewalSubmissionOutcome::Admitted(attempt) => {
-            let identity = reservation.identity();
-            let reference = sqlx::query_scalar::<_, String>(
-                r#"
-                SELECT gateway_payment_method_reference
-                FROM billing_payment_methods
-                WHERE id = $1 AND billing_scope_id = $2 AND subscriber_id = $3
-                    AND gateway_account_id = $4 AND status = 'active'
-                FOR SHARE
-                "#,
-            )
-            .bind(reservation.expected_state().payment_method_id().as_uuid())
-            .bind(identity.billing_scope_id().as_uuid())
-            .bind(identity.subscriber_id().as_uuid())
-            .bind(identity.gateway_account_id().as_uuid())
-            .fetch_optional(&mut *transaction)
-            .await?
-            .ok_or(SubscriptionEnrollmentApplicationError::InvalidState(
-                INVALID_APPLICATION_STATE,
-            ))?;
-            let payment_method_reference =
-                syrup_rail::GatewayPaymentMethodReference::new(reference).map_err(|_| {
-                    SubscriptionEnrollmentApplicationError::InvalidState(INVALID_APPLICATION_STATE)
-                })?;
-            // Only an applied renewal or recovery approval sets the phase to
-            // `recurring`, and either one pays the period that was due, so
-            // under the admission lock `paid_trial` means this sale is the
-            // first recurring charge after the trial.
-            let phase = sqlx::query_scalar::<_, String>(
-                r#"
-                SELECT phase
-                FROM billing_subscriptions
-                WHERE id = $1 AND billing_scope_id = $2 AND subscriber_id = $3
-                "#,
-            )
-            .bind(reservation.subscription_id().as_uuid())
-            .bind(identity.billing_scope_id().as_uuid())
-            .bind(identity.subscriber_id().as_uuid())
-            .fetch_optional(&mut *transaction)
-            .await?
-            .ok_or(SubscriptionEnrollmentApplicationError::InvalidState(
-                INVALID_APPLICATION_STATE,
-            ))?
-            .parse::<syrup_rail::SubscriptionPhase>()
-            .map_err(|_| {
-                SubscriptionEnrollmentApplicationError::InvalidState(INVALID_APPLICATION_STATE)
-            })?;
-            SubscriptionRenewalAdmissionOutcome::Admitted(Box::new(AdmittedSubscriptionRenewal {
-                reservation: reservation.clone(),
-                attempt,
-                payment_method_reference,
-                first_charge_after_paid_trial: phase == syrup_rail::SubscriptionPhase::PaidTrial,
-            }))
-        }
-        SubscriptionRenewalSubmissionOutcome::AlreadyAdmitted(attempt) => {
-            SubscriptionRenewalAdmissionOutcome::AlreadyAdmitted(attempt)
-        }
-        SubscriptionRenewalSubmissionOutcome::Rejected { attempt, reason } => {
-            SubscriptionRenewalAdmissionOutcome::Rejected { attempt, reason }
-        }
-    };
-    transaction.commit().await?;
-    Ok(outcome)
 }
 
 /// Performs the one recurring sale authorized by committed renewal admission.

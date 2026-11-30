@@ -424,3 +424,145 @@ async fn manual_failure_preserves_the_attempts_avs_result() -> Result<(), Box<dy
     result?;
     cleanup
 }
+
+#[tokio::test]
+async fn manual_failure_requires_retired_host_charge_submission_authority_before_closing()
+-> Result<(), Box<dyn Error>> {
+    let database = TestDatabase::start("rail_man_sub_hc").await?;
+    let result = async {
+        let account = create_gateway_account(&database.pool, "nmi").await?;
+        sqlx::query(
+            r#"
+            CREATE TABLE manual_failure_host_targets (
+                id uuid PRIMARY KEY,
+                billing_scope_id uuid NOT NULL,
+                subscriber_id uuid NOT NULL,
+                attempt_id uuid NOT NULL,
+                status text NOT NULL
+            )
+            "#,
+        )
+        .execute(&database.pool)
+        .await?;
+        let coordinator = TestCoordinator {
+            pool: database.pool.clone(),
+            events: Arc::new(Mutex::new(Vec::new())),
+            fail_event: false,
+        };
+        let host = ExactManualFailureHost::default();
+
+        // A ReviewRequired HostCharge whose submission authority (`submitted_at`) is
+        // still unretired MUST stay open (`KeptOpen`), because a negative provider
+        // query alone cannot prove an in-flight `AdmittedHostCharge` capability is gone.
+        let clean_subscriber = Uuid::now_v7();
+        let clean_target = Uuid::now_v7();
+        let clean_attempt = Uuid::parse_str("43333333-3333-3333-3333-333333333333")?;
+        sqlx::query(
+            "INSERT INTO manual_failure_host_targets (id, billing_scope_id, subscriber_id, attempt_id, status) VALUES ($1, $2, $3, $4, 'pending')",
+        )
+        .bind(clean_target)
+        .bind(account.billing_scope_id)
+        .bind(clean_subscriber)
+        .bind(clean_attempt)
+        .execute(&database.pool)
+        .await?;
+        sqlx::query(
+            r#"
+            INSERT INTO billing_payment_attempts (
+                required_gateway_account_mode,
+                id, billing_scope_id, subscriber_id, host_charge_target_id,
+                attempt_kind, status, idempotency_key, request_fingerprint,
+                amount_cents, currency, gateway_account_id,
+                gateway_configuration_id, gateway_order_id,
+                submitted_at, review_required_at
+            ) VALUES (
+                'live',
+                $1, $2, $3, $4, 'host_charge', 'review_required', $5, $6,
+                500, 'USD', $7, $8, $9,
+                clock_timestamp(), clock_timestamp()
+            )
+            "#,
+        )
+        .bind(clean_attempt)
+        .bind(account.billing_scope_id)
+        .bind(clean_subscriber)
+        .bind(clean_target)
+        .bind(format!("idem-{clean_attempt}"))
+        .bind(format!("fingerprint-{clean_attempt}"))
+        .bind(account.gateway_account_id)
+        .bind(account.gateway_configuration_id)
+        .bind(format!("host-order-{}", clean_attempt.simple()))
+        .execute(&database.pool)
+        .await?;
+
+        assert!(matches!(
+            fail_review_required_attempt(
+                &database.pool,
+                &coordinator,
+                &host,
+                PaymentAttemptId::new(clean_attempt),
+            )
+            .await?,
+            ManualAttemptFailureOutcome::KeptOpen(_)
+        ));
+        assert_eq!(host.transitions.load(Ordering::SeqCst), 0);
+
+        // Once submission authority is retired (`submitted_at IS NULL`) and no
+        // processor charge or gateway reference exists, manual failure closes the
+        // attempt and releases the target via `ReleasedBeforeSubmission`.
+        sqlx::query("UPDATE billing_payment_attempts SET submitted_at = NULL WHERE id = $1")
+            .bind(clean_attempt)
+            .execute(&database.pool)
+            .await?;
+
+        let ManualAttemptFailureOutcome::Failed(failed_attempt) = fail_review_required_attempt(
+            &database.pool,
+            &coordinator,
+            &host,
+            PaymentAttemptId::new(clean_attempt),
+        )
+        .await?
+        else {
+            return Err("expected retired reference-free host charge to fail".into());
+        };
+        assert_eq!(failed_attempt.status(), PaymentAttemptStatus::Failed);
+        assert!(
+            failed_attempt
+                .state()
+                .timestamps()
+                .submitted_at()
+                .is_none()
+        );
+        let state: (String, bool, String) = sqlx::query_as(
+            "SELECT attempts.status, attempts.submitted_at IS NULL, targets.status FROM billing_payment_attempts attempts INNER JOIN manual_failure_host_targets targets ON targets.id = attempts.host_charge_target_id WHERE attempts.id = $1",
+        )
+        .bind(clean_attempt)
+        .fetch_one(&database.pool)
+        .await?;
+        assert_eq!(
+            state,
+            (
+                "failed".to_owned(),
+                true,
+                "released_before_submission".to_owned()
+            )
+        );
+        let mut conn = database.pool.acquire().await?;
+        let release_admission = crate::host_charge_ledger_admission(
+            &mut conn,
+            &crate::HostChargeLedgerAdmissionQuery::new(
+                BillingScopeId::new(account.billing_scope_id),
+                SubscriberId::new(clean_subscriber),
+                HostChargeTargetId::new(clean_target),
+                crate::HostChargeLedgerAdmissionMode::Release,
+            ),
+        )
+        .await?;
+        assert_eq!(release_admission, crate::HostChargeLedgerAdmission::Safe);
+        Ok::<_, Box<dyn Error>>(())
+    }
+    .await;
+    let cleanup = database.cleanup().await;
+    result?;
+    cleanup
+}

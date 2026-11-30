@@ -262,6 +262,10 @@ async fn locked_renewal_method_address(
 ///
 /// This historical entrypoint never rejects an expired billing period; it is
 /// [`SubscriptionPeriodExpiryPolicy::Disabled`] reservation.
+#[deprecated(
+    since = "0.7.0",
+    note = "pass an explicit SubscriptionPeriodExpiryPolicy via reserve_subscription_renewal_with_policy_in_transaction"
+)]
 pub async fn reserve_subscription_renewal_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     command: syrup_rail::ChargeRenewal,
@@ -284,7 +288,7 @@ pub async fn reserve_subscription_renewal_in_transaction(
 /// whose end is at or before the database clock is rejected as
 /// [`SubscriptionRenewalReservationRejection::BillingPeriodExpired`] before
 /// any attempt is inserted.
-pub(crate) async fn reserve_subscription_renewal_with_policy_in_transaction(
+pub async fn reserve_subscription_renewal_with_policy_in_transaction(
     transaction: &mut Transaction<'_, Postgres>,
     command: syrup_rail::ChargeRenewal,
     gateway: &syrup_rail::ResolvedGateway,
@@ -472,22 +476,6 @@ pub(crate) async fn reserve_subscription_renewal_with_policy_in_transaction(
         Box::new(reservation),
         Box::new(attempt),
     ))
-}
-
-/// Revalidates one exact renewal snapshot and commits one-shot submission admission.
-///
-/// This historical entrypoint never rejects an expired billing period; it is
-/// [`SubscriptionPeriodExpiryPolicy::Disabled`] admission.
-pub async fn admit_subscription_renewal_submission_in_transaction(
-    transaction: &mut Transaction<'_, Postgres>,
-    reservation: &SubscriptionRenewalReservation,
-) -> Result<SubscriptionRenewalSubmissionOutcome, PaymentAttemptStoreError> {
-    admit_subscription_renewal_submission_with_policy_in_transaction(
-        transaction,
-        reservation,
-        SubscriptionPeriodExpiryPolicy::Disabled,
-    )
-    .await
 }
 
 /// Final renewal admission under an explicit billing-period expiry policy.

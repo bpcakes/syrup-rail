@@ -339,16 +339,36 @@ afterwards, whatever the policy. The service's renewal and recovery final
 admission refuse an expired period with `BillingPeriodExpired`, and `renew`
 retires an expired due period instead of selling it.
 
-`admit_subscription_recovery_submission_with_transaction` consumes a
-caller-owned transaction, runs recovery final admission on it, commits, and
-only then returns the one-shot authority accepted by
-`submit_admitted_subscription_recovery`; a failed admission or commit rolls the
-transaction back and yields none. A host composing that flow passes a failed
-`verify_gateway_account_mode` to `resolve_subscription_recovery_readiness_failure`
-instead of discarding it: it applies `SubscriptionBillingService::recover`'s
-readiness policy to the prepared reservation, returning `Retained` for a
-transient outage and `Resolved` (with the provider cooldown recorded for a rate
-limit) otherwise. `retire_expired_subscription_period_in_transaction`
+`admit_subscription_recovery_submission_with_transaction` (alongside the
+matching `admit_subscription_enrollment_submission_with_transaction`,
+`admit_subscription_payment_method_replacement_with_transaction`,
+`admit_subscription_renewal_submission_with_transaction`, and
+`admit_host_charge_submission_with_transaction`, plus pool-based
+`admit_subscription_recovery_submission_with_policy` and
+`admit_subscription_renewal_submission_with_policy`, and
+`reserve_subscription_renewal_with_policy_in_transaction`) consumes a top-level
+caller-owned transaction, runs final admission on it, commits, and only then
+returns the `#[must_use]` one-shot `Admitted*` authority accepted by
+`submit_admitted_*`; a failed admission, nested savepoint, or failed commit
+rolls the transaction back and yields none. Raw uncommitted
+`admit_*_in_transaction` functions are no longer exported, and the legacy
+implicit-`Disabled` renewal/recovery wrappers are deprecated. If a host check or
+durable cooldown (`check_gateway_mutation_cooldown`) aborts after admission but
+before contacting the gateway, consume the capability through
+`restore_admitted_*_before_submission`,
+`abort_admitted_subscription_renewal_before_submission`, or
+`abort_admitted_*_for_cooldown` rather than dropping it with `submitted_at` set.
+A host composing low-level flows passes a failed `verify_gateway_account_mode`
+to `resolve_subscription_enrollment_readiness_failure`,
+`resolve_subscription_recovery_readiness_failure`,
+`resolve_subscription_payment_method_replacement_readiness_failure`,
+`resolve_subscription_renewal_readiness_failure`, or
+`resolve_host_charge_readiness_failure` (and pre-reservation rate limits to
+`record_gateway_provider_rate_limit_cooldown`) instead of discarding it:
+resumable flows return `PreparedAttemptReadinessResolution::Retained` for a
+transient outage and `Resolved` (recording provider cooldown on `RateLimited`
+and releasing any host-charge claim via `ReleasedBeforeSubmission`) otherwise.
+`retire_expired_subscription_period_in_transaction`
 and `SubscriptionBillingService::retire_expired_period` retire one exact
 obsolete due period as terminal `unpaid` after rechecking owner, plan, period,
 expiry, and every unresolved payment outcome or unreversed charge; they reject
@@ -419,8 +439,19 @@ with `attempt_id` fencing (`ReleasedAfterExternalReversal`,
 other charges or another attempt's target intact, whereas `Missing` or
 `InapplicableState` rolls back and returns
 `ExternalReversalAttestationOutcome::HostTargetTransitionSkipped`. In
-`fail_review_required_attempt`, a refused target transition rolls back the
-attempt update and returns `ManualAttemptFailureOutcome::KeptOpen`.
+`fail_review_required_attempt`, a `HostCharge` remains ineligible while
+`submitted_at IS NOT NULL`, because a negative provider query alone does not
+prove that an in-process `AdmittedHostCharge` capability is gone; consuming an
+unsubmitted `AdmittedHostCharge` via
+`restore_admitted_host_charge_before_submission` retires `submitted_at` (even if
+exact reconciliation already moved the stale attempt to `ReviewRequired` with no
+gateway reference, approval evidence, or processor charge), and
+`submit_admitted_host_charge` rechecks the durable attempt before contacting the
+gateway so a stale capability cannot submit after reconciliation moves the
+attempt out of `Pending`. Once `submitted_at` is absent, manual failure applies
+`ReleasedBeforeSubmission` (leaving `host_charge_ledger_admission` `Safe` for
+`Release` / `Reserve`); a refused target transition rolls back the attempt
+update and returns `ManualAttemptFailureOutcome::KeptOpen`.
 
 Hosts upgrading from 0.2.0 must add the subscription-charge and host-charge
 cleanup phases to their existing loop when applicable.

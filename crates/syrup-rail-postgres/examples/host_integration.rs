@@ -34,15 +34,17 @@ use syrup_rail::{
     SubscriptionRecoveryReservation,
 };
 use syrup_rail_postgres::{
-    AdmittedEntitlementWriteTransaction, BillingEventWriteError, BillingTransaction,
-    BillingTransactionCoordinator, BillingTransactionError, BillingTransactionSubjectState,
-    EntitlementGuardError, EntitlementWriteTransaction, HostChargeTargetStore, RenewalStoreError,
-    SchemaConformanceError, SubscriptionBillingPortalQueryError, SubscriptionBillingService,
+    AdmittedEntitlementWriteTransaction, AdmittedSubscriptionRecovery, BillingEventWriteError,
+    BillingTransaction, BillingTransactionCoordinator, BillingTransactionError,
+    BillingTransactionSubjectState, EntitlementGuardError, EntitlementWriteTransaction,
+    HostChargeTargetStore, RenewalStoreError, SchemaConformanceError,
+    SubscriptionBillingPortalQueryError, SubscriptionBillingService,
     SubscriptionBillingServiceError, SubscriptionBillingServiceErrorDisposition,
     SubscriptionEnrollmentApplicationError, SubscriptionOfferStore, SubscriptionPeriodExpiryError,
     SubscriptionRecoveryAdmissionOutcome, admit_subscription_recovery_submission_with_transaction,
     assert_runtime_schema_v7_compatible, change_subscription_past_due_access_in_transaction,
-    due_renewals_page_for_mode, require_entitlement_for_update, subscription_billing_portal,
+    due_renewals_page_for_mode, require_entitlement_for_update,
+    restore_admitted_subscription_recovery_before_submission, subscription_billing_portal,
     subscription_payment_history_page,
 };
 
@@ -476,6 +478,15 @@ pub async fn admit_authorized_recovery_after_host_checks(
         SubscriptionPeriodExpiryPolicy::RejectExpiredPeriods,
     )
     .await
+}
+
+/// Restores an admitted recovery capability back to `Prepared` when a host-owned
+/// pre-I/O check aborts before the gateway mutation endpoint is contacted.
+pub async fn cancel_admitted_recovery_before_provider_io(
+    pool: &PgPool,
+    admission: AdmittedSubscriptionRecovery,
+) -> Result<SubscriptionEnrollmentPaymentResult, SubscriptionEnrollmentApplicationError> {
+    restore_admitted_subscription_recovery_before_submission(pool, admission).await
 }
 
 /// Retires an obsolete due period once its payment outcomes are resolved.

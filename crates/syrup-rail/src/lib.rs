@@ -130,7 +130,8 @@ pub use operator_review::{
     OperatorReviewPageLimitError, PAYMENT_METHOD_UPDATE_MANUAL_CLOSURE_NOTE, ProcessorCharge,
     ProcessorChargeProgression, ProcessorChargeReviewCursor, ProcessorChargeReviewItem,
     ProcessorChargeReviewPage, ProcessorChargeRole, ProcessorChargeStateCode,
-    review_required_attempt_can_be_manually_failed, review_required_manual_failure_evidence,
+    host_charge_review_can_retire_submission, review_required_attempt_can_be_manually_failed,
+    review_required_manual_failure_evidence,
 };
 pub use payment_method_update::{
     ReplaceSubscriptionPaymentMethod, SubscriptionPaymentMethodReplacement,

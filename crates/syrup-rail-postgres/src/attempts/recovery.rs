@@ -508,23 +508,6 @@ pub async fn reserve_subscription_recovery_in_transaction(
     ))
 }
 
-/// Revalidates the exact locked snapshot and commits one-shot provider
-/// admission. Every semantic rejection terminalizes the prepared attempt.
-///
-/// This historical entrypoint never rejects an expired billing period; it is
-/// [`SubscriptionPeriodExpiryPolicy::Disabled`] admission.
-pub async fn admit_subscription_recovery_submission_in_transaction(
-    transaction: &mut Transaction<'_, Postgres>,
-    reservation: &SubscriptionRecoveryReservation,
-) -> Result<SubscriptionRecoverySubmissionOutcome, PaymentAttemptStoreError> {
-    admit_subscription_recovery_submission_with_policy_in_transaction(
-        transaction,
-        reservation,
-        SubscriptionPeriodExpiryPolicy::Disabled,
-    )
-    .await
-}
-
 /// Final recovery admission under an explicit billing-period expiry policy.
 ///
 /// Under [`SubscriptionPeriodExpiryPolicy::RejectExpiredPeriods`], a reserved

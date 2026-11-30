@@ -16,9 +16,8 @@ use thiserror::Error;
 use crate::host_charges::host_charge_attempt_matches_reservation;
 use crate::{
     BillingTransactionCoordinator, BillingTransactionError, BillingTransactionSubjectState,
-    HostChargeStoreError, HostChargeSubmissionOutcome, HostChargeTargetError,
-    HostChargeTargetStore, ModeVerifiedGateway, ProcessorChargeStoreError,
-    admit_host_charge_submission_in_transaction,
+    HostChargeStoreError, HostChargeTargetError, HostChargeTargetStore, ModeVerifiedGateway,
+    ProcessorChargeStoreError,
     attempts::{
         AttemptApproval, AttemptResolutionStatus, AttemptTransition, PaymentAttemptStoreError,
         find_payment_attempt_by_id_on_connection, lock_payment_attempt_by_id_on_connection,
@@ -30,13 +29,20 @@ use crate::{
         SubscriptionEnrollmentApplicationError, commit_rate_limit_cooldown_for_operation,
         map_attempt_transition_error, mutation_error_evidence, park_locked_attempt,
         processor_identity_conflict_diagnostics, reconcile_non_approved_evidence,
-        restore_prepared_attempt_submission, same_processor_transaction, set_application_timeouts,
+        same_processor_transaction, set_application_timeouts,
         should_surface_prepared_not_submitted,
     },
     processor_charges::{
         ObservedCharge, observe_processor_charge, promote_conflicting_charge_to_external_reversal,
         transition_charge,
     },
+};
+
+mod submission_guard;
+use submission_guard::restore_admitted_host_charge_for_retry;
+pub use submission_guard::{
+    admit_host_charge_submission, admit_host_charge_submission_with_transaction,
+    restore_admitted_host_charge_before_submission,
 };
 
 const BILLING_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
@@ -87,12 +93,24 @@ impl From<HostChargePaymentResultBuildError> for HostChargeApplicationError {
     }
 }
 
+#[must_use = "admitted attempts durably record submission authority and must be submitted or explicitly restored before provider I/O"]
 pub struct AdmittedHostCharge {
     reservation: HostChargeReservation,
     attempt: PaymentAttempt,
 }
 
 impl AdmittedHostCharge {
+    pub(super) const fn new(reservation: HostChargeReservation, attempt: PaymentAttempt) -> Self {
+        Self {
+            reservation,
+            attempt,
+        }
+    }
+
+    pub const fn reservation(&self) -> &HostChargeReservation {
+        &self.reservation
+    }
+
     pub const fn attempt(&self) -> &PaymentAttempt {
         &self.attempt
     }
@@ -108,6 +126,7 @@ impl fmt::Debug for AdmittedHostCharge {
     }
 }
 
+#[must_use]
 #[derive(Debug)]
 pub enum HostChargeAdmissionOutcome {
     Admitted(Box<AdmittedHostCharge>),
@@ -209,31 +228,6 @@ impl HostChargeBeforeSubmissionResolution {
     }
 }
 
-pub async fn admit_host_charge_submission(
-    pool: &PgPool,
-    targets: &dyn HostChargeTargetStore,
-    reservation: &HostChargeReservation,
-) -> Result<HostChargeAdmissionOutcome, HostChargeApplicationError> {
-    let mut transaction = pool.begin().await?;
-    let outcome =
-        admit_host_charge_submission_in_transaction(&mut transaction, targets, reservation).await?;
-    transaction.commit().await?;
-    Ok(match outcome {
-        HostChargeSubmissionOutcome::Admitted(attempt) => {
-            HostChargeAdmissionOutcome::Admitted(Box::new(AdmittedHostCharge {
-                reservation: reservation.clone(),
-                attempt,
-            }))
-        }
-        HostChargeSubmissionOutcome::AlreadyAdmitted(attempt) => {
-            HostChargeAdmissionOutcome::AlreadyAdmitted(attempt)
-        }
-        HostChargeSubmissionOutcome::Rejected { attempt, reason } => {
-            HostChargeAdmissionOutcome::Rejected { attempt, reason }
-        }
-    })
-}
-
 pub async fn submit_admitted_host_charge(
     pool: &PgPool,
     coordinator: &dyn BillingTransactionCoordinator,
@@ -270,6 +264,29 @@ pub async fn submit_admitted_host_charge(
     let Some(gateway) = gateway.authorize_attempt(&admission.reservation.identity()) else {
         return Err(HostChargeApplicationError::SubmissionIdentityMismatch);
     };
+    let mut check = pool.begin().await?;
+    let current = crate::find_payment_attempt_by_id_in_transaction(
+        &mut check,
+        admission.reservation.identity().billing_scope_id(),
+        admission.reservation.identity().attempt_id(),
+    )
+    .await?
+    .ok_or(HostChargeApplicationError::InvalidState(
+        INVALID_HOST_CHARGE_STATE,
+    ))?;
+    check.commit().await?;
+    if !host_charge_attempt_matches_reservation(&current, &admission.reservation) {
+        return Err(HostChargeApplicationError::InvalidState(
+            INVALID_HOST_CHARGE_STATE,
+        ));
+    }
+    if current.status() != PaymentAttemptStatus::Pending
+        || current.state().timestamps().submitted_at().is_none()
+    {
+        return Ok(HostChargeProviderResult::Payment(
+            HostChargePaymentResult::new(current)?,
+        ));
+    }
     let request = GatewaySaleRequest::new(
         admission.reservation.snapshot().charge(),
         admission.attempt.request().gateway_order_id().clone(),
@@ -893,47 +910,6 @@ async fn canonical_host_charge_resolution_application(
     Ok(HostChargeResolutionApplication {
         payment: HostChargePaymentResult::new(attempt)?,
         applied: false,
-    })
-}
-
-async fn restore_admitted_host_charge_for_retry(
-    pool: &PgPool,
-    reservation: &HostChargeReservation,
-) -> Result<HostChargeResolutionApplication, HostChargeApplicationError> {
-    // Keep this domain wrapper separate from subscriber restoration: host
-    // charges have their own exact lock and result projection. Both wrappers
-    // delegate the atomic submitted-at transition to the shared primitive.
-    let identity = reservation.identity();
-    let mut transaction = pool.begin().await?;
-    set_application_timeouts(&mut transaction).await?;
-    let attempt = lock_expected_host_charge(&mut transaction, reservation).await?;
-    let restored = attempt.status() == PaymentAttemptStatus::Pending
-        && attempt.state().timestamps().submitted_at().is_some();
-    if restored {
-        restore_prepared_attempt_submission(&mut transaction, &attempt).await?;
-    }
-    let attempt = find_payment_attempt_by_id_on_connection(
-        &mut transaction,
-        identity.billing_scope_id(),
-        identity.attempt_id(),
-    )
-    .await?
-    .ok_or(HostChargeApplicationError::InvalidState(
-        INVALID_HOST_CHARGE_STATE,
-    ))?;
-    transaction.commit().await?;
-    if restored {
-        tracing::warn!(
-            target: "syrup_rail::gateway_control_plane",
-            attempt_id = %identity.attempt_id().as_uuid(),
-            attempt_kind = attempt.kind().as_str(),
-            required_gateway_account_mode = identity.required_gateway_account_mode().as_str(),
-            "restored admitted host charge after pre-submission control-plane failure"
-        );
-    }
-    Ok(HostChargeResolutionApplication {
-        payment: HostChargePaymentResult::new(attempt)?,
-        applied: restored,
     })
 }
 
