@@ -1337,9 +1337,10 @@ pub(crate) async fn park_locked_attempt(
 /// after the billing period ended. Such an attempt is never applied, whatever
 /// the host's current expiry policy.
 pub(crate) fn is_parked_expired_period_approval(attempt: &PaymentAttempt) -> bool {
-    attempt.status() == PaymentAttemptStatus::ReviewRequired
-        && attempt.state().resolution_code()
-            == Some(PaymentResolutionCode::SubscriptionApprovedPeriodExpired)
+    matches!(
+        attempt.phase(),
+        syrup_rail::PaymentAttemptPhase::ParkedApproval(syrup_rail::ApprovalPark::ExpiredPeriod)
+    )
 }
 
 /// Re-observes approved evidence for an attempt already parked for an expired

@@ -3,7 +3,8 @@
 use chrono::{DateTime, Utc};
 
 use crate::{
-    PaymentAttemptState, PaymentAttemptStatus, PaymentResolutionCategory, PaymentResolutionCode,
+    ApprovalPark, PaymentAttemptState, PaymentAttemptStatus, PaymentResolutionCategory,
+    PaymentResolutionCode,
 };
 
 /// Replay action for a durable payment attempt.
@@ -88,10 +89,7 @@ pub enum PaymentAttemptPhase {
     SubmittedReviewRequired,
     /// Provider-approved outcome that could not be applied to current state and
     /// was parked for external refund or void.
-    ParkedApproval {
-        /// Exact canonical reason the approved outcome was parked.
-        code: PaymentResolutionCode,
-    },
+    ParkedApproval(ApprovalPark),
     /// Deterministically applied approval (`Approved`).
     Approved,
     /// Deterministically declined by the processor (`Declined`).
@@ -116,39 +114,37 @@ pub enum PaymentAttemptPhase {
 impl PaymentAttemptPhase {
     /// Derives the canonical phase of `state`.
     pub const fn from_state(state: &PaymentAttemptState) -> Self {
-        let submitted = state.timestamps().submitted_at().is_some();
-        match state.status() {
-            PaymentAttemptStatus::Pending => {
-                if submitted {
-                    Self::SubmittedPending
-                } else {
-                    Self::Prepared
-                }
+        let resolution = match state.resolution_code() {
+            Some(code) => Some((code.category(), code)),
+            None => None,
+        };
+        match (state.status(), resolution) {
+            (PaymentAttemptStatus::Pending, _) if state.timestamps().submitted_at().is_some() => {
+                Self::SubmittedPending
             }
-            PaymentAttemptStatus::Unknown => Self::OutcomeUnknown,
-            PaymentAttemptStatus::ReviewRequired => match state.resolution_code() {
-                Some(code)
-                    if matches!(code.category(), PaymentResolutionCategory::ParkedApproval) =>
-                {
-                    Self::ParkedApproval { code }
-                }
-                _ if submitted => Self::SubmittedReviewRequired,
-                _ => Self::UnsubmittedReview,
-            },
-            PaymentAttemptStatus::Approved => Self::Approved,
-            PaymentAttemptStatus::Declined => Self::Declined,
-            PaymentAttemptStatus::Failed => match state.resolution_code() {
-                Some(code) => match code.category() {
-                    PaymentResolutionCategory::StoppedBeforeSubmission => {
-                        Self::StoppedBeforeSubmission { code }
-                    }
-                    PaymentResolutionCategory::ExternallyReversed => {
-                        Self::ExternallyReversed { code }
-                    }
-                    PaymentResolutionCategory::ParkedApproval => Self::Failed,
-                },
-                None => Self::Failed,
-            },
+            (PaymentAttemptStatus::Pending, _) => Self::Prepared,
+            (PaymentAttemptStatus::Unknown, _) => Self::OutcomeUnknown,
+            (
+                PaymentAttemptStatus::ReviewRequired,
+                Some((PaymentResolutionCategory::ParkedApproval(park), _)),
+            ) => Self::ParkedApproval(park),
+            (PaymentAttemptStatus::ReviewRequired, _)
+                if state.timestamps().submitted_at().is_some() =>
+            {
+                Self::SubmittedReviewRequired
+            }
+            (PaymentAttemptStatus::ReviewRequired, _) => Self::UnsubmittedReview,
+            (PaymentAttemptStatus::Approved, _) => Self::Approved,
+            (PaymentAttemptStatus::Declined, _) => Self::Declined,
+            (
+                PaymentAttemptStatus::Failed,
+                Some((PaymentResolutionCategory::StoppedBeforeSubmission, code)),
+            ) => Self::StoppedBeforeSubmission { code },
+            (
+                PaymentAttemptStatus::Failed,
+                Some((PaymentResolutionCategory::ExternallyReversed, code)),
+            ) => Self::ExternallyReversed { code },
+            (PaymentAttemptStatus::Failed, _) => Self::Failed,
         }
     }
 
@@ -156,9 +152,7 @@ impl PaymentAttemptPhase {
     /// reconciliation or operator resolution.
     ///
     /// Prepared reservations (`Prepared`) and parked approvals awaiting
-    /// external refund or void (`ParkedApproval`) are excluded: prepared work
-    /// has not been submitted, and parked approvals will never apply to
-    /// subscription or host-target state.
+    /// external refund or void (`ParkedApproval`) return false.
     pub const fn is_confirmation_pending(self) -> bool {
         matches!(
             self,

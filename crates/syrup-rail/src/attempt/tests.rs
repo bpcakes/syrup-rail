@@ -551,9 +551,9 @@ fn attempt_phases_and_replay_dispositions_classify_all_states_deterministically(
     );
     assert_eq!(
         parked.phase(),
-        PaymentAttemptPhase::ParkedApproval {
-            code: PaymentResolutionCode::HostChargeApprovedStaleState
-        }
+        PaymentAttemptPhase::ParkedApproval(crate::ApprovalPark::StateConflict(
+            PaymentResolutionCode::HostChargeApprovedStaleState
+        ))
     );
     assert!(!parked.phase().is_confirmation_pending());
     assert!(!parked.phase().is_terminal());

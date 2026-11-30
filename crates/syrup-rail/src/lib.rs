@@ -172,7 +172,7 @@ pub use renewal::{
     rate_limit_retry_after_seconds, renewal_attempt_idempotency_key, renewal_failure_disposition,
 };
 pub use resolution::{
-    PaymentResolutionCategory, PaymentResolutionCode, PaymentResolutionCodeParseError,
+    ApprovalPark, PaymentResolutionCategory, PaymentResolutionCode, PaymentResolutionCodeParseError,
 };
 pub use resolver::{GatewayResolutionError, GatewayResolver, ResolvedGateway};
 pub use subscription::{

@@ -20,7 +20,10 @@ unchanged.
   submitted-pending, and non-parked `ReviewRequired` rows, while keeping
   unsubmitted `Prepared` reservations and `ParkedApproval` rows `false`). Use
   `has_unattached_approved_evidence()` for the narrower fallback check, and
-  prefer matching `result.decision()` exhaustively.
+  prefer matching `result.decision()` exhaustively. Card validations held for
+  review return `ConfirmationPending`. A parked enrollment with
+  `ApprovalPark::StateConflict` may still activate after the conflict clears.
+  `ApprovalPark::ExpiredPeriod` prevents later application.
 - Deploy 0.6.0, whose startup assertion accepts v6 or v7, as the bridge to
   every serving and rollback-target host, then commit the online
   `schema/v7/upgrade_from_v6.sql` following `schema/v7/README.md` before

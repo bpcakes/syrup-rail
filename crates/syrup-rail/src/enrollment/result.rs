@@ -4,9 +4,9 @@ use thiserror::Error;
 
 use crate::gateway::normalize_gateway_payment_diagnostics;
 use crate::{
-    ApprovedProcessorEvidence, GatewayPaymentDiagnostic, PaymentAttempt, PaymentAttemptKind,
-    PaymentAttemptPhase, PaymentAttemptStatus, PaymentResolutionCode, ProcessorEvidence,
-    Subscription,
+    ApprovalPark, ApprovedProcessorEvidence, GatewayPaymentDiagnostic, PaymentAttempt,
+    PaymentAttemptKind, PaymentAttemptPhase, PaymentAttemptStatus, PaymentResolutionCode,
+    ProcessorEvidence, Subscription,
 };
 
 /// Exhaustive product- and host-facing decision for a
@@ -30,12 +30,9 @@ pub enum SubscriptionPaymentDecision<'a> {
     /// review.
     ConfirmationPending,
     /// A provider-approved charge could not be applied to current state and was
-    /// parked for external refund or void. Subscription state was not applied
-    /// and will not activate from reconciliation.
-    ParkedApproval {
-        /// Canonical reason the approved outcome was parked.
-        code: PaymentResolutionCode,
-    },
+    /// parked for external refund or void. The reason distinguishes a current
+    /// conflict from a permanently expired billing period.
+    ParkedApproval(ApprovalPark),
     /// The attempt was deterministically stopped before provider submission.
     StoppedBeforeSubmission {
         /// Canonical pre-submission stop code.
@@ -268,8 +265,8 @@ impl SubscriptionEnrollmentPaymentResult {
                 | PaymentAttemptPhase::SubmittedReviewRequired => {
                     SubscriptionPaymentDecision::ConfirmationPending
                 }
-                PaymentAttemptPhase::ParkedApproval { code } => {
-                    SubscriptionPaymentDecision::ParkedApproval { code }
+                PaymentAttemptPhase::ParkedApproval(park) => {
+                    SubscriptionPaymentDecision::ParkedApproval(park)
                 }
                 PaymentAttemptPhase::StoppedBeforeSubmission { code } => {
                     SubscriptionPaymentDecision::StoppedBeforeSubmission { code }

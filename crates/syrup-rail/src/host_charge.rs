@@ -2,12 +2,13 @@ use chrono::{DateTime, Utc};
 
 use crate::gateway::normalize_gateway_payment_diagnostics;
 use crate::{
-    ApprovedProcessorEvidence, BillingContact, BillingContactSnapshot, BillingScopeId,
-    ChargeAmount, GatewayAccountMode, GatewayConfigurationId, GatewayPaymentDiagnostic,
-    HostChargeTargetId, IdempotencyKey, PaymentAttempt, PaymentAttemptFingerprint,
-    PaymentAttemptId, PaymentAttemptIdentity, PaymentAttemptKind, PaymentAttemptPhase,
-    PaymentAttemptRequest, PaymentAttemptStatus, PaymentAttemptTarget, PaymentResolutionCode,
-    PaymentReversalKind, PaymentToken, ProcessorEvidence, ResolvedGateway, SubscriberId,
+    ApprovalPark, ApprovedProcessorEvidence, BillingContact, BillingContactSnapshot,
+    BillingScopeId, ChargeAmount, GatewayAccountMode, GatewayConfigurationId,
+    GatewayPaymentDiagnostic, HostChargeTargetId, IdempotencyKey, PaymentAttempt,
+    PaymentAttemptFingerprint, PaymentAttemptId, PaymentAttemptIdentity, PaymentAttemptKind,
+    PaymentAttemptPhase, PaymentAttemptRequest, PaymentAttemptStatus, PaymentAttemptTarget,
+    PaymentResolutionCode, PaymentReversalKind, PaymentToken, ProcessorEvidence, ResolvedGateway,
+    SubscriberId,
 };
 use thiserror::Error;
 
@@ -310,10 +311,7 @@ pub enum HostChargePaymentDecision {
     ConfirmationPending,
     /// A provider-approved charge could not be applied to current target state
     /// and was parked for external refund or void.
-    ParkedApproval {
-        /// Canonical reason the approved outcome was parked.
-        code: PaymentResolutionCode,
-    },
+    ParkedApproval(ApprovalPark),
     /// The attempt was deterministically stopped before provider submission.
     StoppedBeforeSubmission {
         /// Canonical pre-submission stop code.
@@ -455,8 +453,8 @@ impl HostChargePaymentResult {
             | PaymentAttemptPhase::SubmittedReviewRequired => {
                 HostChargePaymentDecision::ConfirmationPending
             }
-            PaymentAttemptPhase::ParkedApproval { code } => {
-                HostChargePaymentDecision::ParkedApproval { code }
+            PaymentAttemptPhase::ParkedApproval(park) => {
+                HostChargePaymentDecision::ParkedApproval(park)
             }
             PaymentAttemptPhase::StoppedBeforeSubmission { code } => {
                 HostChargePaymentDecision::StoppedBeforeSubmission { code }

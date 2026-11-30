@@ -20,10 +20,10 @@ use std::{sync::Arc, time::Duration};
 use async_trait::async_trait;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use syrup_rail::{
-    BillingEvent, BillingEventSubject, CancelSubscription, CancelSubscriptionOutcome,
+    ApprovalPark, BillingEvent, BillingEventSubject, CancelSubscription, CancelSubscriptionOutcome,
     ChangeSubscriptionPastDueAccess, ClearSubscriptionDiscount, EndUserMutationAdmission,
     EnrollSubscription, EntitlementGuard, GatewayAccountMode, GatewayResolver, PaymentAttemptId,
-    PaymentAttemptStatus, PaymentResolutionCode, RenewalDispatchPage, RenewalDispatchPageCursor,
+    PaymentAttemptStatus, RenewalDispatchPage, RenewalDispatchPageCursor,
     RetireExpiredSubscriptionPeriod, SubscriptionBillingPortalQuery,
     SubscriptionBillingPortalSnapshot, SubscriptionDiscountClaim, SubscriptionDiscountClaimOutcome,
     SubscriptionDiscountClearOutcome, SubscriptionEnrollmentExpectedTerms,
@@ -291,8 +291,8 @@ impl BillingTransaction for HostTransaction {
 /// Only `Activated` grants subscription access. Unknown, submitted-pending, or
 /// non-parked `ReviewRequired` attempts stay `ConfirmationPending` until
 /// reconciliation or operator review resolves them. Approvals parked for
-/// external reversal (`ParkedApproval`) never activate subscription access and
-/// await external refund or void.
+/// external reversal can still activate if an enrollment conflict clears and
+/// reconciliation applies the approval. Expired periods stay parked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EnrollmentDecision {
     Activated {
@@ -304,7 +304,7 @@ pub enum EnrollmentDecision {
     },
     ParkedApproval {
         attempt_id: PaymentAttemptId,
-        resolution_code: PaymentResolutionCode,
+        reason: ApprovalPark,
     },
     NotActivated {
         attempt_id: PaymentAttemptId,
@@ -326,11 +326,8 @@ pub fn classify_enrollment_result(
         SubscriptionPaymentDecision::ConfirmationPending => {
             EnrollmentDecision::ConfirmationPending { attempt_id }
         }
-        SubscriptionPaymentDecision::ParkedApproval { code } => {
-            EnrollmentDecision::ParkedApproval {
-                attempt_id,
-                resolution_code: code,
-            }
+        SubscriptionPaymentDecision::ParkedApproval(reason) => {
+            EnrollmentDecision::ParkedApproval { attempt_id, reason }
         }
         SubscriptionPaymentDecision::Prepared
         | SubscriptionPaymentDecision::StoppedBeforeSubmission { .. }
@@ -528,10 +525,10 @@ mod decision_tests {
         GatewayPaymentStatus, GatewayTransactionId, IdempotencyKey, Money, PastDueAccessPolicy,
         PaymentAttempt, PaymentAttemptFingerprint, PaymentAttemptIdentity, PaymentAttemptLifecycle,
         PaymentAttemptRequest, PaymentAttemptState, PaymentAttemptTarget, PaymentAttemptTimestamps,
-        PaymentMethodId, PlanKey, ProcessorEvidence, RecurringSubscriptionTerms,
-        RenewalFailurePolicy, SubscriberId, Subscription, SubscriptionEnrollmentTermsVersion,
-        SubscriptionInitialApplication, SubscriptionOffer, SubscriptionPeriodRule,
-        SubscriptionPhase, SubscriptionStart, SubscriptionStatus,
+        PaymentMethodId, PaymentResolutionCode, PlanKey, ProcessorEvidence,
+        RecurringSubscriptionTerms, RenewalFailurePolicy, SubscriberId, Subscription,
+        SubscriptionEnrollmentTermsVersion, SubscriptionInitialApplication, SubscriptionOffer,
+        SubscriptionPeriodRule, SubscriptionPhase, SubscriptionStart, SubscriptionStatus,
     };
     use uuid::Uuid;
 
@@ -682,20 +679,27 @@ mod decision_tests {
             );
         }
 
-        let parked = SubscriptionEnrollmentPaymentResult::not_applied(test_attempt(
-            PaymentAttemptStatus::ReviewRequired,
-            Some(submitted_at),
-            Some(PaymentResolutionCode::SubscriptionInitialCurrentSubscriptionConflict),
-        ))
-        .unwrap();
-        assert_eq!(
-            classify_enrollment_result(&parked),
-            EnrollmentDecision::ParkedApproval {
-                attempt_id,
-                resolution_code:
-                    PaymentResolutionCode::SubscriptionInitialCurrentSubscriptionConflict,
-            }
-        );
+        for code in [
+            PaymentResolutionCode::SubscriptionInitialCurrentSubscriptionConflict,
+            PaymentResolutionCode::SubscriptionInitialCurrentGrantConflict,
+            PaymentResolutionCode::SubscriptionApprovedPeriodExpired,
+        ] {
+            let parked = SubscriptionEnrollmentPaymentResult::not_applied(test_attempt(
+                PaymentAttemptStatus::ReviewRequired,
+                Some(submitted_at),
+                Some(code),
+            ))
+            .unwrap();
+            let reason = if code == PaymentResolutionCode::SubscriptionApprovedPeriodExpired {
+                ApprovalPark::ExpiredPeriod
+            } else {
+                ApprovalPark::StateConflict(code)
+            };
+            assert_eq!(
+                classify_enrollment_result(&parked),
+                EnrollmentDecision::ParkedApproval { attempt_id, reason }
+            );
+        }
 
         for (status, sub_at, code) in [
             (PaymentAttemptStatus::Pending, None, None),

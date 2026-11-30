@@ -129,7 +129,11 @@ closed and exhaustive: they separate applied/paid outcomes, unsubmitted
 approved evidence as well as durable `Unknown`, submitted-pending, and
 non-parked `ReviewRequired` rows), `ParkedApproval` outcomes awaiting external
 refund or void, `StoppedBeforeSubmission`, `Declined`, `ExternallyReversed`,
-and `Failed`. `is_confirmation_pending()` matches `ConfirmationPending`, while
+and `Failed`. A payment-method validation held for review is
+`ConfirmationPending`. A charge in reversal review carries an `ApprovalPark`.
+Keep tracking a `StateConflict` enrollment because a reconciled approval can
+activate it once the conflict clears. An `ExpiredPeriod` approval stays parked
+even if the host later disables expiry checks. `is_confirmation_pending()` matches `ConfirmationPending`, while
 `has_unattached_approved_evidence()` inspects only the lock-free fallback
 variant. `PaymentAttempt::phase()` (`PaymentAttemptPhase`),
 `PaymentAttempt::replay_disposition()` (`PaymentAttemptReplayDisposition`), and

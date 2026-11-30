@@ -1,9 +1,19 @@
 use thiserror::Error;
 
+/// Reason a charge is in external reversal review.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ApprovalPark {
+    /// Current application state conflicts with the approval. A later
+    /// reconciled application can recheck the conflict.
+    StateConflict(PaymentResolutionCode),
+    /// The approved billing period ended. Reconciliation cannot apply it.
+    ExpiredPeriod,
+}
+
 /// High-level lifecycle category for a canonical [`PaymentResolutionCode`].
 ///
 /// Every resolution code belongs to exactly one category so callers can route
-/// pre-submission stops, parked approvals awaiting external refund or void, and
+/// pre-submission stops, validation review, charge reversal review, and
 /// completed external reversals exhaustively without maintaining string or
 /// variant allowlists.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -14,7 +24,9 @@ pub enum PaymentResolutionCategory {
     StoppedBeforeSubmission,
     /// A provider-approved outcome could not be applied to current state and
     /// was parked for external refund or void.
-    ParkedApproval,
+    ParkedApproval(ApprovalPark),
+    /// An approved payment-method validation requires reconciliation.
+    ValidationReview,
     /// A previously observed provider charge was attested or reconciled as
     /// externally refunded or voided.
     ExternallyReversed,
@@ -203,11 +215,17 @@ impl PaymentResolutionCode {
             | Self::HostChargeApprovedStaleState
             | Self::SubscriptionApprovedRenewalStaleState
             | Self::SubscriptionApprovedRecoveryStaleState
-            | Self::SubscriptionApprovedRecoveryInactiveReplacementMethod
-            | Self::SubscriptionApprovedPaymentMethodUpdateSubscriptionIneligible
+            | Self::SubscriptionApprovedRecoveryInactiveReplacementMethod => {
+                PaymentResolutionCategory::ParkedApproval(ApprovalPark::StateConflict(self))
+            }
+            Self::SubscriptionApprovedPeriodExpired => {
+                PaymentResolutionCategory::ParkedApproval(ApprovalPark::ExpiredPeriod)
+            }
+            Self::SubscriptionApprovedPaymentMethodUpdateSubscriptionIneligible
             | Self::SubscriptionApprovedPaymentMethodUpdateStaleState
-            | Self::SubscriptionApprovedPaymentMethodUpdateInactiveReplacementMethod
-            | Self::SubscriptionApprovedPeriodExpired => PaymentResolutionCategory::ParkedApproval,
+            | Self::SubscriptionApprovedPaymentMethodUpdateInactiveReplacementMethod => {
+                PaymentResolutionCategory::ValidationReview
+            }
             Self::SubscriptionInitialExternallyRefunded
             | Self::SubscriptionInitialExternallyVoided
             | Self::ProcessorChargeExternallyRefunded
@@ -367,28 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn resolution_categories_partition_all_twenty_six_codes_exhaustively() {
-        let stopped = PaymentResolutionCode::ALL
-            .iter()
-            .filter(|code| code.category() == PaymentResolutionCategory::StoppedBeforeSubmission)
-            .count();
-        let parked = PaymentResolutionCode::ALL
-            .iter()
-            .filter(|code| code.category() == PaymentResolutionCategory::ParkedApproval)
-            .count();
-        let reversed = PaymentResolutionCode::ALL
-            .iter()
-            .filter(|code| code.category() == PaymentResolutionCategory::ExternallyReversed)
-            .count();
-
-        assert_eq!(stopped, 12);
-        assert_eq!(parked, 10);
-        assert_eq!(reversed, 4);
-        assert_eq!(
-            stopped + parked + reversed,
-            PaymentResolutionCode::ALL.len()
-        );
-
+    fn infrastructure_retries_are_pre_submission_stops() {
         for code in PaymentResolutionCode::RENEWAL_INFRASTRUCTURE_RETRY_CODES {
             assert_eq!(
                 code.category(),

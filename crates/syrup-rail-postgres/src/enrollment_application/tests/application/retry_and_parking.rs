@@ -467,3 +467,60 @@ async fn approval_after_terminal_failure_is_parked_with_reversal_required_charge
     assert!(fixture.coordinator.events.lock().await.is_empty());
     fixture.cleanup().await
 }
+
+#[tokio::test]
+async fn reconciled_enrollment_activates_after_conflicting_grant_ends() -> Result<(), Box<dyn Error>>
+{
+    let fixture = application_fixture("grant_ends").build().await?;
+    let pool = &fixture.database.pool;
+    let grant_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO billing_subscription_grants
+            (id, billing_scope_id, subscriber_id, plan_key, grant_kind, reason,
+             starts_at, ends_at, granted_by_actor_id)
+         VALUES ($1, $2, $3, $4, 'promotion', 'support courtesy',
+            clock_timestamp() - interval '1 day', clock_timestamp() + interval '1 day', $5)",
+    )
+    .bind(grant_id)
+    .bind(fixture.command.billing_scope_id().as_uuid())
+    .bind(fixture.command.subscriber_id().as_uuid())
+    .bind(fixture.reservation.plan_key().as_str())
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await?;
+
+    let outcome = approved_outcome("txn_grant_ends");
+    let blocked = apply_subscription_enrollment_gateway_outcome(
+        pool,
+        &fixture.coordinator,
+        &fixture.reservation,
+        &outcome,
+    )
+    .await?;
+    assert_eq!(
+        blocked.decision(),
+        syrup_rail::SubscriptionPaymentDecision::ParkedApproval(
+            syrup_rail::ApprovalPark::StateConflict(
+                PaymentResolutionCode::SubscriptionInitialCurrentGrantConflict
+            )
+        )
+    );
+
+    sqlx::query("UPDATE billing_subscription_grants SET ends_at = clock_timestamp() WHERE id = $1")
+        .bind(grant_id)
+        .execute(pool)
+        .await?;
+    let applied = apply_reconciled_subscription_enrollment_gateway_outcome(
+        pool,
+        &fixture.coordinator,
+        fixture.command.billing_scope_id(),
+        fixture.command.attempt_id(),
+        &outcome,
+    )
+    .await?;
+    assert!(matches!(
+        applied.decision(),
+        syrup_rail::SubscriptionPaymentDecision::Applied(_)
+    ));
+    fixture.cleanup().await
+}
