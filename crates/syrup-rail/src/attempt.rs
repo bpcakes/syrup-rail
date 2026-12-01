@@ -491,7 +491,10 @@ pub enum AttemptChargeDisposition {
     #[default]
     Unobserved,
     /// At least one retained charge awaits application or reconciliation.
-    Unresolved,
+    Unresolved {
+        /// Any separate charge awaiting external reversal in the same snapshot.
+        reversal_review: Option<ChargeReversalReview>,
+    },
     /// Every retained charge has been applied or externally reversed.
     Settled,
     /// At least one retained sale requires external reversal.
@@ -573,6 +576,7 @@ impl PaymentAttempt {
     /// The outstanding charge disposition from the same ledger snapshot.
     pub const fn reversal_review(&self) -> Option<ChargeReversalReview> {
         match self.charge_disposition {
+            AttemptChargeDisposition::Unresolved { reversal_review } => reversal_review,
             AttemptChargeDisposition::ReversalRequired(review) => Some(review),
             _ => None,
         }

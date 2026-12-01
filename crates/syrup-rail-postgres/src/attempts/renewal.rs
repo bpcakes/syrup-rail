@@ -513,7 +513,6 @@ pub(crate) async fn admit_subscription_renewal_submission_with_policy_in_transac
     .await?;
     fail_stale_unsubmitted_payment_method_updates(transaction, reservation.subscription_id())
         .await?;
-    fail_stale_unsubmitted_subscription_charges(transaction, reservation.subscription_id()).await?;
     let attempt = lock_payment_attempt_by_id_on_connection(
         transaction,
         identity.billing_scope_id(),
@@ -524,6 +523,7 @@ pub(crate) async fn admit_subscription_renewal_submission_with_policy_in_transac
     if !renewal_attempt_belongs_to_reservation(&attempt, reservation) {
         return Err(invalid_state());
     }
+    let attempt = expire_stale_recurring_context_and_reload(transaction, &attempt).await?;
     if !attempt.is_prepared_for_submission() {
         return Ok(SubscriptionRenewalSubmissionOutcome::AlreadyAdmitted(
             attempt,

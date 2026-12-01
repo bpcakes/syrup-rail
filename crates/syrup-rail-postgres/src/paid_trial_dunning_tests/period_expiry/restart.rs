@@ -293,6 +293,52 @@ async fn stale_renewal_restores_the_expiry_recorded_by_lock_free_compensation()
 }
 
 #[tokio::test]
+async fn renewal_admission_checks_expiry_after_a_contending_claim() -> Result<(), Box<dyn Error>> {
+    let harness = Harness::start("renew_claim").await?;
+    let result = async {
+        let (_, subscription) = harness.trial(suspend_policy()?, "renew-claim").await?;
+        let start = harness
+            .due_period_ending_in(subscription, ChronoDuration::hours(3))
+            .await?;
+        let pool = harness.pool();
+        let mut reserve = pool.begin().await?;
+        let SubscriptionRenewalReservationOutcome::Reserved(reservation, attempt) =
+            reserve_subscription_renewal_in_transaction(
+                &mut reserve,
+                harness.renewal(subscription, start),
+                &harness.gateway,
+                GatewayAccountMode::Live,
+            )
+            .await?
+        else {
+            return Err("expected prepared renewal".into());
+        };
+        reserve.commit().await?;
+        sqlx::query("UPDATE billing_payment_attempts SET created_at = now() - interval '31 minutes' WHERE id = $1")
+            .bind(attempt.identity().attempt_id().as_uuid()).execute(pool).await?;
+        let mut claim = pool.begin().await?;
+        sqlx::query("SELECT id FROM billing_payment_attempts WHERE id = $1 FOR UPDATE")
+            .bind(attempt.identity().attempt_id().as_uuid()).execute(&mut *claim).await?;
+        let mut admission = pool.begin().await?;
+        let pid = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *admission).await?;
+        let (decision, release) = tokio::join!(
+            crate::admit_subscription_renewal_submission_in_transaction(&mut admission, &reservation),
+            crate::test_support::commit_after_lock_wait(claim, pid),
+        );
+        release?;
+        let syrup_rail::SubscriptionRenewalSubmissionOutcome::AlreadyAdmitted(current) = decision? else {
+            return Err("expired renewal received submission authority".into());
+        };
+        assert_eq!(current.status(), PaymentAttemptStatus::Failed);
+        assert!(current.state().timestamps().submitted_at().is_none());
+        admission.commit().await?;
+        Ok::<_, Box<dyn Error>>(())
+    }.await;
+    harness.cleanup().await?;
+    result
+}
+
+#[tokio::test]
 async fn renewal_admission_waits_for_an_independent_charge() -> Result<(), Box<dyn Error>> {
     let harness = Harness::start("renew_charge").await?;
     let result = async {
@@ -520,7 +566,9 @@ async fn unidentified_approval_keeps_the_recorded_renewal_decline() -> Result<()
         assert_eq!(late.decision(), decline.decision());
         assert_eq!(
             late.attempt().charge_disposition(),
-            syrup_rail::AttemptChargeDisposition::Unresolved
+            syrup_rail::AttemptChargeDisposition::Unresolved {
+                reversal_review: None
+            }
         );
         assert!(late.has_unattached_approved_evidence());
         assert_eq!(late.processor_evidence(), sparse.evidence());

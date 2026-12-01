@@ -191,9 +191,11 @@ fn reservation_attempt_matching_preserves_initial_and_exact_rules() {
     );
     assert!(OutcomeResolutionBoundary::Prepared.permits(&original));
     assert!(!OutcomeResolutionBoundary::AdmittedNotSubmitted.permits(&original));
-    let observed = original
-        .clone()
-        .with_charge_disposition(syrup_rail::AttemptChargeDisposition::Unresolved);
+    let observed = original.clone().with_charge_disposition(
+        syrup_rail::AttemptChargeDisposition::Unresolved {
+            reversal_review: None,
+        },
+    );
     assert!(!OutcomeResolutionBoundary::Prepared.permits(&observed));
     let changed_request = initial_attempt_for_matching(
         identity,

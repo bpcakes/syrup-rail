@@ -493,6 +493,21 @@ pub(crate) async fn fail_stale_unsubmitted_payment_method_updates(
     Ok(())
 }
 
+/// The exact reservation is locked before checking its age. A competing claim
+/// can skip other attempts but cannot hide this one from final admission.
+pub(super) async fn expire_stale_recurring_context_and_reload(
+    transaction: &mut Transaction<'_, Postgres>,
+    attempt: &PaymentAttempt,
+) -> Result<PaymentAttempt, PaymentAttemptStoreError> {
+    let subscription_id = attempt
+        .request()
+        .target()
+        .subscription_id()
+        .ok_or_else(invalid_state)?;
+    fail_stale_unsubmitted_subscription_charges(transaction, subscription_id).await?;
+    reload_payment_attempt(transaction, attempt).await
+}
+
 pub(crate) async fn fail_stale_unsubmitted_subscription_charges(
     connection: &mut PgConnection,
     subscription_id: SubscriptionId,

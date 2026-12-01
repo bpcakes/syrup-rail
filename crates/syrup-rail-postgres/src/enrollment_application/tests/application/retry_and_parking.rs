@@ -379,7 +379,9 @@ async fn retained_sparse_approval_keeps_manual_failure_ineligible() -> Result<()
     );
     assert_eq!(
         result.attempt().charge_disposition(),
-        syrup_rail::AttemptChargeDisposition::Unresolved
+        syrup_rail::AttemptChargeDisposition::Unresolved {
+            reversal_review: None
+        }
     );
     assert!(!syrup_rail::review_required_attempt_can_be_manually_failed(
         result.attempt()

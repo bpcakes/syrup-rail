@@ -150,6 +150,8 @@ An applied enrollment acknowledges the original payment. Use the entitlement
 projection for current access. A late renewal or recovery approval preserves the
 terminal attempt outcome in `decision().outcome`, including when the charge
 still needs a transaction ID before it can enter reversal review.
+A declined initial enrollment with an unresolved approval returns `ConfirmationPending`
+on same-key replay. A separate sale can require reversal at the same time.
 The foreground `status()`, `processor_evidence()`, and parts accessors retain
 the separate approved observation. Use `processor_charge_review_page` for the
 durable charge identity when routing reversal work.

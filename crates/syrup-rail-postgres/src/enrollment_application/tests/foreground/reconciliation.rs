@@ -235,7 +235,9 @@ async fn late_validation_returns_only_the_owned_charge_on_the_declined_attempt()
     .await?;
     assert_eq!(
         paid.attempt().charge_disposition(),
-        syrup_rail::AttemptChargeDisposition::Unresolved
+        syrup_rail::AttemptChargeDisposition::Unresolved {
+            reversal_review: None
+        }
     );
     assert!(paid.is_confirmation_pending());
     let foreign = approved_outcome_with_reference(

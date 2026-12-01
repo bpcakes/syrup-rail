@@ -219,13 +219,15 @@ pub(crate) fn attempt_charge_disposition(
     let Some(charge) = charge else {
         return Ok(AttemptChargeDisposition::Unobserved);
     };
-    let [Some(state), Some(role), code] = charge else {
+    let [Some(state), Some(role), code, unresolved] = charge else {
         return Err(OperatorReviewError::InvalidState(INVALID_OPERATOR_STATE));
     };
     Ok(match parse_progression(state)? {
         ProcessorChargeProgression::Pending
         | ProcessorChargeProgression::ReconciliationRequired => {
-            AttemptChargeDisposition::Unresolved
+            AttemptChargeDisposition::Unresolved {
+                reversal_review: None,
+            }
         }
         ProcessorChargeProgression::Applied | ProcessorChargeProgression::ExternallyReversed => {
             AttemptChargeDisposition::Settled
@@ -246,7 +248,13 @@ pub(crate) fn attempt_charge_disposition(
                     })
                 }
             };
-            AttemptChargeDisposition::ReversalRequired(review)
+            if unresolved.is_some() {
+                AttemptChargeDisposition::Unresolved {
+                    reversal_review: Some(review),
+                }
+            } else {
+                AttemptChargeDisposition::ReversalRequired(review)
+            }
         }
     })
 }

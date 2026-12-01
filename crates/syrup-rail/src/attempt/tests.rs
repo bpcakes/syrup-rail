@@ -509,9 +509,12 @@ fn attempt_phases_and_replay_dispositions_classify_all_states_deterministically(
     );
 
     for (attempt, expirable) in [(&prepared, true), (&submitted_pending, false)] {
-        let observed = attempt
-            .clone()
-            .with_charge_disposition(crate::AttemptChargeDisposition::Unresolved);
+        let observed =
+            attempt
+                .clone()
+                .with_charge_disposition(crate::AttemptChargeDisposition::Unresolved {
+                    reversal_review: None,
+                });
         assert_eq!(observed.phase(), PaymentAttemptPhase::OutcomeUnknown);
         assert_eq!(
             observed.replay_disposition(),

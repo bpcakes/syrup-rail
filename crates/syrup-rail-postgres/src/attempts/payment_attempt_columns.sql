@@ -50,7 +50,8 @@ id, billing_scope_id, subscriber_id, plan_key,
         billing_address_country, gateway_avs_response,
         (
             -- The two disjoint branches use the attempt-keyed identified and unidentified indexes.
-            SELECT ARRAY[c.progression_state, CASE WHEN sale.is_attempt_sale THEN 'primary' ELSE 'additional' END, c.state_code]
+            SELECT ARRAY[c.progression_state, CASE WHEN sale.is_attempt_sale THEN 'primary' ELSE 'additional' END, c.state_code,
+                CASE WHEN bool_or(c.progression_state IN ('pending', 'reconciliation_required')) OVER () THEN 'unresolved' END]
             FROM (
                 SELECT progression_state, charge_role, gateway_transaction_id, state_code
                 FROM billing_processor_charges WHERE attempt_id = billing_payment_attempts.id

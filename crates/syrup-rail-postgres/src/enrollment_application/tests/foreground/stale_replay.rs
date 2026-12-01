@@ -59,3 +59,49 @@ async fn foreground_stale_prepared_replay_expires_before_admission_or_live_terms
     assert_eq!(gateway.sale_calls.load(Ordering::SeqCst), 0);
     fixture.cleanup().await
 }
+
+#[tokio::test]
+async fn same_key_enrollment_replay_preserves_confirmation_after_a_decline()
+-> Result<(), Box<dyn Error>> {
+    let fixture = enrollment_fixture("enroll_late").build().await?;
+    let gateway = Arc::new(ScriptedGateway::new(Ok(GatewayPaymentOutcome::new(
+        GatewayPaymentStatus::Declined,
+        ProcessorEvidence::new(
+            Some(GatewayTransactionId::new("declined-sale")?),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Default::default(),
+        ),
+    ))));
+    let service = super::super::billing_address::service(&fixture, &gateway);
+    let declined = service.enroll(fixture.command.clone()).await?;
+    assert_eq!(
+        declined.decision().outcome,
+        syrup_rail::SubscriptionPaymentOutcome::Declined
+    );
+    let sparse =
+        GatewayPaymentOutcome::new(GatewayPaymentStatus::Approved, ProcessorEvidence::default());
+    let sale = approved_outcome("separate-identified-sale");
+    for (outcome, has_reversal) in [(&sparse, false), (&sale, true)] {
+        let payment = apply_subscription_enrollment_gateway_outcome(
+            &fixture.database.pool,
+            &fixture.coordinator,
+            &fixture.reservation,
+            outcome,
+        )
+        .await?;
+        let replay = service.enroll(fixture.command.clone()).await?;
+        assert_eq!(replay.decision(), payment.decision());
+        assert_eq!(
+            replay.decision().outcome,
+            syrup_rail::SubscriptionPaymentOutcome::ConfirmationPending
+        );
+        assert_eq!(replay.decision().has_charge_awaiting_reversal, has_reversal);
+        assert!(!replay.has_unattached_approved_evidence());
+    }
+    assert_eq!(gateway.sale_calls.load(Ordering::SeqCst), 1);
+    fixture.cleanup().await
+}

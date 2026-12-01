@@ -27,12 +27,17 @@ impl ApprovalObservation {
         {
             return false;
         }
-        match (observation, phase) {
-            (None, _) | (_, crate::PaymentAttemptPhase::ParkedApproval(_)) => false,
-            (Some(Self::AwaitingConfirmation(_)), _)
-            | (Some(_), crate::PaymentAttemptPhase::Prepared) => true,
-            _ => false,
+        if matches!(
+            phase,
+            crate::PaymentAttemptPhase::Approved | crate::PaymentAttemptPhase::ParkedApproval(_)
+        ) {
+            return false;
         }
+        matches!(
+            attempt.charge_disposition(),
+            crate::AttemptChargeDisposition::Unresolved { .. }
+        ) || matches!(observation, Some(Self::AwaitingConfirmation(_)))
+            || (observation.is_some() && matches!(phase, crate::PaymentAttemptPhase::Prepared))
     }
 
     pub(crate) const fn evidence(&self) -> &crate::ProcessorEvidence {

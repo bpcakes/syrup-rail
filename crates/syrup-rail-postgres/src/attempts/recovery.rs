@@ -87,7 +87,7 @@ async fn recovery_attempt_for_replay(
         return Ok(Some(attempt));
     }
 
-    let attempt = expire_stale_recovery_context_and_reload(transaction, &attempt).await?;
+    let attempt = expire_stale_recurring_context_and_reload(transaction, &attempt).await?;
     if attempt.replay_disposition() == PaymentAttemptReplayDisposition::ReturnCanonical
         || recovery_attempt_matches_replay_context(transaction, &attempt).await?
     {
@@ -136,23 +136,6 @@ fn recovery_attempt_belongs_to_reservation(
         && attempt.kind() == PaymentAttemptKind::SubscriptionRecovery
         && attempt.request().idempotency_key() == reservation.request().idempotency_key()
         && attempt.request().gateway_order_id() == reservation.request().gateway_order_id()
-}
-
-async fn expire_stale_recovery_context_and_reload(
-    transaction: &mut Transaction<'_, Postgres>,
-    attempt: &PaymentAttempt,
-) -> Result<PaymentAttempt, PaymentAttemptStoreError> {
-    let Some(subscription_id) = attempt.request().target().subscription_id() else {
-        return Err(invalid_state());
-    };
-    fail_stale_unsubmitted_subscription_charges(transaction, subscription_id).await?;
-    find_payment_attempt_by_id_in_transaction(
-        transaction,
-        attempt.identity().billing_scope_id(),
-        attempt.identity().attempt_id(),
-    )
-    .await?
-    .ok_or_else(invalid_state)
 }
 
 fn locked_recovery_terms_from_row(
@@ -548,7 +531,6 @@ pub(crate) async fn admit_subscription_recovery_submission_with_policy_in_transa
     .await?;
     fail_stale_unsubmitted_payment_method_updates(transaction, reservation.subscription_id())
         .await?;
-    fail_stale_unsubmitted_subscription_charges(transaction, reservation.subscription_id()).await?;
     let attempt = payment_attempt_by_idempotency(
         transaction,
         identity.billing_scope_id(),
@@ -561,6 +543,7 @@ pub(crate) async fn admit_subscription_recovery_submission_with_policy_in_transa
     if !recovery_attempt_belongs_to_reservation(&attempt, reservation) {
         return Err(invalid_state());
     }
+    let attempt = expire_stale_recurring_context_and_reload(transaction, &attempt).await?;
     if !attempt.is_prepared_for_submission() {
         return Ok(SubscriptionRecoverySubmissionOutcome::AlreadyAdmitted(
             attempt,
