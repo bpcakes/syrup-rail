@@ -554,6 +554,8 @@ async fn attestation_closes_a_legacy_reopened_initial_expiry_park() -> Result<()
         };
         assert_eq!(attempt.status(), PaymentAttemptStatus::Failed);
         assert_eq!(attempt.state().processor_evidence().transaction_id().unwrap().expose(), "legacy-expiry_decline");
+        let audit = || sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(include_str!("../../../schema/v7/audit_reversal_identities.sql")).fetch_all(harness.pool());
+        assert_eq!(audit().await?, vec![(harness.scope.into_uuid(), id.into_uuid(), charge)]);
         assert_eq!(reopen().await?.rows_affected(), 1);
         let ExternalReversalAttestationOutcome::Replayed { attempt, .. } = attest_refund(&harness, charge, "legacy-late-sale").await? else {
             return Err("expected replay of legacy attestation".into());

@@ -1,0 +1,15 @@
+-- Each row needs an operator to resolve the attempt's original transaction.
+-- Return only internal locators. A different sale's attestation cannot prove
+-- whether the original transaction was open or had already declined.
+SELECT a.billing_scope_id, a.id AS attempt_id, r.processor_charge_id
+FROM public.billing_external_reversal_attestations r
+JOIN public.billing_payment_attempts a ON a.id = r.attempt_id
+WHERE a.status = 'failed' AND a.resolution_code = r.final_resolution_code
+    AND public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id) <> r.gateway_transaction_id
+    AND NOT EXISTS (
+        SELECT 1 FROM public.billing_external_reversal_attestations own
+        WHERE own.attempt_id = a.id AND own.gateway_transaction_id =
+            public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id)
+            AND own.final_resolution_code = a.resolution_code
+    )
+ORDER BY a.billing_scope_id, a.id, r.processor_charge_id;

@@ -100,6 +100,14 @@ sale’s reversal requirement or completed attestation. The script walks the cha
 every 250 rows inspected. A lock timeout or interrupted run can be retried from
 the beginning. Run it again after retiring an older writer used for rollback.
 
+Run `audit_reversal_identities.sql` after the repair. It lists attempts closed
+under a reversal code where the attestation identifies a different sale and the
+ledger contains no matching attestation for the attempt’s transaction. Use the
+returned scope, attempt, and charge IDs to review the recorded evidence and
+query the original transaction with the provider. The same historical shape
+can follow a prior decline or an unresolved sale. Preserve the existing
+attestation and record the disposition of the original transaction separately.
+
 ## Recovery
 
 Any failure before commit leaves schema v6 intact. After commit, any build

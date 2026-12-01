@@ -214,7 +214,10 @@ pub trait HostChargeTargetStore: Send + Sync {
     /// callback returns `StaleTarget` or `Unchanged` and the subsequently locked
     /// attempt is already approved, Syrup Rail returns that approved attempt.
     /// This permits a later reversal to remain monotonic; implementations must
-    /// never move a reversed target back to paid. Other persistent refusals
+    /// never move a reversed target back to paid. When a newly identified sale already
+    /// has a verified reversal, `ReleasedAfterExternalReversal` may return
+    /// `Unchanged { reason: ReleaseUnsafe }` to keep the target claimed for another
+    /// charge while the attested sale closes. Other persistent refusals
     /// intentionally leave the canonical attempt unresolved and require the
     /// host to repair or explicitly reconcile its target state before retrying
     /// cleanup.

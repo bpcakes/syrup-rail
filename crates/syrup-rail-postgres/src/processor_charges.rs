@@ -234,6 +234,41 @@ async fn store_once(
     Ok(observation)
 }
 
+/// The attempt lock serializes adoption of a transaction ID with operator attestation.
+/// An ID on an independent charge becomes authoritative only once the attempt names it.
+pub(crate) async fn attestation_for_transaction(
+    connection: &mut PgConnection,
+    attempt: &PaymentAttempt,
+    transaction_id: &GatewayTransactionId,
+) -> Result<Option<syrup_rail::ExternalReversalAttestation>, ProcessorChargeStoreError> {
+    let charge_id = sqlx::query_scalar::<_, Uuid>(
+        "SELECT processor_charge_id FROM billing_external_reversal_attestations
+         WHERE attempt_id = $1 AND gateway_transaction_id = $2",
+    )
+    .bind(attempt.identity().attempt_id().as_uuid())
+    .bind(transaction_id.expose())
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some(id) = charge_id else {
+        return Ok(None);
+    };
+    let charge = charge_by_id(connection, id).await?;
+    let attestation = attestation_by_charge(connection, id)
+        .await
+        .map_err(map_operator_error)?
+        .ok_or(ProcessorChargeStoreError::InvalidState(
+            INVALID_CHARGE_STATE,
+        ))?;
+    if charge.progression() != ProcessorChargeProgression::ExternallyReversed
+        || !attestation_matches_source(&attestation, attempt, &charge)
+    {
+        return Err(ProcessorChargeStoreError::InvalidState(
+            INVALID_CHARGE_STATE,
+        ));
+    }
+    Ok(Some(attestation))
+}
+
 /// Charge roles record observation order. Once the attempt has an identified
 /// transaction, only that sale can settle the attempt.
 pub(crate) fn is_attempt_sale(

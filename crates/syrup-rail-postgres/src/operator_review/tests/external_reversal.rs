@@ -374,6 +374,13 @@ async fn check_host_attestation(
     };
     assert_eq!(attempt.status(), PaymentAttemptStatus::Failed);
     assert!(attempt.reversal_review().is_none());
+    let ambiguous = sqlx::query(include_str!(
+        "../../../schema/v7/audit_reversal_identities.sql"
+    ))
+    .fetch_all(&database.pool)
+    .await?;
+    assert!(ambiguous.is_empty());
+
     assert!(
         sqlx::query_scalar::<_, bool>("SELECT released FROM host_targets WHERE id = $1")
             .bind(target_id)

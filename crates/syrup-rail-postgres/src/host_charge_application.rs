@@ -14,9 +14,11 @@ use syrup_rail::{
 use thiserror::Error;
 
 mod compensation;
+mod unknown;
 #[cfg(test)]
 use compensation::park_host_charge_approved;
 use compensation::{durably_park_host_charge_approved, host_charge_result_after_observation};
+use unknown::resolve_host_charge_unknown;
 
 use crate::host_charges::host_charge_attempt_matches_reservation;
 use crate::{
@@ -323,6 +325,7 @@ pub async fn submit_admitted_host_charge(
         }
         Err(GatewayMutationError::RateLimitedIndeterminate(detail)) => resolve_host_charge_unknown(
             pool,
+            targets,
             &admission.reservation,
             &mutation_error_evidence(&detail),
             Some((&provider_key, RateLimitCooldown::Provider)),
@@ -331,6 +334,7 @@ pub async fn submit_admitted_host_charge(
         .map(HostChargeProviderResult::Payment),
         Err(GatewayMutationError::Indeterminate(detail)) => resolve_host_charge_unknown(
             pool,
+            targets,
             &admission.reservation,
             &mutation_error_evidence(&detail),
             None,
@@ -412,7 +416,7 @@ async fn apply_host_charge_gateway_decision(
         .await
         .map(HostChargeResolutionApplication::into_payment),
         GatewayPaymentStatus::Unknown => {
-            resolve_host_charge_unknown(pool, reservation, outcome.evidence(), None).await
+            resolve_host_charge_unknown(pool, targets, reservation, outcome.evidence(), None).await
         }
     }
 }
@@ -917,51 +921,6 @@ async fn restore_admitted_host_charge_for_retry(
         payment: HostChargePaymentResult::new(attempt)?,
         applied: restored,
     })
-}
-
-async fn resolve_host_charge_unknown(
-    pool: &PgPool,
-    reservation: &HostChargeReservation,
-    evidence: &ProcessorEvidence,
-    cooldown: Option<(&GatewayProviderKey, RateLimitCooldown)>,
-) -> Result<HostChargePaymentResult, HostChargeApplicationError> {
-    if let Some((provider_key, cooldown)) = cooldown {
-        commit_host_charge_cooldown(pool, reservation, provider_key, cooldown).await?;
-    }
-    let mut transaction = pool.begin().await?;
-    set_application_timeouts(&mut transaction).await?;
-    let attempt = lock_expected_host_charge(&mut transaction, reservation).await?;
-    let reconciled = reconcile_non_approved_evidence(&attempt, evidence);
-    let diagnostics = reconciled.identity_conflict_diagnostics();
-    if !attempt.status().is_terminal() {
-        let evidence = &reconciled.evidence;
-        persist_attempt_transition(
-            &mut transaction,
-            &attempt,
-            evidence,
-            AttemptTransition::Resolved {
-                status: AttemptResolutionStatus::Unknown,
-                resolution_code: None,
-            },
-        )
-        .await
-        .map_err(map_attempt_transition_error)?;
-        if evidence.indicates_approved_payment() {
-            observe_processor_charge(
-                &mut transaction,
-                &attempt,
-                evidence,
-                ProcessorChargeProgression::Pending,
-            )
-            .await?;
-        }
-    }
-    let attempt = reload_payment_attempt(&mut transaction, &attempt).await?;
-    transaction.commit().await?;
-    Ok(append_host_observation_diagnostics(
-        HostChargePaymentResult::new(attempt)?,
-        &diagnostics,
-    ))
 }
 
 async fn commit_host_charge_cooldown(

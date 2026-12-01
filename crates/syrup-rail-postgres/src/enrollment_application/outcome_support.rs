@@ -372,6 +372,7 @@ pub(crate) async fn park_locked_attempt(
         },
     )
     .await
+    .map(|_| ())
     .map_err(map_attempt_transition_error)
 }
 

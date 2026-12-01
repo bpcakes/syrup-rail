@@ -375,3 +375,92 @@ async fn matching_retry_resumes_prepared_attempt_without_readiness_loser_overwri
     cleanup?;
     Ok(())
 }
+
+struct NoIndependentReversalRelease;
+
+#[async_trait]
+impl crate::ExternalReversalHostStore for NoIndependentReversalRelease {
+    async fn release(
+        &self,
+        _: &mut PgConnection,
+        _: syrup_rail::ExternalReversalHostChargeRelease,
+    ) -> Result<crate::ExternalReversalHostTransitionOutcome, crate::ExternalReversalHostStoreError>
+    {
+        panic!("attesting a separate sale does not release an unresolved host target")
+    }
+}
+
+#[tokio::test]
+async fn identifying_an_attested_additional_sale_settles_only_that_sale()
+-> Result<(), Box<dyn Error>> {
+    let database = TestDatabase::start("host_late_id").await?;
+    let result = async {
+        sqlx::query(
+            r#"
+            CREATE TABLE host_charge_targets (
+                id uuid PRIMARY KEY,
+                billing_scope_id uuid NOT NULL,
+                subscriber_id uuid NOT NULL,
+                status text NOT NULL,
+                amount_cents integer NOT NULL,
+                currency text NOT NULL,
+                paid_at timestamptz
+            )
+            "#,
+        )
+        .execute(&database.pool)
+        .await?;
+        let account = create_gateway_account(&database.pool, "nmi").await?;
+        let subscriber_id = Uuid::now_v7();
+        let target_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO host_charge_targets VALUES ($1, $2, $3, 'pending', 1250, 'USD', NULL)",
+        )
+        .bind(target_id)
+        .bind(account.billing_scope_id)
+        .bind(subscriber_id)
+        .execute(&database.pool)
+        .await?;
+
+        let unknown = GatewayPaymentOutcome::new(GatewayPaymentStatus::Unknown, ProcessorEvidence::default());
+        let gateway = Arc::new(ScriptedGateway {
+            account_mode: GatewayAccountMode::Live, sale_calls: AtomicUsize::new(0),
+            outcome: Mutex::new(Some(unknown)),
+        });
+        let coordinator = Arc::new(TestCoordinator { pool: database.pool.clone(), events: Arc::default() });
+        let service = SubscriptionBillingService::new(database.pool.clone(), Arc::new(UnusedOffers),
+            Arc::new(StaticResolver { gateway: resolved_gateway(account, gateway.clone()), calls: AtomicUsize::new(0) }),
+            Arc::new(PermitAdmission { calls: AtomicUsize::new(0) }), coordinator.clone(),
+        ).with_host_charge_targets(Arc::new(TestTargets));
+        let scope = syrup_rail::BillingScopeId::new(account.billing_scope_id);
+        let command = ChargeHostTarget::new(scope, syrup_rail::SubscriberId::new(subscriber_id),
+            HostChargeTargetId::new(target_id), GatewayConfigurationId::new(account.gateway_configuration_id),
+            PaymentToken::new("opaque")?, IdempotencyKey::new("identified-late")?, None);
+        let first = service.charge_host_target(command.clone()).await?;
+        let attempt = first.attempt();
+        let id = attempt.identity().attempt_id();
+        let pool = &database.pool;
+        for sale in ["unrelated-sale", "later-identified"] {
+            crate::store_compensating_processor_charge(pool, id, attempt.request().gateway_order_id(), approved_outcome(sale).evidence()).await?;
+        }
+        let charge = sqlx::query_scalar("SELECT id FROM billing_processor_charges WHERE attempt_id = $1 AND charge_role = 'additional'")
+            .bind(id.as_uuid()).fetch_one(pool).await?;
+        let txn = GatewayTransactionId::new("later-identified")?;
+        let crate::ExternalReversalAttestationOutcome::Attested { attempt, attestation } = crate::attest_external_reversal(
+            pool, &NoIndependentReversalRelease, syrup_rail::ProcessorChargeId::new(charge), syrup_rail::ActorId::new(Uuid::now_v7()),
+            syrup_rail::ExternalReversalKind::Refund, &txn, &syrup_rail::ExternalReversalReason::new("verified refund")?,
+        ).await? else { return Err("expected a verified reversal".into()); };
+        assert_eq!(attempt.status(), PaymentAttemptStatus::Unknown);
+        let identified = GatewayPaymentOutcome::new(GatewayPaymentStatus::Unknown,
+            ProcessorEvidence::new(Some(txn), None, None, None, None, None, Default::default()));
+        let resolved = apply_reconciled_host_charge_gateway_outcome(pool, coordinator.as_ref(), &TestTargets, scope, id, &identified).await?;
+        assert_eq!(resolved.decision().outcome, syrup_rail::HostChargePaymentOutcome::ExternallyReversed { code: attestation.final_resolution_code() });
+        assert_eq!(resolved.attempt().state().timestamps().resolved_at(), Some(attestation.attested_at()));
+        assert!(resolved.decision().has_charge_awaiting_reversal);
+        assert_eq!(service.charge_host_target(command).await?.decision(), resolved.decision());
+        assert_eq!(gateway.sale_calls.load(Ordering::SeqCst), 1);
+        Ok::<_, Box<dyn Error>>(())
+    }.await;
+    database.cleanup().await?;
+    result
+}

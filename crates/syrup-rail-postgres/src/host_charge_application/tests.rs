@@ -586,6 +586,26 @@ impl HostChargeTargetStore for TestTargets {
             return Ok(HostChargeTargetTransitionOutcome::StaleTarget);
         };
         match transition.kind() {
+            HostChargeTargetTransitionKind::ReleasedAfterExternalReversal { .. } => {
+                let ledger = host_charge_ledger_admission(
+                    connection,
+                    &HostChargeLedgerAdmissionQuery::new(
+                        transition.billing_scope_id(),
+                        transition.subscriber_id(),
+                        transition.target_id(),
+                        HostChargeLedgerAdmissionMode::Release,
+                    ),
+                )
+                .await
+                .map_err(HostChargeTargetError::new)?;
+                Ok(if ledger == HostChargeLedgerAdmission::Safe {
+                    HostChargeTargetTransitionOutcome::Applied
+                } else {
+                    HostChargeTargetTransitionOutcome::Unchanged {
+                        reason: HostChargeTargetNoChange::ReleaseUnsafe,
+                    }
+                })
+            }
             HostChargeTargetTransitionKind::Paid if current == "pending" => {
                 sqlx::query(
                     "UPDATE host_charge_targets SET status = 'paid', paid_at = $2 WHERE id = $1",

@@ -975,7 +975,7 @@ async fn resolve_locked_outcome(
     let prepared_attempt_replay = reservation.prepared_attempt_replay();
     if applied {
         let status = resolution.resolved_status(reservation.operation(), attempt.status());
-        persist_attempt_transition(
+        let reversal = persist_attempt_transition(
             connection,
             &attempt,
             evidence,
@@ -989,7 +989,10 @@ async fn resolve_locked_outcome(
         if resolution.clears_submitted_at() {
             clear_resolved_attempt_submission(connection, &attempt).await?;
         }
-        if resolution.records_pending_evidence(status) && evidence.indicates_approved_payment() {
+        if reversal.is_none()
+            && resolution.records_pending_evidence(status)
+            && evidence.indicates_approved_payment()
+        {
             observe_processor_charge(
                 connection,
                 &attempt,
@@ -1283,6 +1286,7 @@ async fn mark_attempt_approved(
         }),
     )
     .await
+    .map(|_| ())
     .map_err(map_attempt_transition_error)
 }
 

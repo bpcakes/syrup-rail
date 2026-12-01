@@ -71,7 +71,37 @@ pub(crate) async fn persist_attempt_transition(
     attempt: &PaymentAttempt,
     evidence: &ProcessorEvidence,
     transition: AttemptTransition,
-) -> Result<(), PaymentAttemptStoreError> {
+) -> Result<Option<syrup_rail::ExternalReversalAttestation>, PaymentAttemptStoreError> {
+    let attestation = match (transition, evidence.transaction_id()) {
+        (
+            AttemptTransition::Resolved {
+                status: AttemptResolutionStatus::Unknown | AttemptResolutionStatus::ReviewRequired,
+                ..
+            }
+            | AttemptTransition::LateApprovalReview { .. },
+            Some(id),
+        ) if !attempt.status().is_terminal()
+            && attempt.charge_disposition() != syrup_rail::AttemptChargeDisposition::Unobserved =>
+        {
+            crate::processor_charges::attestation_for_transaction(connection, attempt, id)
+                .await
+                .map_err(|error| match error {
+                    crate::ProcessorChargeStoreError::Sql(error) => {
+                        PaymentAttemptStoreError::Sql(error)
+                    }
+                    crate::ProcessorChargeStoreError::Attempt(error) => error,
+                    crate::ProcessorChargeStoreError::InvalidState(_) => invalid_state(),
+                })?
+        }
+        _ => None,
+    };
+    let transition = match &attestation {
+        Some(reversal) => AttemptTransition::Resolved {
+            status: AttemptResolutionStatus::Failed,
+            resolution_code: Some(reversal.final_resolution_code()),
+        },
+        None => transition,
+    };
     let descriptor = evidence.descriptor();
     // Written with the rest of the response's evidence. Schema v7's
     // `varchar(1)` column holds any parsed code. An approval reconciled from
@@ -146,7 +176,7 @@ pub(crate) async fn persist_attempt_transition(
             std::slice::from_ref(attempt.identity().attempt_id().as_uuid()),
         )
         .await?;
-        return Ok(());
+        return Ok(None);
     }
 
     let (status, resolution_code, subscription_id, payment_method_id) = match transition {
@@ -186,7 +216,7 @@ pub(crate) async fn persist_attempt_transition(
             resolution_code = $16,
             gateway_avs_response = $17,
             resolved_at = CASE WHEN $2 IN ('approved', 'declined', 'failed')
-                THEN clock_timestamp() ELSE resolved_at END,
+                THEN COALESCE($18, clock_timestamp()) ELSE resolved_at END,
             review_required_at = CASE WHEN $2 = 'review_required'
                 THEN COALESCE(review_required_at, clock_timestamp()) ELSE review_required_at END,
             updated_at = clock_timestamp()
@@ -214,6 +244,7 @@ pub(crate) async fn persist_attempt_transition(
     .bind(descriptor.card_exp_year())
     .bind(resolution_code.map(PaymentResolutionCode::as_str))
     .bind(avs_response)
+    .bind(attestation.as_ref().map(|value| value.attested_at()))
     .execute(&mut *connection)
     .await?;
     if result.rows_affected() != 1 {
@@ -231,7 +262,7 @@ pub(crate) async fn persist_attempt_transition(
         )
         .await?;
     }
-    Ok(())
+    Ok(attestation)
 }
 
 /// Marks one still-pending prepared attempt as submitted and reloads its
