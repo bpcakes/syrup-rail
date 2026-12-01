@@ -775,80 +775,46 @@ async fn resolve_host_charge_non_approved(
     }
     let mut transaction = pool.begin().await?;
     set_application_timeouts(&mut transaction).await?;
-    if resolution.boundary == OutcomeResolutionBoundary::Submitted
-        && let Some(id) = evidence.transaction_id()
-        && unknown::has_attested_sale_for_resolution(&mut transaction, identity, id).await?
-    {
-        transaction.rollback().await?;
-        return Ok(HostChargeResolutionApplication {
-            payment: settle_identified_host_reversal(pool, targets, reservation, evidence).await?,
-            applied: true,
-        });
-    }
+    let submitted = resolution.boundary == OutcomeResolutionBoundary::Submitted;
     let effective_at = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *transaction)
         .await?;
-    let target_outcome = targets
-        .apply_transition(
-            &mut transaction,
-            HostChargeTargetTransition::new(
-                identity.billing_scope_id(),
-                identity.subscriber_id(),
-                identity.attempt_id(),
-                reservation.snapshot().target_id(),
-                match resolution.boundary {
-                    OutcomeResolutionBoundary::Prepared
-                    | OutcomeResolutionBoundary::AdmittedNotSubmitted => {
-                        HostChargeTargetTransitionKind::ReleasedBeforeSubmission
-                    }
-                    OutcomeResolutionBoundary::Submitted => {
-                        HostChargeTargetTransitionKind::PaymentFailed
-                    }
-                },
-                effective_at,
-            ),
+    let transition = |kind| {
+        HostChargeTargetTransition::new(
+            identity.billing_scope_id(),
+            identity.subscriber_id(),
+            identity.attempt_id(),
+            reservation.snapshot().target_id(),
+            kind,
+            effective_at,
         )
-        .await?;
-    if !target_outcome.is_applied() {
-        tracing::warn!(
-            target: "syrup_rail::host_charge_target",
-            billing_scope_id = %identity.billing_scope_id().as_uuid(),
-            subscriber_id = %identity.subscriber_id().as_uuid(),
-            attempt_id = %identity.attempt_id().as_uuid(),
-            target_id = %reservation.snapshot().target_id().as_uuid(),
-            boundary = ?resolution.boundary,
-            ?target_outcome,
-            "host target refused a payment outcome; leaving the canonical attempt unresolved"
-        );
-        transaction.rollback().await?;
-        let mut application =
-            canonical_host_charge_resolution_application(pool, reservation).await?;
-        let diagnostics =
-            processor_identity_conflict_diagnostics(application.payment.attempt(), evidence);
-        application.payment =
-            append_host_observation_diagnostics(application.payment, &diagnostics);
-        if !resolution.boundary.permits(application.payment.attempt()) {
-            return Ok(application);
-        }
-        return Err(HostChargeApplicationError::InvalidState(
-            INVALID_HOST_CHARGE_STATE,
-        ));
-    }
+    };
+    // Lock the host target first. The durable sale then determines which
+    // submitted transition the host receives, even for an empty response.
+    let before_submission = if submitted {
+        unknown::lock_resolution_target(&mut transaction, targets, reservation).await?;
+        None
+    } else {
+        Some(
+            targets
+                .apply_transition(
+                    &mut transaction,
+                    transition(HostChargeTargetTransitionKind::ReleasedBeforeSubmission),
+                )
+                .await?,
+        )
+    };
     let attempt = lock_host_charge_for_resolution(&mut transaction, reservation).await?;
     let reconciled = reconcile_non_approved_evidence(&attempt, evidence);
     let diagnostics = reconciled.identity_conflict_diagnostics();
-    let may_resolve = resolution.boundary.permits(&attempt);
-    if !may_resolve {
+    if !resolution.boundary.permits(&attempt) {
         transaction.rollback().await?;
-        let mut canonical = canonical_host_charge_resolution_application(pool, reservation).await?;
-        canonical.payment = append_host_observation_diagnostics(canonical.payment, &diagnostics);
-        return Ok(canonical);
+        return canonical_host_charge_resolution_application(pool, reservation, &diagnostics).await;
     }
-    if reconciled.has_identity_conflict() {
-        transaction.rollback().await?;
-        let mut canonical = canonical_host_charge_resolution_application(pool, reservation).await?;
-        canonical.payment = append_host_observation_diagnostics(canonical.payment, &diagnostics);
-        return Ok(canonical);
+    if before_submission.is_some_and(|outcome| !outcome.is_applied()) {
+        return Err(HostChargeApplicationError::InvalidState(
+            INVALID_HOST_CHARGE_STATE,
+        ));
     }
     let evidence = &reconciled.evidence;
     let reversal = persist_attempt_transition(
@@ -862,22 +828,37 @@ async fn resolve_host_charge_non_approved(
     )
     .await
     .map_err(map_attempt_transition_error)?;
-    if reversal.is_some() {
-        transaction.rollback().await?;
-        return Ok(HostChargeResolutionApplication {
-            payment: settle_identified_host_reversal(pool, targets, reservation, evidence).await?,
-            applied: true,
-        });
-    }
-    if evidence.indicates_approved_payment() {
-        let closed = reload_payment_attempt(&mut transaction, &attempt).await?;
-        observe_charge_for_review(
-            &mut transaction,
-            &closed,
-            evidence,
-            ProcessorChargeProgression::Pending,
-        )
-        .await?;
+    if let Some(reversal) = reversal {
+        unknown::release_attested_sale(&mut transaction, targets, reservation, &reversal).await?;
+    } else {
+        if reconciled.has_identity_conflict() {
+            transaction.rollback().await?;
+            return canonical_host_charge_resolution_application(pool, reservation, &diagnostics)
+                .await;
+        }
+        if evidence.indicates_approved_payment() {
+            let closed = reload_payment_attempt(&mut transaction, &attempt).await?;
+            observe_charge_for_review(
+                &mut transaction,
+                &closed,
+                evidence,
+                ProcessorChargeProgression::Pending,
+            )
+            .await?;
+        }
+        if submitted {
+            let outcome = targets
+                .apply_transition(
+                    &mut transaction,
+                    transition(HostChargeTargetTransitionKind::PaymentFailed),
+                )
+                .await?;
+            if !outcome.is_applied() {
+                return Err(HostChargeApplicationError::InvalidState(
+                    INVALID_HOST_CHARGE_STATE,
+                ));
+            }
+        }
     }
     if resolution.boundary == OutcomeResolutionBoundary::AdmittedNotSubmitted {
         let cleared = sqlx::query(
@@ -896,7 +877,10 @@ async fn resolve_host_charge_non_approved(
     let attempt = reload_payment_attempt(&mut transaction, &attempt).await?;
     transaction.commit().await?;
     Ok(HostChargeResolutionApplication {
-        payment: HostChargePaymentResult::new(attempt)?,
+        payment: append_host_observation_diagnostics(
+            HostChargePaymentResult::new(attempt)?,
+            &diagnostics,
+        ),
         applied: true,
     })
 }
@@ -904,6 +888,7 @@ async fn resolve_host_charge_non_approved(
 async fn canonical_host_charge_resolution_application(
     pool: &PgPool,
     reservation: &HostChargeReservation,
+    diagnostics: &[GatewayPaymentDiagnostic],
 ) -> Result<HostChargeResolutionApplication, HostChargeApplicationError> {
     let identity = reservation.identity();
     let mut reload = pool.begin().await?;
@@ -918,7 +903,10 @@ async fn canonical_host_charge_resolution_application(
     ))?;
     reload.commit().await?;
     Ok(HostChargeResolutionApplication {
-        payment: HostChargePaymentResult::new(attempt)?,
+        payment: append_host_observation_diagnostics(
+            HostChargePaymentResult::new(attempt)?,
+            diagnostics,
+        ),
         applied: false,
     })
 }

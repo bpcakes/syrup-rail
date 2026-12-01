@@ -235,12 +235,20 @@ pub async fn claim_exact_reconciliation_attempts(
         .bind(&claimed)
         .fetch_all(&mut *transaction)
         .await?;
-    let attempts = rows
+    let mut attempts = rows
         .iter()
         .map(payment_attempt_from_row)
         .collect::<Result<Vec<_>, _>>()?;
+    attempts.retain(|attempt| !parked_for_period_expiry(attempt));
     transaction.commit().await?;
     Ok(attempts)
+}
+
+fn parked_for_period_expiry(attempt: &PaymentAttempt) -> bool {
+    matches!(
+        attempt.phase(),
+        syrup_rail::PaymentAttemptPhase::ParkedApproval(syrup_rail::ApprovalPark::ExpiredPeriod)
+    )
 }
 
 /// Applies one authoritative negative exact-query observation.
@@ -270,6 +278,10 @@ pub async fn apply_exact_query_observation(
         return Err(PaymentAttemptStoreError::InvalidState(
             "claimed exact-query attempt identity changed",
         ));
+    }
+    if parked_for_period_expiry(&current) {
+        transaction.commit().await?;
+        return Ok(false);
     }
     let Some(submitted_at) = current.state().timestamps().submitted_at() else {
         transaction.commit().await?;

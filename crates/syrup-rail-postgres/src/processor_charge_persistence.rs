@@ -117,22 +117,57 @@ fn attestation_from_row(row: &PgRow) -> Result<ExternalReversalAttestation, Oper
     ))
 }
 
-pub(crate) fn attestation_matches_source(
+/// Verify immutable evidence before restoring the historical reason consumed by
+/// the v7 host admission function. Callers hold the charge and attestation locks.
+pub(crate) async fn verify_attested_charge(
+    connection: &mut PgConnection,
+    attestation: &ExternalReversalAttestation,
+    attempt: &PaymentAttempt,
+    charge: &ProcessorCharge,
+) -> Result<bool, OperatorReviewError> {
+    if !attestation_matches_source(attestation, attempt, charge) {
+        return Ok(false);
+    }
+    if charge.state_code()
+        == Some(ProcessorChargeStateCode::PaymentResolution(
+            attestation.final_resolution_code(),
+        ))
+    {
+        sqlx::query(
+            "UPDATE billing_processor_charges SET state_code = $2, updated_at = clock_timestamp()
+            WHERE id = $1 AND progression_state = 'externally_reversed'",
+        )
+        .bind(charge.id().as_uuid())
+        .bind(attestation.prior_resolution_code())
+        .execute(connection)
+        .await?;
+    }
+    Ok(true)
+}
+
+pub(crate) fn charge_matches_attempt(charge: &ProcessorCharge, attempt: &PaymentAttempt) -> bool {
+    let identity = attempt.identity();
+    charge.attempt_id() == identity.attempt_id()
+        && charge.billing_scope_id() == identity.billing_scope_id()
+        && charge.gateway_account_id() == identity.gateway_account_id()
+        && charge.attempt_kind() == attempt.kind()
+        && charge.gateway_order_id() == attempt.request().gateway_order_id()
+        && charge.amount() == attempt.request().amount()
+}
+
+fn attestation_matches_source(
     attestation: &ExternalReversalAttestation,
     attempt: &PaymentAttempt,
     charge: &ProcessorCharge,
 ) -> bool {
     attestation.processor_charge_id() == charge.id()
+        && charge_matches_attempt(charge, attempt)
         && attestation.attempt_id() == attempt.identity().attempt_id()
         && attestation.gateway_account_id() == attempt.identity().gateway_account_id()
         && attestation.gateway_configuration_id() == attempt.identity().gateway_configuration_id()
         && attestation.gateway_order_id() == attempt.request().gateway_order_id()
         && attestation.amount().money() == charge.amount()
-        && attestation.gateway_transaction_id()
-            == charge
-                .evidence()
-                .transaction_id()
-                .expect("eligible charge has transaction identity")
+        && Some(attestation.gateway_transaction_id()) == charge.evidence().transaction_id()
         && attestation.processor_evidence() == charge.evidence()
         // Earlier pending-charge classifiers copied the final code to the charge.
         && charge.state_code().is_some_and(|code| {

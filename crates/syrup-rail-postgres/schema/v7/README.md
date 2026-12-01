@@ -96,7 +96,10 @@ after a grant conflict, or when the sale is additional or its transaction ID dif
 them to reversal review. For legacy enrollments, renewals, and recoveries, it also clears an expiry
 reason copied from a different transaction onto an open attempt. That restores
 exact reconciliation for the attempt’s transaction while retaining the other
-sale’s reversal requirement or completed attestation. The script walks the charge primary key and commits
+sale’s reversal requirement or completed attestation. For reversed host charges
+carrying the final refund or void code, it restores the prior reason from the
+matching attestation so host release and subsequent charges can proceed.
+The script walks the charge primary key and commits
 every 250 rows inspected. A lock timeout or interrupted run can be retried from
 the beginning. Run it again after retiring an older writer used for rollback.
 

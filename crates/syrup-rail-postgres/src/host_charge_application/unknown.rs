@@ -24,43 +24,15 @@ pub(super) async fn resolve_host_charge_unknown(
     settle_identified_host_reversal(pool, targets, reservation, evidence).await
 }
 
-/// Select the target transition before taking host locks. Final application verifies
-/// the attestation again while holding the target and attempt locks.
-pub(super) async fn has_attested_sale_for_resolution(
-    connection: &mut PgConnection,
-    identity: syrup_rail::PaymentAttemptIdentity,
-    id: &syrup_rail::GatewayTransactionId,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (
-        SELECT 1 FROM billing_external_reversal_attestations r JOIN billing_payment_attempts a ON a.id = r.attempt_id
-        WHERE r.attempt_id = $1 AND r.gateway_transaction_id = $2 AND a.billing_scope_id = $3
-            AND a.status IN ('pending', 'unknown', 'review_required')
-            AND coalesce(public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id), $2) = $2
-    )").bind(identity.attempt_id().as_uuid()).bind(id.expose()).bind(identity.billing_scope_id().as_uuid())
-        .fetch_one(connection).await
-}
-
 pub(super) async fn settle_identified_host_reversal(
     pool: &PgPool,
     targets: &dyn HostChargeTargetStore,
     reservation: &HostChargeReservation,
     evidence: &ProcessorEvidence,
 ) -> Result<HostChargePaymentResult, HostChargeApplicationError> {
-    let identity = reservation.identity();
-    let target = reservation.snapshot().target_id();
     let mut transaction = pool.begin().await?;
     set_application_timeouts(&mut transaction).await?;
-    targets
-        .preflight_target(
-            &mut transaction,
-            &crate::HostChargeTargetReservation::new(
-                identity.billing_scope_id(),
-                identity.subscriber_id(),
-                target,
-                reservation.request().idempotency_key().clone(),
-            ),
-        )
-        .await?;
+    lock_resolution_target(&mut transaction, targets, reservation).await?;
     let attempt = lock_expected_host_charge(&mut transaction, reservation).await?;
     if attempt.status().is_terminal() {
         transaction.rollback().await?;
@@ -87,13 +59,50 @@ pub(super) async fn settle_identified_host_reversal(
             &diagnostics,
         ));
     };
+    release_attested_sale(&mut transaction, targets, reservation, &reversal).await?;
+    let current = reload_payment_attempt(&mut transaction, &attempt).await?;
+    transaction.commit().await?;
+    Ok(append_host_observation_diagnostics(
+        HostChargePaymentResult::new(current)?,
+        &diagnostics,
+    ))
+}
+
+pub(super) async fn lock_resolution_target(
+    connection: &mut PgConnection,
+    targets: &dyn HostChargeTargetStore,
+    reservation: &HostChargeReservation,
+) -> Result<(), HostChargeApplicationError> {
+    let identity = reservation.identity();
+    targets
+        .preflight_target(
+            connection,
+            &crate::HostChargeTargetReservation::new(
+                identity.billing_scope_id(),
+                identity.subscriber_id(),
+                reservation.snapshot().target_id(),
+                reservation.request().idempotency_key().clone(),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn release_attested_sale(
+    connection: &mut PgConnection,
+    targets: &dyn HostChargeTargetStore,
+    reservation: &HostChargeReservation,
+    reversal: &ExternalReversalAttestation,
+) -> Result<(), HostChargeApplicationError> {
+    let identity = reservation.identity();
+    let target = reservation.snapshot().target_id();
     let kind = match reversal.kind() {
         ExternalReversalKind::Refund => PaymentReversalKind::Refunded,
         ExternalReversalKind::Void => PaymentReversalKind::Voided,
     };
     let outcome = targets
         .apply_transition(
-            &mut transaction,
+            connection,
             HostChargeTargetTransition::new(
                 identity.billing_scope_id(),
                 identity.subscriber_id(),
@@ -116,12 +125,7 @@ pub(super) async fn settle_identified_host_reversal(
             "host target refused the identified external reversal",
         ));
     }
-    let current = reload_payment_attempt(&mut transaction, &attempt).await?;
-    transaction.commit().await?;
-    Ok(append_host_observation_diagnostics(
-        HostChargePaymentResult::new(current)?,
-        &diagnostics,
-    ))
+    Ok(())
 }
 
 async fn record_unknown(

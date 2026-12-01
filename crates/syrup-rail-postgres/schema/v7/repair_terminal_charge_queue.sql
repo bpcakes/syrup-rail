@@ -59,6 +59,28 @@ BEGIN
                  OR a.resolution_code = 'subscription_initial_current_grant_conflict')
             AND c.progression_state = 'reconciliation_required' AND c.amount_cents > 0
             AND public.billing_canonical_gateway_transaction_id(c.gateway_transaction_id) IS NOT NULL;
+        -- Legacy classifiers copied the final attempt code over the charge's
+        -- prior reason. Restore that reason from its exact retained attestation.
+        UPDATE public.billing_processor_charges c
+        SET state_code = r.prior_resolution_code, updated_at = clock_timestamp()
+        FROM public.billing_external_reversal_attestations r
+        JOIN public.billing_payment_attempts a ON a.id = r.attempt_id
+        WHERE c.id = ANY(page) AND c.id = r.processor_charge_id AND c.attempt_id = a.id
+            AND c.attempt_kind = 'host_charge' AND c.progression_state = 'externally_reversed'
+            AND c.state_code = r.final_resolution_code
+            AND r.prior_resolution_code = 'processor_charge_external_reversal_required'
+            AND (r.reversal_kind, r.final_resolution_code) IN (
+                ('refund', 'processor_charge_externally_refunded'),
+                ('void', 'processor_charge_externally_voided'))
+            AND (a.gateway_account_id, a.gateway_configuration_id, a.gateway_order_id, a.amount_cents, a.currency)
+                = (r.gateway_account_id, r.gateway_configuration_id, r.gateway_order_id, r.amount_cents, r.currency)
+            AND (c.gateway_account_id, c.gateway_order_id, c.amount_cents, c.currency, c.gateway_transaction_id,
+                 c.gateway_payment_method_reference, c.gateway_response, c.gateway_response_code, c.gateway_response_text,
+                 c.gateway_condition, c.payment_type, c.card_brand, c.card_last4, c.card_exp_month, c.card_exp_year)
+                IS NOT DISTINCT FROM
+                (r.gateway_account_id, r.gateway_order_id, r.amount_cents, r.currency, r.gateway_transaction_id,
+                 r.gateway_payment_method_reference, r.gateway_response, r.gateway_response_code, r.gateway_response_text,
+                 r.gateway_condition, r.payment_type, r.card_brand, r.card_last4, r.card_exp_month, r.card_exp_year);
         after_id := page[cardinality(page)];
         COMMIT;
     END LOOP;

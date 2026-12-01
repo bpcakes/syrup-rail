@@ -545,7 +545,11 @@ canonical replay; first-time approval still requires `Applied` or
 `ExactReplay`.
 Determinate failures before provider submission use the distinct
 `ReleasedBeforeSubmission` transition; `PaymentFailed` means the mutation was
-submitted. An already-active cooldown is determinate and releases an existing
+submitted. For a submitted failure, Syrup Rail locks the target through
+`preflight_target` and reconciles the attempt and charge before invoking the
+host transition in that transaction. A verified reversal of the identified
+sale invokes `ReleasedAfterExternalReversal`, including when the latest
+response omits the transaction ID. An already-active cooldown is determinate and releases an existing
 claim. A transient `Unavailable` result that is provably not submitted instead
 restores prepared work and retains the claim when the flow supports same-key
 replay.

@@ -16,7 +16,7 @@ use crate::attempts::{
     set_enrollment_timeouts,
 };
 use crate::processor_charge_persistence::{
-    attestation_by_charge, attestation_matches_source, processor_charge_from_row,
+    attestation_by_charge, processor_charge_from_row, verify_attested_charge,
 };
 use crate::{OperatorReviewError, PaymentAttemptStoreError};
 
@@ -223,7 +223,9 @@ async fn store_once(
             .await
             .map_err(map_operator_error)?
             && (charge.replay.is_none()
-                || !attestation_matches_source(&attestation, &attempt, &persisted))
+                || !verify_attested_charge(&mut transaction, &attestation, &attempt, &persisted)
+                    .await
+                    .map_err(map_operator_error)?)
         {
             return Err(ProcessorChargeStoreError::InvalidState(
                 "attested processor charge was reobserved with different evidence",
@@ -260,7 +262,9 @@ pub(crate) async fn attestation_for_transaction(
             INVALID_CHARGE_STATE,
         ))?;
     if charge.progression() != ProcessorChargeProgression::ExternallyReversed
-        || !attestation_matches_source(&attestation, attempt, &charge)
+        || !verify_attested_charge(connection, &attestation, attempt, &charge)
+            .await
+            .map_err(map_operator_error)?
     {
         return Err(ProcessorChargeStoreError::InvalidState(
             INVALID_CHARGE_STATE,

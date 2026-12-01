@@ -301,6 +301,55 @@ async fn stale_empty_query_for_submitted_unknown_renewal_requires_review_without
     cleanup
 }
 
+#[tokio::test]
+async fn exact_reconciliation_revalidates_a_charge_only_expiry_after_claim()
+-> Result<(), Box<dyn Error>> {
+    let database = TestDatabase::start("recon_park_claim").await?;
+    let result = async {
+        let pool = &database.pool;
+        let account = create_gateway_account(pool, "test_gateway").await?;
+        let gateway = GatewayAccountId::new(account.gateway_account_id);
+        let id = insert_subscription_charge_attempt(
+            pool, account, "subscription_renewal", "pending", Utc::now() - Duration::minutes(31),
+        ).await?;
+        sqlx::query("UPDATE billing_payment_attempts SET submitted_at = created_at WHERE id = $1")
+            .bind(id).execute(pool).await?;
+        let claimed = claim_exact_reconciliation_attempts(pool, gateway).await?;
+        assert_eq!(claimed.len(), 1);
+        let attempt = &claimed[0];
+        crate::store_compensating_processor_charge(
+            pool, attempt.identity().attempt_id(), attempt.request().gateway_order_id(),
+            &syrup_rail::ProcessorEvidence::new(
+                Some(syrup_rail::GatewayTransactionId::new("parked-at-claim")?),
+                None, None, None, None, None, Default::default(),
+            ),
+        ).await?;
+        sqlx::query("UPDATE billing_payment_attempts SET updated_at = created_at WHERE id = $1")
+            .bind(id).execute(pool).await?;
+        // Publish the independent charge change between the candidate query and its fresh read.
+        sqlx::raw_sql(
+            "CREATE FUNCTION park_charge_on_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE billing_processor_charges SET progression_state = 'external_reversal_required',
+                    state_code = 'subscription_approved_period_expired', reconciliation_required_at = NULL,
+                    external_reversal_required_at = clock_timestamp() WHERE attempt_id = NEW.id;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER park_on_claim AFTER UPDATE OF updated_at ON billing_payment_attempts
+            FOR EACH ROW EXECUTE FUNCTION park_charge_on_claim();"
+        ).execute(pool).await?;
+        assert!(claim_exact_reconciliation_attempts(pool, gateway).await?.is_empty());
+        let code: String = sqlx::query_scalar("SELECT state_code FROM billing_processor_charges WHERE attempt_id = $1")
+            .bind(id).fetch_one(pool).await?;
+        assert_eq!(code, "subscription_approved_period_expired");
+        assert!(!apply_exact_query_observation(pool, attempt, ExactQueryObservation::NoTransaction).await?);
+        assert_eq!(attempt_status(pool, id).await?, "pending");
+        Ok::<_, Box<dyn Error>>(())
+    }.await;
+    database.cleanup().await?;
+    result
+}
+
 async fn insert_subscription_charge_attempt(
     pool: &sqlx::PgPool,
     account: crate::test_support::GatewayAccountFixture,

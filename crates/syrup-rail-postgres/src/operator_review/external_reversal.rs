@@ -123,7 +123,7 @@ pub async fn attest_external_reversal(
             && existing.reason() == reason
             && existing.gateway_transaction_id() == expected_transaction_id
             && charge.progression() == ProcessorChargeProgression::ExternallyReversed
-            && attestation_matches_source(&existing, &attempt, &charge);
+            && verify_attested_charge(&mut transaction, &existing, &attempt, &charge).await?;
         if !matches {
             transaction.commit().await?;
             return Ok(ExternalReversalAttestationOutcome::ReplayConflict);
@@ -342,12 +342,7 @@ fn locator_matches(
         && locator.kind == attempt.kind()
         && locator.plan_key.as_ref() == attempt.request().target().plan_key()
         && locator.host_target_id == attempt.request().target().host_charge_target_id()
-        && charge.attempt_id() == identity.attempt_id()
-        && charge.billing_scope_id() == identity.billing_scope_id()
-        && charge.gateway_account_id() == identity.gateway_account_id()
-        && charge.attempt_kind() == attempt.kind()
-        && charge.gateway_order_id() == attempt.request().gateway_order_id()
-        && charge.amount() == attempt.request().amount()
+        && crate::processor_charge_persistence::charge_matches_attempt(charge, attempt)
 }
 
 fn processor_charge_can_attest_external_reversal(charge: &ProcessorCharge) -> bool {

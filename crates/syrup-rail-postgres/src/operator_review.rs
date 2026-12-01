@@ -27,9 +27,9 @@ use crate::attempts::{
 };
 use crate::host_error::{BoxError, RedactedHostErrorSource};
 use crate::processor_charge_persistence::{
-    attestation_by_charge, attestation_matches_source, expected_final_resolution_code,
-    expected_prior_resolution_code, parse_charge_state_code, parse_kind, parse_progression,
-    parse_role, processor_charge_from_row,
+    attestation_by_charge, expected_final_resolution_code, expected_prior_resolution_code,
+    parse_charge_state_code, parse_kind, parse_progression, parse_role, processor_charge_from_row,
+    verify_attested_charge,
 };
 use crate::renewal_failure::{
     RenewalFailureApplication, RenewalFailureStoreError, apply_resolved_automatic_renewal_failure,

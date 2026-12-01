@@ -374,6 +374,46 @@ async fn check_host_attestation(
     };
     assert_eq!(attempt.status(), PaymentAttemptStatus::Failed);
     assert!(attempt.reversal_review().is_none());
+    let ledger = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT billing_host_charge_ledger_admission($1, $2, $3, 'release')",
+        )
+        .bind(account.billing_scope_id)
+        .bind(subscriber_id)
+        .bind(target_id)
+        .fetch_one(&database.pool)
+    };
+    let legacy_code = || {
+        sqlx::query(
+            "UPDATE billing_processor_charges SET state_code = 'processor_charge_externally_refunded'
+             WHERE id = $1",
+        )
+        .bind(second_id)
+        .execute(&database.pool)
+    };
+    legacy_code().await?;
+    assert_eq!(ledger().await?, "unsafe");
+    assert!(matches!(
+        attest_external_reversal(
+            &database.pool,
+            &host,
+            ProcessorChargeId::new(second_id),
+            actor,
+            ExternalReversalKind::Refund,
+            &second_transaction,
+            &reason,
+        )
+        .await?,
+        ExternalReversalAttestationOutcome::Replayed { .. }
+    ));
+    assert_eq!(ledger().await?, "safe");
+    legacy_code().await?;
+    sqlx::raw_sql(include_str!(
+        "../../../schema/v7/repair_terminal_charge_queue.sql"
+    ))
+    .execute(&database.pool)
+    .await?;
+    assert_eq!(ledger().await?, "safe");
     let ambiguous = sqlx::query(include_str!(
         "../../../schema/v7/audit_reversal_identities.sql"
     ))
