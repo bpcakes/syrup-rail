@@ -296,19 +296,47 @@ async fn check_host_attestation(
         settles_attempt
     );
 
-    assert!(matches!(
-        attest_external_reversal(
-            &database.pool,
-            &host,
-            ProcessorChargeId::new(charge_id),
-            actor,
-            ExternalReversalKind::Refund,
-            &transaction_id,
-            &reason,
+    if first_role == ProcessorChargeRole::Additional {
+        // Old writers attested the charge but left this matching attempt in review.
+        sqlx::query(
+            "UPDATE billing_payment_attempts SET status = 'review_required',
+            resolution_code = NULL, resolved_at = NULL WHERE id = $1",
         )
-        .await?,
-        ExternalReversalAttestationOutcome::Replayed { .. }
-    ));
+        .bind(attempt_id)
+        .execute(&database.pool)
+        .await?;
+        sqlx::query("UPDATE host_targets SET released = false WHERE id = $1")
+            .bind(target_id)
+            .execute(&database.pool)
+            .await?;
+    }
+    let replay = attest_external_reversal(
+        &database.pool,
+        &host,
+        ProcessorChargeId::new(charge_id),
+        actor,
+        ExternalReversalKind::Refund,
+        &transaction_id,
+        &reason,
+    )
+    .await?;
+    let ExternalReversalAttestationOutcome::Replayed {
+        attempt: replayed,
+        attestation: recorded,
+    } = replay
+    else {
+        return Err("expected matching reversal replay".into());
+    };
+    assert_eq!(recorded, attestation);
+    assert_eq!(replayed.status(), attempt.status());
+    assert_eq!(
+        replayed.state().resolution_code(),
+        attempt.state().resolution_code()
+    );
+    assert_eq!(
+        replayed.state().timestamps().resolved_at(),
+        attempt.state().timestamps().resolved_at()
+    );
     assert_eq!(
         host.calls.load(Ordering::SeqCst),
         2 * u64::from(settles_attempt)

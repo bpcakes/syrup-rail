@@ -124,34 +124,16 @@ pub async fn attest_external_reversal(
             && existing.gateway_transaction_id() == expected_transaction_id
             && charge.progression() == ProcessorChargeProgression::ExternallyReversed
             && attestation_matches_source(&existing, &attempt, &charge);
-        let attempt = if matches && reopened_initial_review(&attempt, &charge) {
-            close_attested_attempt(
-                &mut transaction,
-                &attempt,
-                existing.final_resolution_code(),
-                existing.attested_at(),
-            )
-            .await?;
-            load_attempt(
-                &mut transaction,
-                locator.billing_scope_id,
-                locator.attempt_id,
-            )
-            .await?
-        } else {
-            attempt
-        };
-        if matches && can_release_host_target(&attempt, &charge) {
-            release_host_target(host, &mut transaction, &attempt).await?;
+        if !matches {
+            transaction.commit().await?;
+            return Ok(ExternalReversalAttestationOutcome::ReplayConflict);
         }
+        let attempt =
+            settle_attestation(&mut transaction, host, &attempt, &charge, &existing).await?;
         transaction.commit().await?;
-        return Ok(if matches {
-            ExternalReversalAttestationOutcome::Replayed {
-                attempt,
-                attestation: existing,
-            }
-        } else {
-            ExternalReversalAttestationOutcome::ReplayConflict
+        return Ok(ExternalReversalAttestationOutcome::Replayed {
+            attempt,
+            attestation: existing,
         });
     }
 
@@ -198,23 +180,13 @@ pub async fn attest_external_reversal(
             "eligible processor charge did not accept external reversal",
         ));
     }
-    if settles_unresolved_attempt(&attempt, &charge) || reopened_initial_review(&attempt, &charge) {
-        close_attested_attempt(&mut transaction, &attempt, final_code, attested_at).await?;
-    }
-    if can_release_host_target(&attempt, &charge) {
-        release_host_target(host, &mut transaction, &attempt).await?;
-    }
-    let attempt = load_attempt(
-        &mut transaction,
-        locator.billing_scope_id,
-        locator.attempt_id,
-    )
-    .await?;
     let attestation = attestation_by_charge(&mut transaction, processor_charge_id.into_uuid())
         .await?
         .ok_or(OperatorReviewError::InvalidState(
             "external reversal attestation disappeared while locked",
         ))?;
+    let attempt =
+        settle_attestation(&mut transaction, host, &attempt, &charge, &attestation).await?;
     transaction.commit().await?;
     Ok(ExternalReversalAttestationOutcome::Attested {
         attempt,
@@ -432,17 +404,36 @@ async fn close_attested_attempt(
     Ok(())
 }
 
-fn settles_unresolved_attempt(attempt: &PaymentAttempt, charge: &ProcessorCharge) -> bool {
-    !attempt.status().is_terminal()
-        && crate::processor_charges::is_attempt_sale(attempt, charge.role(), charge.evidence())
-}
-
-fn can_release_host_target(attempt: &PaymentAttempt, charge: &ProcessorCharge) -> bool {
-    attempt.kind() == PaymentAttemptKind::HostCharge
-        && (matches!(
-            attempt.status(),
+/// A verified reversal settles the same transaction on first write and on replay,
+/// including attestations written before additional charges were matched by identity.
+async fn settle_attestation(
+    transaction: &mut Transaction<'_, Postgres>,
+    host: &dyn ExternalReversalHostStore,
+    attempt: &PaymentAttempt,
+    charge: &ProcessorCharge,
+    attestation: &ExternalReversalAttestation,
+) -> Result<PaymentAttempt, OperatorReviewError> {
+    let reverses_open_sale = !attempt.status().is_terminal()
+        && crate::processor_charges::is_attempt_sale(attempt, charge.role(), charge.evidence());
+    if reverses_open_sale || reopened_initial_review(attempt, charge) {
+        close_attested_attempt(
+            transaction,
+            attempt,
+            attestation.final_resolution_code(),
+            attestation.attested_at(),
+        )
+        .await?;
+    }
+    let current = crate::attempts::reload_payment_attempt(transaction, attempt).await?;
+    if current.kind() == PaymentAttemptKind::HostCharge
+        && matches!(
+            current.status(),
             PaymentAttemptStatus::Declined | PaymentAttemptStatus::Failed
-        ) || settles_unresolved_attempt(attempt, charge))
+        )
+    {
+        release_host_target(host, transaction, &current).await?;
+    }
+    Ok(current)
 }
 
 async fn release_host_target(
@@ -465,27 +456,4 @@ async fn release_host_target(
         )
         .await?;
     Ok(())
-}
-
-async fn load_attempt(
-    transaction: &mut Transaction<'_, Postgres>,
-    scope: BillingScopeId,
-    attempt_id: PaymentAttemptId,
-) -> Result<PaymentAttempt, OperatorReviewError> {
-    let query = format!(
-        "{} WHERE billing_scope_id = $1 AND id = $2",
-        crate::attempts::PAYMENT_ATTEMPT_SELECT
-    );
-    // Only crate-owned SQL fragments are interpolated; values remain bound below.
-    let row = sqlx::query(sqlx::AssertSqlSafe(query))
-        .bind(scope.as_uuid())
-        .bind(attempt_id.as_uuid())
-        .fetch_optional(&mut **transaction)
-        .await?
-        .ok_or(OperatorReviewError::InvalidState(
-            "operator review attempt disappeared",
-        ))?;
-    payment_attempt_from_row(&row).map_err(|_| {
-        OperatorReviewError::InvalidState("post-attestation payment attempt is invalid")
-    })
 }

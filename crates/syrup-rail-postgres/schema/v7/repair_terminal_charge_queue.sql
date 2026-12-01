@@ -20,7 +20,7 @@ BEGIN
         ) batch;
         EXIT WHEN page IS NULL;
         PERFORM set_config('lock_timeout', '250ms', true);
-        -- Older initial-enrollment compensation could copy the first charge's
+        -- Older subscription sale compensation could copy the first charge's
         -- expiry reason to an open attempt carrying a different transaction.
         -- Lock that attempt, then check its own sale in a fresh statement.
         FOR parked_attempt IN
@@ -29,7 +29,8 @@ BEGIN
             JOIN public.billing_payment_attempts a ON a.id = c.attempt_id
             LEFT JOIN public.billing_external_reversal_attestations r ON r.processor_charge_id = c.id
             WHERE c.id = ANY(page) AND c.charge_role = 'primary'
-                AND a.attempt_kind = 'subscription_initial' AND a.status = 'review_required'
+                AND a.attempt_kind IN ('subscription_initial', 'subscription_renewal', 'subscription_recovery')
+                AND a.status = 'review_required'
                 AND a.resolved_at IS NULL AND a.resolution_code = 'subscription_approved_period_expired'
                 AND public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id)
                     <> public.billing_canonical_gateway_transaction_id(c.gateway_transaction_id)

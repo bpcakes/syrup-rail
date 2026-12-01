@@ -478,20 +478,24 @@ async fn replay_of_reversed_additional_sale_leaves_primary_enrollment_open()
 }
 
 #[tokio::test]
-async fn upgrade_restores_exact_review_of_an_enrollments_distinct_transaction()
--> Result<(), Box<dyn Error>> {
+async fn upgrade_restores_exact_review_of_each_subscription_sale() -> Result<(), Box<dyn Error>> {
     let harness = Harness::start("legacy_open").await?;
     let result = async {
         let pool = harness.pool();
-        for already_reversed in [false, true] {
-            let key = format!("legacy-open-{already_reversed}");
-            let original = format!("{key}-original");
-            let other = format!("{key}-unrelated");
-            let (_, enrollment) = expired_restart(&harness, &key, RestartOutcome::AwaitingResponse).await?;
-            let id = enrollment.identity().attempt_id();
-            let parked = apply_subscription_enrollment_gateway_outcome(
-                pool, &harness.enforcing, &enrollment, &approved_outcome(&other)
-            ).await?;
+        let initial = expired_restart(&harness, "legacy-initial", RestartOutcome::AwaitingResponse).await?.1;
+        let (_, renewing) = harness.trial(suspend_policy()?, "legacy-renewing").await?;
+        let start = harness.due_period_ending_in(renewing, ChronoDuration::minutes(-1)).await?;
+        let renewal = reserve_and_admit_renewal(pool, &harness.gateway, harness.renewal(renewing, start)).await?;
+        let (subscriber, recovering) = harness.trial(suspend_policy()?, "legacy-recovering").await?;
+        let start = harness.due_period_ending_in(recovering, ChronoDuration::minutes(-1)).await?;
+        decline_due_renewal(pool, &harness.gateway, &harness.permissive, harness.scope, recovering, start, "recovery-setup-decline").await?;
+        let recovery = reserve_and_admit_recovery(pool, &harness.gateway, &harness.recovery(subscriber, "legacy-recovery")?).await?;
+        let (service, _) = harness.service(&harness.enforcing);
+        for (identity, already_reversed) in [(initial.identity(), false), (renewal.identity(), true), (recovery.identity(), false)] {
+            let id = identity.attempt_id();
+            let original = format!("original-{}", id.as_uuid());
+            let other = format!("other-{}", id.as_uuid());
+            let parked = service.apply_reconciled_outcome(harness.scope, id, &approved_outcome(&other)).await?;
             assert_eq!(parked.attempt().state().resolution_code(), Some(PaymentResolutionCode::SubscriptionApprovedPeriodExpired));
             let charge = attempt_charges(pool, id).await?[0].0;
             let repair = || sqlx::raw_sql(include_str!("../../../schema/v7/repair_terminal_charge_queue.sql")).execute(pool);
@@ -510,15 +514,17 @@ async fn upgrade_restores_exact_review_of_an_enrollments_distinct_transaction()
             if !already_reversed {
                 assert!(matches!(attest_refund(&harness, charge, &other).await?, ExternalReversalAttestationOutcome::Attested { .. }));
             }
-            sqlx::query("UPDATE billing_payment_attempts SET updated_at = clock_timestamp() - interval '30 minutes' WHERE id = $1")
+            sqlx::query("UPDATE billing_payment_attempts SET created_at = created_at - interval '30 minutes',
+                submitted_at = submitted_at - interval '30 minutes', review_required_at = review_required_at - interval '30 minutes',
+                updated_at = updated_at - interval '30 minutes' WHERE id = $1")
                 .bind(id.as_uuid()).execute(pool).await?;
-            let claimed = crate::claim_exact_reconciliation_attempts(pool, enrollment.identity().gateway_account_id()).await?;
+            let claimed = crate::claim_exact_reconciliation_attempts(pool, identity.gateway_account_id()).await?;
             let attempt = claimed.iter().find(|attempt| attempt.identity().attempt_id() == id).ok_or("original transaction missing from exact reconciliation")?;
             assert_eq!(attempt.status(), PaymentAttemptStatus::ReviewRequired);
             assert_eq!(attempt.state().resolution_code(), None);
             assert_eq!(attempt.state().processor_evidence().transaction_id().unwrap().expose(), original);
-            let resolved = crate::apply_reconciled_subscription_enrollment_gateway_outcome(
-                pool, &harness.enforcing, enrollment.identity().billing_scope_id(), id, &declined_outcome(&original),
+            let resolved = service.apply_reconciled_outcome(
+                harness.scope, id, &declined_outcome(&original),
             ).await?;
             assert_eq!(resolved.decision().outcome, syrup_rail::SubscriptionPaymentOutcome::Declined);
             assert!(!resolved.decision().has_charge_awaiting_reversal);

@@ -41,7 +41,7 @@ unchanged.
   session with `statement_timeout = 0`.
   It requeues identified sales left in reconciliation after a decline, failure,
   grant conflict, additional sale, or transaction-ID conflict. It also restores exact
-  reconciliation for open legacy enrollments parked for a different transaction. Repeat it after retiring a rollback to older writers.
+  reconciliation for open legacy subscription payments parked for a different transaction. Repeat it after retiring a rollback to older writers.
 - Replace the startup call to `assert_runtime_schema_v6_or_v7_compatible`
   with `assert_runtime_schema_v7_compatible`. In 0.7.0,
   `assert_runtime_schema_v6_or_v7_compatible` is moved behind the
