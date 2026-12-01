@@ -88,6 +88,7 @@ pub async fn processor_charge_review_page(
         FROM billing_processor_charges charges
         INNER JOIN ({}) attempts ON attempts.id = charges.attempt_id
         WHERE charges.progression_state = 'external_reversal_required'
+            AND NOT EXISTS (SELECT 1 FROM billing_external_reversal_attestations r WHERE r.processor_charge_id = charges.id)
             AND charges.external_reversal_required_at IS NOT NULL
             AND charges.amount_cents > 0
             AND public.billing_canonical_gateway_transaction_id(

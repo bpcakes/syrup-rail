@@ -16,7 +16,8 @@ use crate::attempts::{
     set_enrollment_timeouts,
 };
 use crate::processor_charge_persistence::{
-    attestation_by_charge, processor_charge_from_row, verify_attested_charge,
+    attestation_by_charge, processor_charge_from_row, restore_attested_charge,
+    reversal_storage_error, verify_attested_charge,
 };
 use crate::{OperatorReviewError, PaymentAttemptStoreError};
 
@@ -217,21 +218,6 @@ async fn store_once(
         ));
     }
     let observation = observe_compensating_charge(&mut transaction, &attempt, evidence).await?;
-    if let ObservedCharge::Owned(charge) = observation {
-        let persisted = charge_by_id(&mut transaction, charge.id).await?;
-        if let Some(attestation) = attestation_by_charge(&mut transaction, charge.id)
-            .await
-            .map_err(map_operator_error)?
-            && (charge.replay.is_none()
-                || !verify_attested_charge(&mut transaction, &attestation, &attempt, &persisted)
-                    .await
-                    .map_err(map_operator_error)?)
-        {
-            return Err(ProcessorChargeStoreError::InvalidState(
-                "attested processor charge was reobserved with different evidence",
-            ));
-        }
-    }
     transaction.commit().await?;
     Ok(observation)
 }
@@ -278,10 +264,9 @@ pub(crate) async fn attestation_for_transaction(
         .ok_or(ProcessorChargeStoreError::InvalidState(
             INVALID_CHARGE_STATE,
         ))?;
-    if charge.progression() != ProcessorChargeProgression::ExternallyReversed
-        || !verify_attested_charge(connection, &attestation, attempt, &charge)
-            .await
-            .map_err(map_operator_error)?
+    if !verify_attested_charge(connection, &attestation, attempt, &charge)
+        .await
+        .map_err(map_operator_error)?
     {
         return Err(ProcessorChargeStoreError::InvalidState(
             INVALID_CHARGE_STATE,
@@ -449,6 +434,12 @@ pub async fn transition_processor_charge_in_transaction(
     progression: ProcessorChargeProgression,
     state_code: Option<ProcessorChargeStateCode>,
 ) -> Result<ProcessorCharge, ProcessorChargeStoreError> {
+    // A caller can include a terminal state among its expectations. Wait for any
+    // attesting writer before taking the snapshot used by the transition guard.
+    sqlx::query("SELECT id FROM billing_processor_charges WHERE id = $1 FOR UPDATE")
+        .bind(charge_id.as_uuid())
+        .execute(&mut *connection)
+        .await?;
     transition_processor_charge(
         connection,
         charge_id,
@@ -509,6 +500,17 @@ pub(crate) async fn promote_reversal_charges(
     if attempts.is_empty() {
         return Ok(());
     }
+    let historical = sqlx::query_scalar(
+        "SELECT c.id FROM billing_external_reversal_attestations r
+         JOIN billing_processor_charges c ON c.id = r.processor_charge_id
+         WHERE r.attempt_id = ANY($1) AND c.progression_state IN ('pending', 'reconciliation_required', 'external_reversal_required')
+         ORDER BY c.id FOR UPDATE OF c",
+    ).bind(attempts).fetch_all(&mut *connection).await?;
+    for id in historical {
+        restore_attested_charge(connection, id)
+            .await
+            .map_err(reversal_storage_error)?;
+    }
     sqlx::query(
             "UPDATE billing_processor_charges AS c
              SET progression_state = 'external_reversal_required',
@@ -524,7 +526,8 @@ pub(crate) async fn promote_reversal_charges(
                       OR a.resolution_code = 'subscription_initial_current_grant_conflict'
                       OR public.billing_canonical_gateway_transaction_id(c.gateway_transaction_id)
                          <> public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id))
-                 AND c.progression_state IN ('pending', 'reconciliation_required')",
+                 AND c.progression_state IN ('pending', 'reconciliation_required')
+                 AND NOT EXISTS (SELECT 1 FROM billing_external_reversal_attestations r WHERE r.processor_charge_id = c.id)",
         )
         .bind(attempts)
         .execute(connection)
@@ -601,6 +604,10 @@ async fn transition_processor_charge(
                 THEN COALESCE(externally_reversed_at, clock_timestamp()) ELSE NULL END,
             updated_at = clock_timestamp()
         WHERE id = $1 AND progression_state = ANY($2::text[])
+            AND NOT EXISTS (
+                SELECT 1 FROM billing_external_reversal_attestations r WHERE r.processor_charge_id = $1
+                AND ($3 <> 'externally_reversed' OR $4 IS DISTINCT FROM r.prior_resolution_code)
+            )
             AND (
                 $3 <> ALL(ARRAY['external_reversal_required'::text, 'externally_reversed'::text])
                 OR (

@@ -24,7 +24,7 @@ pub(super) async fn resolve_host_charge_unknown(
     settle_identified_host_reversal(pool, targets, reservation, evidence).await
 }
 
-async fn settle_identified_host_reversal(
+pub(super) async fn settle_identified_host_reversal(
     pool: &PgPool,
     targets: &dyn HostChargeTargetStore,
     reservation: &HostChargeReservation,
@@ -34,12 +34,15 @@ async fn settle_identified_host_reversal(
     set_application_timeouts(&mut transaction).await?;
     lock_resolution_target(&mut transaction, targets, reservation).await?;
     let attempt = lock_expected_host_charge(&mut transaction, reservation).await?;
-    if attempt.status().is_terminal() {
-        transaction.rollback().await?;
-        return Ok(HostChargePaymentResult::new(attempt)?);
-    }
     let reconciled = reconcile_non_approved_evidence(&attempt, evidence);
     let diagnostics = reconciled.identity_conflict_diagnostics();
+    if attempt.status().is_terminal() {
+        transaction.rollback().await?;
+        return Ok(append_host_observation_diagnostics(
+            HostChargePaymentResult::new(attempt)?,
+            &diagnostics,
+        ));
+    }
     let reversal = persist_attempt_transition(
         &mut transaction,
         &attempt,

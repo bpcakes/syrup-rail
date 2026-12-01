@@ -28,7 +28,7 @@ use crate::attempts::{
 use crate::host_error::{BoxError, RedactedHostErrorSource};
 use crate::processor_charge_persistence::{
     attestation_by_charge, expected_final_resolution_code, expected_prior_resolution_code,
-    parse_charge_state_code, parse_kind, parse_progression, parse_role, processor_charge_from_row,
+    lock_processor_charge, parse_charge_state_code, parse_kind, parse_progression, parse_role,
     verify_attested_charge,
 };
 use crate::renewal_failure::{
@@ -54,7 +54,7 @@ pub use manual_failure::{
 pub use pages::{attempt_review_page, processor_charge_review_page};
 
 #[cfg(test)]
-use external_reversal::{charge_locator, lock_processor_charge};
+use external_reversal::charge_locator;
 
 pub(crate) const INVALID_OPERATOR_STATE: &str = "canonical operator review state is invalid";
 

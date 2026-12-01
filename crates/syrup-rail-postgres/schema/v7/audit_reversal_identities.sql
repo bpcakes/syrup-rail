@@ -6,8 +6,11 @@ JOIN public.billing_processor_charges c ON c.id = r.processor_charge_id AND c.at
 WHERE (
     -- An older writer recorded the reversal but left its own attempt open.
     a.status IN ('pending', 'unknown', 'review_required')
-    AND coalesce(public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id) = r.gateway_transaction_id,
+    AND (coalesce(public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id) = r.gateway_transaction_id,
                  c.charge_role = 'primary')
+         OR (a.attempt_kind = 'subscription_initial' AND a.status = 'review_required'
+             AND a.resolved_at IS NOT NULL AND c.charge_role = 'primary'
+             AND (a.resolution_code IS NULL OR a.resolution_code = 'subscription_approved_period_expired')))
 ) OR (
     -- A different sale's attestation cannot prove the original transaction's outcome.
     a.status = 'failed' AND a.resolution_code = r.final_resolution_code

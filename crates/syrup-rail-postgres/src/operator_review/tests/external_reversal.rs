@@ -544,20 +544,87 @@ async fn check_grant_conflict_attestation(
         &reason,
     )
     .await?;
-    let ExternalReversalAttestationOutcome::Attested { attempt, .. } = attested else {
+    let ExternalReversalAttestationOutcome::Attested {
+        attempt,
+        attestation,
+    } = attested
+    else {
         panic!("expected attested outcome, got {attested:?}");
     };
     assert_eq!(
         attempt.state().processor_evidence().avs_response(),
         syrup_rail::GatewayAvsResponse::parse("Y")
     );
-    sqlx::query(
-        "UPDATE billing_processor_charges SET progression_state = 'pending', state_code = NULL,
-        external_reversal_required_at = NULL, externally_reversed_at = NULL WHERE id = $1",
+    let reset_queue = || {
+        sqlx::query(
+            "UPDATE billing_processor_charges SET progression_state = 'pending', state_code = NULL,
+             external_reversal_required_at = NULL, externally_reversed_at = NULL WHERE id = $1",
+        )
+        .bind(charge_id)
+        .execute(&database.pool)
+    };
+    let read_charge = || {
+        sqlx::query_as::<_, (String, String, DateTime<Utc>)>(
+            "SELECT progression_state, state_code, externally_reversed_at
+             FROM billing_processor_charges WHERE id = $1",
+        )
+        .bind(charge_id)
+        .fetch_one(&database.pool)
+    };
+    let expected = (
+        "externally_reversed".to_owned(),
+        prior_code.as_str().to_owned(),
+        attestation.attested_at(),
+    );
+    reset_queue().await?;
+    crate::store_compensating_processor_charge(
+        &database.pool,
+        attempt.identity().attempt_id(),
+        attempt.request().gateway_order_id(),
+        attestation.processor_evidence(),
     )
-    .bind(charge_id)
+    .await?;
+    assert_eq!(read_charge().await?, expected);
+    reset_queue().await?;
+    let mut promotion = database.pool.begin().await?;
+    crate::processor_charges::promote_reversal_charges(&mut promotion, &[attempt_id]).await?;
+    promotion.commit().await?;
+    assert_eq!(read_charge().await?, expected);
+    assert!(
+        processor_charge_review_page(&database.pool, OperatorReviewPageLimit::new(1)?, None)
+            .await?
+            .into_items()
+            .is_empty()
+    );
+    let mut transition = database.pool.begin().await?;
+    assert!(
+        crate::transition_processor_charge_in_transaction(
+            &mut transition,
+            ProcessorChargeId::new(charge_id),
+            &[ProcessorChargeProgression::ExternallyReversed],
+            ProcessorChargeProgression::Pending,
+            None,
+        )
+        .await
+        .is_err()
+    );
+    transition.rollback().await?;
+    sqlx::query("UPDATE billing_processor_charges SET progression_state = 'external_reversal_required',
+        external_reversal_required_at = clock_timestamp(), externally_reversed_at = NULL WHERE id = $1")
+        .bind(charge_id).execute(&database.pool).await?;
+    assert!(
+        processor_charge_review_page(&database.pool, OperatorReviewPageLimit::new(1)?, None)
+            .await?
+            .into_items()
+            .is_empty()
+    );
+    sqlx::raw_sql(include_str!(
+        "../../../schema/v7/repair_terminal_charge_queue.sql"
+    ))
     .execute(&database.pool)
     .await?;
+    assert_eq!(read_charge().await?, expected);
+    reset_queue().await?;
     assert_eq!(
         crate::classify_pending_processor_charges(
             &database.pool,

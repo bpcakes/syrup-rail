@@ -122,7 +122,6 @@ pub async fn attest_external_reversal(
             && existing.kind() == kind
             && existing.reason() == reason
             && existing.gateway_transaction_id() == expected_transaction_id
-            && charge.progression() == ProcessorChargeProgression::ExternallyReversed
             && verify_attested_charge(&mut transaction, &existing, &attempt, &charge).await?;
         if !matches {
             transaction.commit().await?;
@@ -161,30 +160,16 @@ pub async fn attest_external_reversal(
         attested_at,
     )
     .await?;
-    let updated = sqlx::query(
-        r#"
-        UPDATE billing_processor_charges
-        SET progression_state = 'externally_reversed',
-            state_code = $2,
-            externally_reversed_at = COALESCE(externally_reversed_at, clock_timestamp()),
-            updated_at = clock_timestamp()
-        WHERE id = $1 AND progression_state = 'external_reversal_required'
-        "#,
-    )
-    .bind(processor_charge_id.as_uuid())
-    .bind(&prior)
-    .execute(&mut *transaction)
-    .await?;
-    if updated.rows_affected() != 1 {
-        return Err(OperatorReviewError::InvalidState(
-            "eligible processor charge did not accept external reversal",
-        ));
-    }
     let attestation = attestation_by_charge(&mut transaction, processor_charge_id.into_uuid())
         .await?
         .ok_or(OperatorReviewError::InvalidState(
             "external reversal attestation disappeared while locked",
         ))?;
+    if !verify_attested_charge(&mut transaction, &attestation, &attempt, &charge).await? {
+        return Err(OperatorReviewError::InvalidState(
+            "stored reversal evidence changed",
+        ));
+    }
     let attempt =
         settle_attestation(&mut transaction, host, &attempt, &charge, &attestation).await?;
     transaction.commit().await?;
@@ -236,28 +221,6 @@ pub(super) async fn charge_locator(
         })
     })
     .transpose()
-}
-
-pub(super) async fn lock_processor_charge(
-    transaction: &mut Transaction<'_, Postgres>,
-    charge_id: ProcessorChargeId,
-) -> Result<Option<ProcessorCharge>, OperatorReviewError> {
-    let row = sqlx::query(
-        r#"
-        SELECT id, attempt_id, billing_scope_id, gateway_account_id,
-            gateway_order_id, attempt_kind, amount_cents, currency,
-            charge_role, progression_state, state_code,
-            gateway_transaction_id, gateway_payment_method_reference,
-            gateway_response, gateway_response_code, gateway_response_text,
-            gateway_condition, payment_type, card_brand, card_last4,
-            card_exp_month, card_exp_year, observed_at
-        FROM billing_processor_charges WHERE id = $1 FOR UPDATE
-        "#,
-    )
-    .bind(charge_id.as_uuid())
-    .fetch_optional(&mut **transaction)
-    .await?;
-    row.as_ref().map(processor_charge_from_row).transpose()
 }
 
 #[allow(clippy::too_many_arguments)]

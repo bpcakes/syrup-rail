@@ -140,10 +140,17 @@ pub(crate) async fn retain_approved_charge(
         let id = row.try_get("id")?;
         let role = parse_role(row.try_get("charge_role")?)?;
         let (progression, stored_reason) = stored_progression(&row)?;
-        if progression == ProcessorChargeProgression::Applied {
+        let attested_reason: Option<&str> = row.try_get("attested_reason")?;
+        if let Some(prior) = attested_reason {
+            if progression == ProcessorChargeProgression::ExternallyReversed
+                && stored_reason.map(|code| code.as_str()) == Some(prior)
+            {
+                return Ok(LockFreeApprovedEvidenceOutcome::ExactReplay(id));
+            }
+            // The locked replay below restores the disposition before reporting it.
+        } else if progression == ProcessorChargeProgression::Applied {
             return verify_applied_replay(connection, attempt.identity(), id, evidence).await;
-        }
-        if progression == ProcessorChargeProgression::ExternallyReversed
+        } else if progression == ProcessorChargeProgression::ExternallyReversed
             || required_reason(role).is_none_or(|required| {
                 progression == ProcessorChargeProgression::ExternalReversalRequired
                     && stored_reason == Some(reversal_reason(required, stored_reason))
@@ -413,10 +420,18 @@ pub(super) async fn match_observation(
                 "processor charge replay evidence changed",
             ));
         }
+        let id = row.try_get("id")?;
+        let replay = match restore_attested_charge(connection, id)
+            .await
+            .map_err(map_operator_error)?
+        {
+            Some(code) => (ProcessorChargeProgression::ExternallyReversed, Some(code)),
+            None => stored_progression(&row)?,
+        };
         return Ok(Some(ObservedCharge::Owned(ChargeRecord {
-            id: row.try_get("id")?,
+            id,
             role: parse_role(row.try_get("charge_role")?)?,
-            replay: Some(stored_progression(&row)?),
+            replay: Some(replay),
         })));
     }
     let Some(transaction_id) = transaction_id else {
@@ -462,6 +477,8 @@ async fn matching_charge(
     let descriptor = evidence.descriptor();
     let select = r#"
         SELECT id, charge_role, progression_state, state_code,
+            (SELECT r.prior_resolution_code FROM billing_external_reversal_attestations r
+             WHERE r.processor_charge_id = billing_processor_charges.id) AS attested_reason,
             gateway_payment_method_reference IS NOT DISTINCT FROM $3
                 AND gateway_response IS NOT DISTINCT FROM $4
                 AND gateway_response_code IS NOT DISTINCT FROM $5
@@ -651,22 +668,13 @@ pub(super) async fn charge_by_id(
     connection: &mut PgConnection,
     charge_id: Uuid,
 ) -> Result<ProcessorCharge, ProcessorChargeStoreError> {
-    let row = sqlx::query(
-        r#"
-        SELECT id, attempt_id, billing_scope_id, gateway_account_id,
-            gateway_order_id, attempt_kind, amount_cents, currency,
-            charge_role, progression_state, state_code,
-            gateway_transaction_id, gateway_payment_method_reference,
-            gateway_response, gateway_response_code, gateway_response_text,
-            gateway_condition, payment_type, card_brand, card_last4,
-            card_exp_month, card_exp_year, observed_at
-        FROM billing_processor_charges WHERE id = $1 FOR UPDATE
-        "#,
+    crate::processor_charge_persistence::lock_processor_charge(
+        connection,
+        ProcessorChargeId::new(charge_id),
     )
-    .bind(charge_id)
-    .fetch_one(connection)
-    .await?;
-    processor_charge_from_row(&row).map_err(map_operator_error)
+    .await
+    .map_err(map_operator_error)?
+    .ok_or(sqlx::Error::RowNotFound.into())
 }
 
 pub(super) fn compensating_progression(

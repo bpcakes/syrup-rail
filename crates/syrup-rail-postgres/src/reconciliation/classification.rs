@@ -94,7 +94,6 @@ pub(super) async fn lock_attempt_for_classification(
         .transpose()
         .map_err(|_| invalid_reconciliation_state())?;
     Ok(Some(LockedAttempt {
-        locator,
         status,
         resolution_code,
         amount_cents: row.try_get("amount_cents")?,
@@ -147,41 +146,17 @@ pub(super) async fn lock_pending_charge_for_classification(
     .transpose()
 }
 
-pub(super) async fn classify_pending_charge(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+pub(super) fn classify_pending_charge(
     attempt: &LockedAttempt,
-    charge_id: Uuid,
     role: ProcessorChargeRole,
     transaction_id: Option<&str>,
-) -> Result<(ProcessorChargeProgression, Option<ProcessorChargeStateCode>), sqlx::Error> {
+) -> (ProcessorChargeProgression, Option<ProcessorChargeStateCode>) {
     let Some(transaction_id) = transaction_id else {
-        return Ok((
+        return (
             ProcessorChargeProgression::ReconciliationRequired,
             Some(ProcessorChargeStateCode::TransactionIdentityRequired),
-        ));
+        );
     };
-    let attestation = sqlx::query_as::<_, (Uuid, String)>(
-        r#"
-        SELECT processor_charge_id, prior_resolution_code
-        FROM billing_external_reversal_attestations
-        WHERE attempt_id = $1 AND gateway_transaction_id = $2
-        FOR UPDATE
-        "#,
-    )
-    .bind(attempt.locator.id)
-    .bind(transaction_id)
-    .fetch_optional(&mut **transaction)
-    .await?;
-    if let Some((attested_charge_id, prior_resolution_code)) = attestation {
-        if attested_charge_id != charge_id {
-            return Err(invalid_reconciliation_state());
-        }
-        let prior =
-            crate::processor_charge_persistence::parse_charge_state_code(&prior_resolution_code)
-                .map_err(|_| invalid_reconciliation_state())?;
-        return Ok((ProcessorChargeProgression::ExternallyReversed, Some(prior)));
-    }
-
     if attempt.amount_cents > 0
         && (role == ProcessorChargeRole::Additional
             || crate::processor_charges::primary_sale_requires_reversal(
@@ -191,28 +166,28 @@ pub(super) async fn classify_pending_charge(
                 transaction_id,
             ))
     {
-        return Ok((
+        return (
             ProcessorChargeProgression::ExternalReversalRequired,
             Some(if role == ProcessorChargeRole::Additional {
                 ProcessorChargeStateCode::AdditionalApprovedChargeIdentified
             } else {
                 ProcessorChargeStateCode::ExternalReversalRequired
             }),
-        ));
+        );
     }
     if attempt.transaction_id.as_deref() == Some(transaction_id)
         && attempt.status == PaymentAttemptStatus::Approved
     {
-        return Ok((ProcessorChargeProgression::Applied, None));
+        return (ProcessorChargeProgression::Applied, None);
     }
-    Ok((
+    (
         ProcessorChargeProgression::ReconciliationRequired,
         Some(if role == ProcessorChargeRole::Additional {
             ProcessorChargeStateCode::ZeroAmountAdditionalApprovedCharge
         } else {
             ProcessorChargeStateCode::ApprovedChargeWaitingForApplication
         }),
-    ))
+    )
 }
 
 pub(super) async fn transition_pending_charge(

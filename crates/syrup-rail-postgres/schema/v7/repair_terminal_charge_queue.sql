@@ -34,7 +34,7 @@ BEGIN
                 AND a.resolved_at IS NULL AND a.resolution_code = 'subscription_approved_period_expired'
                 AND public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id)
                     <> public.billing_canonical_gateway_transaction_id(c.gateway_transaction_id)
-                AND c.progression_state IN ('external_reversal_required', 'externally_reversed')
+                AND (c.progression_state IN ('external_reversal_required', 'externally_reversed') OR r.processor_charge_id IS NOT NULL)
                 AND (c.state_code = 'subscription_approved_period_expired'
                      OR r.prior_resolution_code = 'subscription_approved_period_expired')
             ORDER BY a.id FOR UPDATE OF a
@@ -59,19 +59,21 @@ BEGIN
                  OR a.resolution_code = 'subscription_initial_current_grant_conflict')
             AND c.progression_state = 'reconciliation_required' AND c.amount_cents > 0
             AND public.billing_canonical_gateway_transaction_id(c.gateway_transaction_id) IS NOT NULL;
-        -- Legacy classifiers copied the final attempt code over the charge's
-        -- prior reason. Restore that reason from its exact retained attestation.
+        -- Restore the disposition, prior reason and recorded time of already attested sales.
         UPDATE public.billing_processor_charges c
-        SET state_code = r.prior_resolution_code, updated_at = clock_timestamp()
+        SET progression_state = 'externally_reversed', state_code = r.prior_resolution_code,
+            externally_reversed_at = coalesce(c.externally_reversed_at, r.attested_at), updated_at = clock_timestamp()
         FROM public.billing_external_reversal_attestations r
         JOIN public.billing_payment_attempts a ON a.id = r.attempt_id
         WHERE c.id = ANY(page) AND c.id = r.processor_charge_id AND c.attempt_id = a.id
-            AND c.attempt_kind = 'host_charge' AND c.progression_state = 'externally_reversed'
-            AND c.state_code = r.final_resolution_code
-            AND r.prior_resolution_code = 'processor_charge_external_reversal_required'
-            AND (r.reversal_kind, r.final_resolution_code) IN (
-                ('refund', 'processor_charge_externally_refunded'),
-                ('void', 'processor_charge_externally_voided'))
+            AND (c.progression_state <> 'externally_reversed' OR c.state_code IS DISTINCT FROM r.prior_resolution_code)
+            AND c.attempt_kind = a.attempt_kind AND c.billing_scope_id = a.billing_scope_id
+            AND c.attempt_kind IN ('host_charge', 'subscription_initial', 'subscription_renewal', 'subscription_recovery')
+            AND r.final_resolution_code = CASE WHEN a.attempt_kind = 'subscription_initial'
+                THEN CASE r.reversal_kind WHEN 'refund' THEN 'subscription_initial_externally_refunded'
+                         WHEN 'void' THEN 'subscription_initial_externally_voided' END
+                ELSE CASE r.reversal_kind WHEN 'refund' THEN 'processor_charge_externally_refunded'
+                          WHEN 'void' THEN 'processor_charge_externally_voided' END END
             AND (a.gateway_account_id, a.gateway_configuration_id, a.gateway_order_id, a.amount_cents, a.currency)
                 = (r.gateway_account_id, r.gateway_configuration_id, r.gateway_order_id, r.amount_cents, r.currency)
             AND (c.gateway_account_id, c.gateway_order_id, c.amount_cents, c.currency, c.gateway_transaction_id,

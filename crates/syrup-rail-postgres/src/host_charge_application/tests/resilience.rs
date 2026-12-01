@@ -490,6 +490,12 @@ async fn identifying_an_attested_additional_sale_settles_only_that_sale()
             WHERE attempt_id = $1 AND gateway_transaction_id IS NULL AND progression_state = 'reconciliation_required'")
             .bind(id.as_uuid()).fetch_one(pool).await?;
         assert_eq!(unresolved, 1);
+        // A terminal winner can already be visible when the target-first retry locks.
+        let other = approved_outcome("unrelated-sale");
+        let winner = unknown::settle_identified_host_reversal(pool, &TestTargets,
+            &HostChargeReservation::from_attempt(parked.attempt())?, other.evidence()).await?;
+        assert_eq!(winner.decision(), resolved.decision());
+        assert_eq!(winner.observation_diagnostics(), &[GatewayPaymentDiagnostic::InvalidOrConflictingTransactionIdentifier]);
         assert_eq!(service.charge_host_target(command).await?.decision(), resolved.decision());
         assert_eq!(gateway.sale_calls.load(Ordering::SeqCst), 1);
         Ok::<_, Box<dyn Error>>(())

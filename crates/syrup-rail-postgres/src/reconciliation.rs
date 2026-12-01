@@ -90,7 +90,6 @@ struct AttemptLocator {
 
 #[derive(Clone, Debug)]
 struct LockedAttempt {
-    locator: AttemptLocator,
     status: PaymentAttemptStatus,
     resolution_code: Option<PaymentResolutionCode>,
     amount_cents: i32,
@@ -682,16 +681,19 @@ pub async fn classify_pending_processor_charges(
                 return Err(invalid_reconciliation_state());
             }
 
-            let (progression, state_code) = classify_pending_charge(
+            if crate::processor_charge_persistence::restore_attested_charge(
                 &mut transaction,
-                &attempt,
                 candidate.id,
-                role,
-                charge_transaction_id.as_deref(),
             )
-            .await?;
-            transition_pending_charge(&mut transaction, candidate.id, progression, state_code)
-                .await?;
+            .await
+            .map_err(crate::processor_charge_persistence::reversal_storage_error)?
+            .is_none()
+            {
+                let (progression, state_code) =
+                    classify_pending_charge(&attempt, role, charge_transaction_id.as_deref());
+                transition_pending_charge(&mut transaction, candidate.id, progression, state_code)
+                    .await?;
+            }
             transaction.commit().await?;
             transitioned += 1;
         }

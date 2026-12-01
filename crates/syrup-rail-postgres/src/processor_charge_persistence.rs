@@ -13,6 +13,28 @@ use crate::{
     operator_review::{INVALID_OPERATOR_STATE, OperatorReviewError},
 };
 
+pub(crate) async fn lock_processor_charge(
+    connection: &mut PgConnection,
+    charge_id: ProcessorChargeId,
+) -> Result<Option<ProcessorCharge>, OperatorReviewError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, attempt_id, billing_scope_id, gateway_account_id,
+            gateway_order_id, attempt_kind, amount_cents, currency,
+            charge_role, progression_state, state_code,
+            gateway_transaction_id, gateway_payment_method_reference,
+            gateway_response, gateway_response_code, gateway_response_text,
+            gateway_condition, payment_type, card_brand, card_last4,
+            card_exp_month, card_exp_year, observed_at
+        FROM billing_processor_charges WHERE id = $1 FOR UPDATE
+        "#,
+    )
+    .bind(charge_id.as_uuid())
+    .fetch_optional(connection)
+    .await?;
+    row.as_ref().map(processor_charge_from_row).transpose()
+}
+
 pub(crate) fn processor_charge_from_row(
     row: &PgRow,
 ) -> Result<ProcessorCharge, OperatorReviewError> {
@@ -117,8 +139,40 @@ fn attestation_from_row(row: &PgRow) -> Result<ExternalReversalAttestation, Oper
     ))
 }
 
-/// Verify immutable evidence before restoring the historical reason consumed by
-/// the v7 host admission function. Callers hold the charge and attestation locks.
+/// The charge is locked by the caller. Rebuild historical queue state from
+/// the immutable attestation before making a new classification.
+pub(crate) async fn restore_attested_charge(
+    connection: &mut PgConnection,
+    id: Uuid,
+) -> Result<Option<ProcessorChargeStateCode>, OperatorReviewError> {
+    let Some(attestation) = attestation_by_charge(connection, id).await? else {
+        return Ok(None);
+    };
+    let charge = lock_processor_charge(connection, ProcessorChargeId::new(id))
+        .await?
+        .ok_or(OperatorReviewError::InvalidState(INVALID_OPERATOR_STATE))?;
+    let attempt = crate::attempts::find_payment_attempt_by_id_on_connection(
+        connection,
+        charge.billing_scope_id(),
+        charge.attempt_id(),
+    )
+    .await?
+    .ok_or(OperatorReviewError::InvalidState(INVALID_OPERATOR_STATE))?;
+    if !verify_attested_charge(connection, &attestation, &attempt, &charge).await? {
+        return Err(OperatorReviewError::InvalidState(INVALID_OPERATOR_STATE));
+    }
+    parse_charge_state_code(attestation.prior_resolution_code()).map(Some)
+}
+
+pub(crate) fn reversal_storage_error(error: OperatorReviewError) -> sqlx::Error {
+    match error {
+        OperatorReviewError::Sql(error) => error,
+        _ => sqlx::Error::Protocol(INVALID_OPERATOR_STATE.to_owned()),
+    }
+}
+
+/// Verify immutable evidence before restoring the attested charge disposition and reason.
+/// Callers hold the charge and attestation locks.
 pub(crate) async fn verify_attested_charge(
     connection: &mut PgConnection,
     attestation: &ExternalReversalAttestation,
@@ -128,17 +182,18 @@ pub(crate) async fn verify_attested_charge(
     if !attestation_matches_source(attestation, attempt, charge) {
         return Ok(false);
     }
-    if charge.state_code()
-        == Some(ProcessorChargeStateCode::PaymentResolution(
-            attestation.final_resolution_code(),
-        ))
+    if charge.progression() != ProcessorChargeProgression::ExternallyReversed
+        || charge.state_code().map(|code| code.as_str())
+            != Some(attestation.prior_resolution_code())
     {
         sqlx::query(
-            "UPDATE billing_processor_charges SET state_code = $2, updated_at = clock_timestamp()
-            WHERE id = $1 AND progression_state = 'externally_reversed'",
+            "UPDATE billing_processor_charges SET progression_state = 'externally_reversed',
+                state_code = $2, externally_reversed_at = coalesce(externally_reversed_at, $3),
+                updated_at = clock_timestamp() WHERE id = $1",
         )
         .bind(charge.id().as_uuid())
         .bind(attestation.prior_resolution_code())
+        .bind(attestation.attested_at())
         .execute(connection)
         .await?;
     }
@@ -169,11 +224,6 @@ fn attestation_matches_source(
         && attestation.amount().money() == charge.amount()
         && Some(attestation.gateway_transaction_id()) == charge.evidence().transaction_id()
         && attestation.processor_evidence() == charge.evidence()
-        // Earlier pending-charge classifiers copied the final code to the charge.
-        && charge.state_code().is_some_and(|code| {
-            code.as_str() == attestation.prior_resolution_code()
-                || code == ProcessorChargeStateCode::PaymentResolution(attestation.final_resolution_code())
-        })
         && attestation.final_resolution_code()
             == expected_final_resolution_code(attempt.kind(), attestation.kind())
 }

@@ -96,15 +96,16 @@ after a grant conflict, or when the sale is additional or its transaction ID dif
 them to reversal review. For legacy enrollments, renewals, and recoveries, it also clears an expiry
 reason copied from a different transaction onto an open attempt. That restores
 exact reconciliation for the attempt’s transaction while retaining the other
-sale’s reversal requirement or completed attestation. For reversed host charges
-carrying the final refund or void code, it restores the prior reason from the
-matching attestation so host release and subsequent charges can proceed.
+sale’s reversal requirement or completed attestation. For attested sales that older writers left in a queue or marked with the final
+refund or void code, it restores the charge disposition and prior reason from
+the matching attestation. Host release and subsequent charges can then proceed.
 The script walks the charge primary key and commits
 every 250 rows inspected. A lock timeout or interrupted run can be retried from
 the beginning. Run it again after retiring an older writer used for rollback.
 
 Run `audit_reversal_identities.sql` after the repair. For an open attempt, the
-returned charge already has an attestation for the attempt’s sale. Replay the
+returned charge has an attestation for the attempt’s sale or for the primary
+approved charge of a legacy initial enrollment reopened after a decline. Replay the
 recorded `attest_external_reversal` command with the original actor, reason,
 kind and transaction ID. It verifies the evidence, closes the attempt at the
 recorded time, and checks host release in the same transaction. This also
