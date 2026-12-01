@@ -112,6 +112,7 @@ async fn foreground_host_charge_is_one_shot_atomic_and_replay_first() -> Result<
         );
         let applied_conflict = park_host_charge_approved(
             &database.pool,
+            &TestTargets,
             &applied_reservation,
             &GatewayPaymentOutcome::new(
                 GatewayPaymentStatus::Approved,
@@ -150,7 +151,7 @@ async fn foreground_host_charge_is_one_shot_atomic_and_replay_first() -> Result<
         let reconciled_replay = apply_reconciled_host_charge_gateway_outcome(
             &database.pool,
             coordinator.as_ref(),
-            &RefusingTransitionTargets,
+            &RefusingTransitionTargets(HostChargeTargetNoChange::ReleaseUnsafe),
             syrup_rail::BillingScopeId::new(account.billing_scope_id),
             first.attempt().identity().attempt_id(),
             &duplicate_replay,
@@ -201,7 +202,7 @@ async fn foreground_host_charge_is_one_shot_atomic_and_replay_first() -> Result<
         let terminal_decline = apply_reconciled_host_charge_gateway_outcome(
             &database.pool,
             coordinator.as_ref(),
-            &RefusingTransitionTargets,
+            &RefusingTransitionTargets(HostChargeTargetNoChange::ReleaseUnsafe),
             syrup_rail::BillingScopeId::new(account.billing_scope_id),
             first.attempt().identity().attempt_id(),
             &late_decline,
@@ -380,9 +381,13 @@ async fn foreground_host_charge_is_one_shot_atomic_and_replay_first() -> Result<
         let fallback_evidence = approved_outcome("host_txn_fallback_conflict")
             .approved_evidence()
             .unwrap();
-        let fallback =
-            park_host_charge_approved(&database.pool, &conflicting_reservation, &fallback_evidence)
-                .await?;
+        let fallback = park_host_charge_approved(
+            &database.pool,
+            &TestTargets,
+            &conflicting_reservation,
+            &fallback_evidence,
+        )
+        .await?;
         assert_eq!(fallback.status(), PaymentAttemptStatus::Unknown);
         assert_eq!(
             fallback.observation_diagnostics(),
@@ -595,6 +600,7 @@ async fn host_charge_persists_avs_allows_retry_after_decline_and_replays_cross_r
         let parked_without_avs = approved_outcome("host_txn_avs_parked");
         let parked = park_host_charge_approved(
             &database.pool,
+            &TestTargets,
             &replay_reservation,
             &parked_without_avs.approved_evidence().unwrap(),
         )

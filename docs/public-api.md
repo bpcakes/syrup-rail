@@ -151,7 +151,9 @@ projection for current access. A late renewal or recovery approval preserves the
 terminal attempt outcome in `decision().outcome`, including when the charge
 still needs a transaction ID before it can enter reversal review.
 A declined initial enrollment with an unresolved approval returns `ConfirmationPending`
-on same-key replay. A separate sale can require reversal at the same time.
+on same-key replay. Once the original sale has a verified refund or void, both host
+charges and enrollments report `ExternallyReversed`. A separate approval can
+still await identification or reversal in the charge ledger.
 The foreground `status()`, `processor_evidence()`, and parts accessors retain
 the separate approved observation. Use `processor_charge_review_page` for the
 durable charge identity when routing reversal work.
@@ -536,20 +538,15 @@ same-key retry then invokes `ensure_submission_admitted` again for the same
 attempt. Return the same admitted snapshot while the target and expected charge
 remain unchanged, and apply one-shot paid/failed effects only in
 `apply_transition`.
-Target callbacks retain the target-before-attempt lock order. Consequently an
-approved evidence replay may invoke `Paid` before the canonical attempt is
-locked. Keep that transition monotonic: a target already advanced to reversed
-returns `StaleTarget` and must not move backward. Once the attempt lock proves
-the original approval committed, Syrup Rail treats that refused callback as a
-canonical replay; first-time approval still requires `Applied` or
-`ExactReplay`.
-Determinate failures before provider submission use the distinct
-`ReleasedBeforeSubmission` transition; `PaymentFailed` means the mutation was
-submitted. For a submitted failure, Syrup Rail locks the target through
-`preflight_target` and reconciles the attempt and charge before invoking the
-host transition in that transaction. A verified reversal of the identified
-sale invokes `ReleasedAfterExternalReversal`, including when the latest
-response omits the transaction ID. An already-active cooldown is determinate and releases an existing
+For a provider approval or submitted failure, Syrup Rail locks the target
+through `preflight_target` and reconciles the attempt and charge before choosing
+a host transition. It invokes `Paid` for a new approval and returns the recorded
+outcome on replay. A verified reversal of the identified sale invokes
+`ReleasedAfterExternalReversal` in the same transaction, including when a new
+observation omits the transaction ID. Other approvals remain on the charge
+ledger and can keep the target claimed.
+Determinate failures before submission use `ReleasedBeforeSubmission`.
+`PaymentFailed` reports a submitted failure. An already-active cooldown is determinate and releases an existing
 claim. A transient `Unavailable` result that is provably not submitted instead
 restores prepared work and retains the claim when the flow supports same-key
 replay.

@@ -24,7 +24,7 @@ pub(super) async fn resolve_host_charge_unknown(
     settle_identified_host_reversal(pool, targets, reservation, evidence).await
 }
 
-pub(super) async fn settle_identified_host_reversal(
+async fn settle_identified_host_reversal(
     pool: &PgPool,
     targets: &dyn HostChargeTargetStore,
     reservation: &HostChargeReservation,

@@ -194,6 +194,39 @@ fn payment_decisions_distinguish_confirmation_pending_parked_and_terminal_outcom
     );
     assert!(!parked_host.is_confirmation_pending());
 
+    let refund = crate::PaymentResolutionCode::SubscriptionInitialExternallyRefunded;
+    let reversed = build_attempt(
+        PaymentAttemptTarget::SubscriptionInitial {
+            terms_version: crate::SubscriptionEnrollmentTermsVersion::V2,
+            offer: offer(plan("result-plan"), 1000),
+            discount: None,
+            application: None,
+        },
+        PaymentAttemptStatus::Failed,
+        Some(result_test_instant(1)),
+        Some(refund),
+    )
+    .with_charge_disposition(crate::AttemptChargeDisposition::Unresolved {
+        reversal_review: None,
+    });
+    for observation in [
+        None,
+        Some(crate::ApprovalObservation::AwaitingConfirmation(
+            approved_result_confirmation("separate-approval"),
+        )),
+    ] {
+        let payment = SubscriptionEnrollmentPaymentResult::not_applied_with_observation(
+            reversed.clone(),
+            observation,
+        )
+        .unwrap();
+        assert_eq!(
+            payment.decision().outcome,
+            SubscriptionPaymentOutcome::ExternallyReversed { code: refund }
+        );
+        assert!(!payment.is_confirmation_pending());
+    }
+
     let approved = build_attempt(
         host_target(),
         PaymentAttemptStatus::Approved,

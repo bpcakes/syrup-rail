@@ -6,8 +6,8 @@ All notable changes to the Syrup Rail crates are documented in this file.
 
 Records each payment response's address-verification (AVS) result on its
 attempt, in the schema-v7 `gateway_avs_response` column. This runtime requires
-schema v7. Billing decisions, replay, and processor-charge matching are
-unchanged.
+schema v7. Payment decisions now include the recorded disposition of the sale
+and any separate charge awaiting reversal.
 
 ### Action required for hosts
 
@@ -42,7 +42,8 @@ unchanged.
   It requeues identified sales left in reconciliation after a decline, failure,
   grant conflict, additional sale, or transaction-ID conflict. It also restores exact
   reconciliation for open legacy subscription payments parked for a different transaction. Run the read-only
-  `schema/v7/audit_reversal_identities.sql` for ambiguous historical closures.
+  `schema/v7/audit_reversal_identities.sql` to identify open attempts needing
+  exact attestation replay and ambiguous historical closures needing investigation.
   Repeat both steps after retiring a rollback to older writers.
 - Replace the startup call to `assert_runtime_schema_v6_or_v7_compatible`
   with `assert_runtime_schema_v7_compatible`. In 0.7.0,

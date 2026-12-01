@@ -232,6 +232,7 @@ async fn terminal_approval_race_does_not_mark_host_target_paid() -> Result<(), B
         );
         let fallback = durably_park_host_charge_approved(
             &database.pool,
+            &TestTargets,
             &HostChargeReservation::from_attempt(payment.attempt())?,
             &approved_outcome("host_txn_terminal_race")
                 .approved_evidence()
@@ -474,6 +475,21 @@ async fn identifying_an_attested_additional_sale_settles_only_that_sale()
             assert_eq!(replay.decision(), resolved.decision());
             assert_eq!(replay.attempt().state().timestamps().resolved_at(), Some(attestation.attested_at()));
         }
+        sqlx::query("UPDATE billing_payment_attempts SET status = 'review_required',
+            resolution_code = NULL, resolved_at = NULL WHERE id = $1")
+            .bind(id.as_uuid()).execute(pool).await?;
+        let sparse = GatewayPaymentOutcome::new(GatewayPaymentStatus::Approved,
+            ProcessorEvidence::new(None, None, Some(GatewayDiagnostic::new("1")), None, None, None, Default::default()));
+        let refused = apply_reconciled_host_charge_gateway_outcome(pool, coordinator.as_ref(),
+            &RefusingTransitionTargets(HostChargeTargetNoChange::InapplicableState), scope, id, &sparse).await?;
+        assert_eq!(refused.attempt().status(), PaymentAttemptStatus::ReviewRequired);
+        let parked = apply_reconciled_host_charge_gateway_outcome(pool, coordinator.as_ref(), &TestTargets, scope, id, &sparse).await?;
+        assert_eq!(parked.decision(), resolved.decision());
+        assert_eq!(parked.attempt().state().timestamps().resolved_at(), Some(attestation.attested_at()));
+        let unresolved: i64 = sqlx::query_scalar("SELECT count(*) FROM billing_processor_charges
+            WHERE attempt_id = $1 AND gateway_transaction_id IS NULL AND progression_state = 'reconciliation_required'")
+            .bind(id.as_uuid()).fetch_one(pool).await?;
+        assert_eq!(unresolved, 1);
         assert_eq!(service.charge_host_target(command).await?.decision(), resolved.decision());
         assert_eq!(gateway.sale_calls.load(Ordering::SeqCst), 1);
         Ok::<_, Box<dyn Error>>(())

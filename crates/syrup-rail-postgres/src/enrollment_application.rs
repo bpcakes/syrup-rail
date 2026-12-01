@@ -258,13 +258,10 @@ async fn lock_expected_reservation_attempt(
             INVALID_APPLICATION_STATE,
         ));
     }
-    if attempt.status().is_resolvable()
-        && attempt.charge_disposition() != syrup_rail::AttemptChargeDisposition::Unobserved
-        && let Some(id) = attempt.state().processor_evidence().transaction_id()
-        && let Some(reversal) =
-            crate::processor_charges::attestation_for_transaction(connection, &attempt, id).await?
+    if crate::processor_charges::settle_recorded_reversal(connection, &attempt)
+        .await?
+        .is_some()
     {
-        crate::attempts::close_attested_attempt(connection, &attempt, &reversal).await?;
         return Ok(crate::attempts::reload_payment_attempt(connection, &attempt).await?);
     }
     Ok(attempt)

@@ -538,6 +538,24 @@ async fn upgrade_restores_exact_review_of_each_subscription_sale() -> Result<(),
             ).await?;
             assert_eq!(resolved.decision().outcome, syrup_rail::SubscriptionPaymentOutcome::Declined);
             assert!(!resolved.decision().has_charge_awaiting_reversal);
+            // The attempt's own sale can also have been reversed as a physical additional charge.
+            crate::store_compensating_processor_charge(pool, id, attempt.request().gateway_order_id(), approved_outcome(&original).evidence()).await?;
+            let own: Uuid = sqlx::query_scalar("SELECT id FROM billing_processor_charges WHERE attempt_id = $1 AND gateway_transaction_id = $2")
+                .bind(id.as_uuid()).bind(&original).fetch_one(pool).await?;
+            let ExternalReversalAttestationOutcome::Attested { attestation, .. } = attest_refund(&harness, own, &original).await? else {
+                return Err("expected original sale attestation".into());
+            };
+            sqlx::query("UPDATE billing_payment_attempts SET status = 'review_required',
+                resolution_code = 'subscription_approved_period_expired', resolved_at = NULL WHERE id = $1")
+                .bind(id.as_uuid()).execute(pool).await?;
+            repair().await?;
+            let audit = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(include_str!("../../../schema/v7/audit_reversal_identities.sql")).fetch_all(pool).await?;
+            assert!(audit.contains(&(harness.scope.into_uuid(), id.into_uuid(), own)));
+            let ExternalReversalAttestationOutcome::Replayed { attempt, .. } = attest_refund(&harness, own, &original).await? else {
+                return Err("expected exact settlement replay".into());
+            };
+            assert_eq!(attempt.state().resolution_code(), Some(attestation.final_resolution_code()));
+            assert_eq!(attempt.state().timestamps().resolved_at(), Some(attestation.attested_at()));
         }
         Ok::<_, Box<dyn Error>>(())
     }.await;

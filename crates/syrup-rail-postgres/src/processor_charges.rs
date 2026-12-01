@@ -236,6 +236,23 @@ async fn store_once(
     Ok(observation)
 }
 
+/// Close an open attempt whose own retained transaction has a verified reversal.
+/// The caller holds the attempt lock and owns any product-specific effects.
+pub(crate) async fn settle_recorded_reversal(
+    connection: &mut PgConnection,
+    attempt: &PaymentAttempt,
+) -> Result<Option<syrup_rail::ExternalReversalAttestation>, ProcessorChargeStoreError> {
+    if attempt.status().is_resolvable()
+        && attempt.charge_disposition() != syrup_rail::AttemptChargeDisposition::Unobserved
+        && let Some(id) = attempt.state().processor_evidence().transaction_id()
+        && let Some(reversal) = attestation_for_transaction(connection, attempt, id).await?
+    {
+        crate::attempts::close_attested_attempt(connection, attempt, &reversal).await?;
+        return Ok(Some(reversal));
+    }
+    Ok(None)
+}
+
 /// The attempt lock serializes adoption of a transaction ID with operator attestation.
 /// An ID on an independent charge becomes authoritative only once the attempt names it.
 pub(crate) async fn attestation_for_transaction(

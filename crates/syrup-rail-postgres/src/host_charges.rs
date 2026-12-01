@@ -209,12 +209,10 @@ pub trait HostChargeTargetStore: Send + Sync {
     /// be interpreted as a card decline.
     ///
     /// Application and reconciliation transactions ordinarily commit only when
-    /// this callback returns `Applied` or `ExactReplay`. One canonical replay
-    /// exception preserves the target-before-attempt lock order: if a `Paid`
-    /// callback returns `StaleTarget` or `Unchanged` and the subsequently locked
-    /// attempt is already approved, Syrup Rail returns that approved attempt.
-    /// This permits a later reversal to remain monotonic; implementations must
-    /// never move a reversed target back to paid. When a newly identified sale already
+    /// this callback returns `Applied` or `ExactReplay`. For approvals and submitted
+    /// failures, the preflight callback locks the target before the attempt is read.
+    /// A replay of an applied approval preserves the current target state.
+    /// When the attempt's sale already
     /// has a verified reversal, `ReleasedAfterExternalReversal` may return
     /// `Unchanged { reason: ReleaseUnsafe }` to keep the target claimed for another
     /// charge while the attested sale closes. Other persistent refusals

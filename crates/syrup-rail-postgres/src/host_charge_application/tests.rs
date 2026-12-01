@@ -636,7 +636,7 @@ impl HostChargeTargetStore for TestTargets {
     }
 }
 
-struct RefusingTransitionTargets;
+struct RefusingTransitionTargets(HostChargeTargetNoChange);
 
 #[async_trait]
 impl HostChargeTargetStore for RefusingTransitionTargets {
@@ -671,9 +671,7 @@ impl HostChargeTargetStore for RefusingTransitionTargets {
         _connection: &mut PgConnection,
         _transition: HostChargeTargetTransition,
     ) -> Result<HostChargeTargetTransitionOutcome, HostChargeTargetError> {
-        Ok(HostChargeTargetTransitionOutcome::Unchanged {
-            reason: HostChargeTargetNoChange::ReleaseUnsafe,
-        })
+        Ok(HostChargeTargetTransitionOutcome::Unchanged { reason: self.0 })
     }
 }
 

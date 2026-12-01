@@ -103,7 +103,14 @@ The script walks the charge primary key and commits
 every 250 rows inspected. A lock timeout or interrupted run can be retried from
 the beginning. Run it again after retiring an older writer used for rollback.
 
-Run `audit_reversal_identities.sql` after the repair. It lists attempts closed
+Run `audit_reversal_identities.sql` after the repair. For an open attempt, the
+returned charge already has an attestation for the attempt’s sale. Replay the
+recorded `attest_external_reversal` command with the original actor, reason,
+kind and transaction ID. It verifies the evidence, closes the attempt at the
+recorded time, and checks host release in the same transaction. This also
+settles an expiry park that an older writer left on the wrong transaction.
+
+For a failed attempt, the audit lists historical closures
 under a reversal code where the attestation identifies a different sale and the
 ledger contains no matching attestation for the attempt’s transaction. Use the
 returned scope, attempt, and charge IDs to review the recorded evidence and

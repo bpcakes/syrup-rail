@@ -18,7 +18,7 @@ mod unknown;
 #[cfg(test)]
 use compensation::park_host_charge_approved;
 use compensation::{durably_park_host_charge_approved, host_charge_result_after_observation};
-use unknown::{resolve_host_charge_unknown, settle_identified_host_reversal};
+use unknown::resolve_host_charge_unknown;
 
 use crate::host_charges::host_charge_attempt_matches_reservation;
 use crate::{
@@ -372,12 +372,16 @@ async fn apply_host_charge_gateway_decision(
                         INVALID_HOST_CHARGE_STATE,
                     ))?;
             if outcome.transaction_id().is_none() {
-                return durably_park_host_charge_approved(pool, reservation, &approved_evidence)
-                    .await;
+                return durably_park_host_charge_approved(
+                    pool,
+                    targets,
+                    reservation,
+                    &approved_evidence,
+                )
+                .await;
             }
             for attempt_index in 0..APPROVED_APPLICATION_ATTEMPTS {
                 match apply_host_charge_approved(
-                    pool,
                     coordinator,
                     targets,
                     reservation,
@@ -392,7 +396,7 @@ async fn apply_host_charge_gateway_decision(
                     Err(_) => break,
                 }
             }
-            durably_park_host_charge_approved(pool, reservation, &approved_evidence).await
+            durably_park_host_charge_approved(pool, targets, reservation, &approved_evidence).await
         }
         GatewayPaymentStatus::Declined => resolve_host_charge_non_approved(
             pool,
@@ -488,7 +492,6 @@ pub(crate) async fn resolve_host_charge_before_submission(
 }
 
 async fn apply_host_charge_approved(
-    pool: &PgPool,
     coordinator: &dyn BillingTransactionCoordinator,
     targets: &dyn HostChargeTargetStore,
     reservation: &HostChargeReservation,
@@ -510,6 +513,43 @@ async fn apply_host_charge_approved(
     }
     let connection = transaction.connection();
     set_application_timeouts(connection).await?;
+    unknown::lock_resolution_target(connection, targets, reservation).await?;
+    let attempt = lock_expected_host_charge(connection, reservation).await?;
+    if let Some(payment) = retain_existing_host_approval(
+        connection,
+        targets,
+        reservation,
+        &attempt,
+        approved_evidence,
+    )
+    .await?
+    {
+        transaction.commit().await?;
+        return Ok(payment);
+    }
+    let observation = observe_processor_charge(
+        connection,
+        &attempt,
+        evidence,
+        ProcessorChargeProgression::Pending,
+    )
+    .await?;
+    let ObservedCharge::Owned(charge) = observation else {
+        let _ = transaction.rollback().await;
+        return Err(HostChargeApplicationError::InvalidState(
+            crate::processor_charges::FOREIGN_APPROVAL,
+        ));
+    };
+    if charge.is_externally_reversed() {
+        transaction.commit().await?;
+        return Ok(HostChargePaymentResult::new(attempt)?);
+    }
+    if charge.role == ProcessorChargeRole::Additional {
+        let _ = transaction.rollback().await;
+        return Err(HostChargeApplicationError::InvalidState(
+            "an additional approved host charge requires external reversal",
+        ));
+    }
     let effective_at: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *connection)
         .await?;
@@ -526,67 +566,6 @@ async fn apply_host_charge_approved(
             ),
         )
         .await?;
-    let attempt = lock_expected_host_charge(connection, reservation).await?;
-    if matches!(
-        attempt.status(),
-        PaymentAttemptStatus::Declined | PaymentAttemptStatus::Failed
-    ) {
-        transaction.rollback().await?;
-        return observe_terminal_host_charge_approval(coordinator, reservation, approved_evidence)
-            .await;
-    }
-    if !processor_identity_conflict_diagnostics(&attempt, evidence).is_empty() {
-        transaction.rollback().await?;
-        return observe_conflicting_host_charge_approval(
-            coordinator,
-            reservation,
-            approved_evidence,
-        )
-        .await;
-    }
-    if attempt.status() == PaymentAttemptStatus::Approved {
-        // Host target callbacks establish the repository-wide target -> attempt
-        // lock order. Once this lock proves approval already committed, a
-        // refused Paid replay is harmless: lifecycle reconciliation may have
-        // legitimately advanced the target to a reversed state.
-        let attempt =
-            crate::processor_charges::observe_applied_charge(connection, &attempt, evidence)
-                .await?;
-        transaction.commit().await?;
-        return Ok(HostChargePaymentResult::new(attempt)?);
-    }
-    let observation = observe_processor_charge(
-        connection,
-        &attempt,
-        evidence,
-        ProcessorChargeProgression::Pending,
-    )
-    .await?;
-    let ObservedCharge::Owned(charge) = observation else {
-        let _ = transaction.rollback().await;
-        return Err(HostChargeApplicationError::InvalidState(
-            crate::processor_charges::FOREIGN_APPROVAL,
-        ));
-    };
-    if charge.is_externally_reversed() {
-        transaction.rollback().await?;
-        if same_processor_transaction(&attempt, evidence) {
-            return settle_identified_host_reversal(
-                pool,
-                targets,
-                reservation,
-                attempt.state().processor_evidence(),
-            )
-            .await;
-        }
-        return Ok(HostChargePaymentResult::new(attempt)?);
-    }
-    if charge.role == ProcessorChargeRole::Additional {
-        let _ = transaction.rollback().await;
-        return Err(HostChargeApplicationError::InvalidState(
-            "an additional approved host charge requires external reversal",
-        ));
-    }
     match target_outcome {
         HostChargeTargetTransitionOutcome::Applied
         | HostChargeTargetTransitionOutcome::ExactReplay => {
@@ -659,99 +638,80 @@ async fn apply_host_charge_approved(
     }
 }
 
-async fn observe_conflicting_host_charge_approval(
-    coordinator: &dyn BillingTransactionCoordinator,
-    reservation: &HostChargeReservation,
-    approved: &ApprovedProcessorEvidence,
-) -> Result<HostChargePaymentResult, HostChargeApplicationError> {
-    let evidence = approved.evidence();
-    let identity = reservation.identity();
-    let mut transaction = coordinator
-        .begin(
-            BillingEventSubject::new(identity.billing_scope_id(), identity.subscriber_id()),
-            BILLING_LOCK_TIMEOUT,
-        )
-        .await?;
-    let connection = transaction.connection();
-    set_application_timeouts(connection).await?;
-    let attempt = lock_expected_host_charge(connection, reservation).await?;
-    let diagnostics = processor_identity_conflict_diagnostics(&attempt, evidence);
-    if diagnostics.is_empty() {
-        transaction.rollback().await?;
-        return Ok(HostChargePaymentResult::new(attempt)?);
-    }
-    if attempt.status() == PaymentAttemptStatus::Approved
-        && same_processor_transaction(&attempt, evidence)
-    {
-        transaction.commit().await?;
-        return Ok(append_host_observation_diagnostics(
-            HostChargePaymentResult::new(attempt)?,
-            &diagnostics,
-        ));
-    }
-    let progression = if attempt.status().is_resolvable() {
-        ProcessorChargeProgression::ReconciliationRequired
-    } else {
-        ProcessorChargeProgression::ExternalReversalRequired
-    };
-    let observation =
-        observe_charge_for_review(connection, &attempt, evidence, progression).await?;
-    let payment = match observation {
-        ObservedCharge::Owned(charge) => {
-            host_charge_result_after_observation(connection, identity, charge.id, approved).await?
-        }
-        ObservedCharge::OwnedByOtherAttempt => HostChargePaymentResult::new(attempt)?,
-    };
-    transaction.commit().await?;
-    Ok(append_host_observation_diagnostics(payment, &diagnostics))
-}
-
-async fn observe_terminal_host_charge_approval(
-    coordinator: &dyn BillingTransactionCoordinator,
-    reservation: &HostChargeReservation,
-    approved_evidence: &ApprovedProcessorEvidence,
-) -> Result<HostChargePaymentResult, HostChargeApplicationError> {
-    let identity = reservation.identity();
-    let mut transaction = coordinator
-        .begin(
-            BillingEventSubject::new(identity.billing_scope_id(), identity.subscriber_id()),
-            BILLING_LOCK_TIMEOUT,
-        )
-        .await?;
-    let connection = transaction.connection();
-    set_application_timeouts(connection).await?;
-    let locked = lock_expected_host_charge(connection, reservation).await?;
-    if !locked.status().is_terminal() || locked.status() == PaymentAttemptStatus::Approved {
-        let _ = transaction.rollback().await;
-        return Err(HostChargeApplicationError::InvalidState(
-            INVALID_HOST_CHARGE_STATE,
-        ));
-    }
-    let diagnostics =
-        processor_identity_conflict_diagnostics(&locked, approved_evidence.evidence());
-    let result = retain_terminal_host_approval(connection, &locked, approved_evidence).await?;
-    transaction.commit().await?;
-    Ok(append_host_observation_diagnostics(result, &diagnostics))
-}
-
-async fn retain_terminal_host_approval(
+/// Called under target and attempt locks by both approval application and compensation.
+/// Retain the new observation before checking whether the target can be released.
+async fn retain_existing_host_approval(
     connection: &mut PgConnection,
+    targets: &dyn HostChargeTargetStore,
+    reservation: &HostChargeReservation,
     attempt: &PaymentAttempt,
     approved: &ApprovedProcessorEvidence,
-) -> Result<HostChargePaymentResult, HostChargeApplicationError> {
-    let observed = crate::processor_charges::observe_compensating_charge(
-        connection,
-        attempt,
-        approved.evidence(),
-    )
-    .await?;
-    host_charge_result_after_observation(
-        connection,
-        attempt.identity(),
-        observed.owned_id()?,
-        approved,
-    )
-    .await
+) -> Result<Option<HostChargePaymentResult>, HostChargeApplicationError> {
+    let evidence = approved.evidence();
+    let diagnostics = processor_identity_conflict_diagnostics(attempt, evidence);
+    let reversal = crate::processor_charges::settle_recorded_reversal(connection, attempt).await?;
+    let closed;
+    let attempt = if reversal.is_some() {
+        closed = reload_payment_attempt(connection, attempt).await?;
+        &closed
+    } else {
+        attempt
+    };
+    let observed = match attempt.status() {
+        PaymentAttemptStatus::Failed | PaymentAttemptStatus::Declined => {
+            crate::processor_charges::observe_compensating_charge(connection, attempt, evidence)
+                .await?
+        }
+        PaymentAttemptStatus::Approved
+            if diagnostics.is_empty() || same_processor_transaction(attempt, evidence) =>
+        {
+            let applied = if diagnostics.is_empty() {
+                crate::processor_charges::observe_applied_charge(connection, attempt, evidence)
+                    .await?
+            } else {
+                attempt.clone()
+            };
+            return Ok(Some(append_host_observation_diagnostics(
+                HostChargePaymentResult::new(applied)?,
+                &diagnostics,
+            )));
+        }
+        _ if !diagnostics.is_empty() => {
+            let progression = if attempt.status().is_terminal() {
+                ProcessorChargeProgression::ExternalReversalRequired
+            } else {
+                ProcessorChargeProgression::ReconciliationRequired
+            };
+            observe_charge_for_review(connection, attempt, evidence, progression).await?
+        }
+        _ => return Ok(None),
+    };
+    let payment = match observed {
+        ObservedCharge::Owned(charge) => {
+            host_charge_result_after_observation(
+                connection,
+                attempt.identity(),
+                charge.id,
+                approved,
+            )
+            .await?
+        }
+        ObservedCharge::OwnedByOtherAttempt
+            if attempt.status().is_terminal() && diagnostics.is_empty() =>
+        {
+            return Err(HostChargeApplicationError::InvalidState(
+                crate::processor_charges::FOREIGN_APPROVAL,
+            ));
+        }
+        ObservedCharge::OwnedByOtherAttempt => HostChargePaymentResult::new(attempt.clone())?,
+    };
+    if let Some(reversal) = reversal {
+        unknown::release_attested_sale(connection, targets, reservation, &reversal).await?;
+    }
+    Ok(Some(append_host_observation_diagnostics(
+        payment,
+        &diagnostics,
+    )))
 }
 
 async fn resolve_host_charge_non_approved(

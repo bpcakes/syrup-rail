@@ -31,7 +31,9 @@ impl ApprovalObservation {
         }
         if matches!(
             phase,
-            crate::PaymentAttemptPhase::Approved | crate::PaymentAttemptPhase::ParkedApproval(_)
+            crate::PaymentAttemptPhase::Approved
+                | crate::PaymentAttemptPhase::ParkedApproval(_)
+                | crate::PaymentAttemptPhase::ExternallyReversed { .. }
         ) {
             return false;
         }
