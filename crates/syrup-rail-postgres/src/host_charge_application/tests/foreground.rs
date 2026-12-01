@@ -113,7 +113,12 @@ async fn foreground_host_charge_is_one_shot_atomic_and_replay_first() -> Result<
         let applied_conflict = park_host_charge_approved(
             &database.pool,
             &applied_reservation,
-            &applied_conflicting_evidence,
+            &GatewayPaymentOutcome::new(
+                GatewayPaymentStatus::Approved,
+                applied_conflicting_evidence,
+            )
+            .approved_evidence()
+            .unwrap(),
         )
         .await?;
         assert_eq!(applied_conflict.status(), PaymentAttemptStatus::Approved);
@@ -216,7 +221,13 @@ async fn foreground_host_charge_is_one_shot_atomic_and_replay_first() -> Result<
             &approved_outcome("host_txn_late_approval"),
         )
         .await?;
-        assert_eq!(terminal_approval.attempt(), first.attempt());
+        let with_reversal = first.attempt().clone().with_charge_disposition(
+            syrup_rail::AttemptChargeDisposition::ReversalRequired(
+                syrup_rail::ChargeReversalReview::Additional,
+            ),
+        );
+        assert!(terminal_approval.decision().has_charge_awaiting_reversal);
+        assert_eq!(terminal_approval.attempt(), &with_reversal);
         assert_eq!(
             terminal_approval.observation_diagnostics(),
             &[GatewayPaymentDiagnostic::InvalidOrConflictingTransactionIdentifier]
@@ -251,7 +262,7 @@ async fn foreground_host_charge_is_one_shot_atomic_and_replay_first() -> Result<
             &approved_outcome("host_txn_late_approval"),
         )
         .await?;
-        assert_eq!(promoted_terminal_approval.attempt(), first.attempt());
+        assert_eq!(promoted_terminal_approval.attempt(), &with_reversal);
         assert_eq!(
             promoted_terminal_approval.observation_diagnostics(),
             &[GatewayPaymentDiagnostic::InvalidOrConflictingTransactionIdentifier]
@@ -367,8 +378,8 @@ async fn foreground_host_charge_is_one_shot_atomic_and_replay_first() -> Result<
             )
         );
         let fallback_evidence = approved_outcome("host_txn_fallback_conflict")
-            .evidence()
-            .clone();
+            .approved_evidence()
+            .unwrap();
         let fallback =
             park_host_charge_approved(&database.pool, &conflicting_reservation, &fallback_evidence)
                 .await?;
@@ -385,7 +396,8 @@ async fn foreground_host_charge_is_one_shot_atomic_and_replay_first() -> Result<
         .bind("host_txn_fallback_conflict")
         .fetch_one(&database.pool)
         .await?;
-        assert_eq!(fallback_charge_state, "reconciliation_required");
+        assert_eq!(fallback_charge_state, "external_reversal_required");
+        assert!(fallback.decision().has_charge_awaiting_reversal);
         let target_status: String =
             sqlx::query_scalar("SELECT status FROM host_charge_targets WHERE id = $1")
                 .bind(conflicting_target_id)
@@ -475,7 +487,7 @@ async fn host_charge_persists_avs_allows_retry_after_decline_and_replays_cross_r
         )
         .with_host_charge_targets(Arc::new(TestTargets));
 
-        let command = |key: &str| {
+        let command = |target_id: Uuid, key: &str| {
             ChargeHostTarget::new(
                 syrup_rail::BillingScopeId::new(account.billing_scope_id),
                 syrup_rail::SubscriberId::new(subscriber_id),
@@ -486,8 +498,11 @@ async fn host_charge_persists_avs_allows_retry_after_decline_and_replays_cross_r
                 None,
             )
         };
-        let first = service.charge_host_target(command("hc-avs-1")).await?;
+        let first = service
+            .charge_host_target(command(target_id, "hc-avs-1"))
+            .await?;
         assert_eq!(first.status(), PaymentAttemptStatus::Declined);
+        assert!(!first.decision().has_charge_awaiting_reversal);
         assert_eq!(
             first.attempt().state().processor_evidence().avs_response(),
             syrup_rail::GatewayAvsResponse::parse("N")
@@ -505,12 +520,33 @@ async fn host_charge_persists_avs_allows_retry_after_decline_and_replays_cross_r
                 .with_avs_response(syrup_rail::GatewayAvsResponse::parse("Y")),
         );
         *gateway.outcome.lock().await = Some(approved_with_avs.clone());
-        let second = service.charge_host_target(command("hc-avs-2")).await?;
+        let second = service
+            .charge_host_target(command(target_id, "hc-avs-2"))
+            .await?;
         assert_eq!(second.status(), PaymentAttemptStatus::Approved);
         assert_eq!(
             second.attempt().state().processor_evidence().avs_response(),
             syrup_rail::GatewayAvsResponse::parse("Y")
         );
+
+        let disputed_target = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO host_charge_targets VALUES ($1, $2, $3, 'pending', 1500, 'USD', NULL)",
+        )
+        .bind(disputed_target)
+        .bind(account.billing_scope_id)
+        .bind(subscriber_id)
+        .execute(&database.pool)
+        .await?;
+        *gateway.outcome.lock().await = Some(GatewayPaymentOutcome::new(
+            GatewayPaymentStatus::Declined,
+            approved_outcome("disputed-sale").evidence().clone(),
+        ));
+        let disputed = service
+            .charge_host_target(command(disputed_target, "disputed-sale"))
+            .await?;
+        assert_eq!(disputed.status(), PaymentAttemptStatus::Declined);
+        assert!(disputed.decision().has_charge_awaiting_reversal);
 
         // Reconciling a 0.6.0-style parked host charge (without AVS) with the
         // same approval carrying AVS replays the charge cleanly and stores AVS.
@@ -560,7 +596,7 @@ async fn host_charge_persists_avs_allows_retry_after_decline_and_replays_cross_r
         let parked = park_host_charge_approved(
             &database.pool,
             &replay_reservation,
-            parked_without_avs.evidence(),
+            &parked_without_avs.approved_evidence().unwrap(),
         )
         .await?;
         assert_eq!(parked.status(), PaymentAttemptStatus::ReviewRequired);

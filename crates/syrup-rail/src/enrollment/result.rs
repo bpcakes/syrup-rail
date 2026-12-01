@@ -4,9 +4,9 @@ use thiserror::Error;
 
 use crate::gateway::normalize_gateway_payment_diagnostics;
 use crate::{
-    ApprovalPark, ApprovedProcessorEvidence, GatewayPaymentDiagnostic, PaymentAttempt,
-    PaymentAttemptKind, PaymentAttemptPhase, PaymentAttemptStatus, PaymentResolutionCode,
-    ProcessorEvidence, Subscription,
+    ApprovalObservation, ApprovalPark, ApprovedProcessorEvidence, GatewayPaymentDiagnostic,
+    PaymentAttempt, PaymentAttemptKind, PaymentAttemptPhase, PaymentAttemptStatus, PaymentDecision,
+    PaymentResolutionCode, ProcessorEvidence, Subscription,
 };
 
 /// Exhaustive product- and host-facing decision for a
@@ -17,9 +17,9 @@ use crate::{
 /// submitted-pending, or non-parked `ReviewRequired` rows), parked approvals
 /// awaiting external reversal, and terminal failures.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SubscriptionPaymentDecision<'a> {
-    /// The payment was approved and applied atomically to the returned
-    /// subscription state.
+pub enum SubscriptionPaymentOutcome<'a> {
+    /// The payment was applied. A replay returns the current subscription.
+    /// Use the entitlement projection to authorize current access.
     Applied(&'a Subscription),
     /// The attempt remains a token-free prepared reservation (`Pending` without
     /// `submitted_at`) and has not crossed the provider boundary.
@@ -35,9 +35,11 @@ pub enum SubscriptionPaymentDecision<'a> {
     ParkedApproval(ApprovalPark),
     /// The attempt was deterministically stopped before provider submission.
     StoppedBeforeSubmission {
-        /// Canonical pre-submission stop code.
+        /// Reason recorded by the ledger.
         code: PaymentResolutionCode,
     },
+    /// A local enrollment reservation expired. Processor evidence may already be present.
+    ReservationExpired,
     /// The processor deterministically declined the payment.
     Declined,
     /// A previously observed charge was attested or reconciled as externally
@@ -47,7 +49,10 @@ pub enum SubscriptionPaymentDecision<'a> {
         code: PaymentResolutionCode,
     },
     /// The attempt failed terminally without applying subscription state.
-    Failed,
+    Failed {
+        /// Whether the attempt ledger recorded admission to submission.
+        submission_recorded: bool,
+    },
 }
 
 /// Durable result of applying one subscription provider outcome.
@@ -70,8 +75,7 @@ pub struct SubscriptionEnrollmentPaymentResult {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum SubscriptionEnrollmentPaymentResultState {
     Applied(Subscription),
-    NotApplied,
-    ConfirmationPending(ApprovedProcessorEvidence),
+    NotApplied(Option<ApprovalObservation>),
 }
 
 impl PartialEq for SubscriptionEnrollmentPaymentResult {
@@ -136,13 +140,22 @@ impl SubscriptionEnrollmentPaymentResult {
     pub fn not_applied(
         attempt: PaymentAttempt,
     ) -> Result<Self, SubscriptionEnrollmentPaymentResultBuildError> {
+        Self::not_applied_with_observation(attempt, None)
+    }
+
+    /// Retains a late approved observation alongside the canonical unapplied
+    /// outcome. The evidence accessors expose this observation on this call.
+    pub fn not_applied_with_observation(
+        attempt: PaymentAttempt,
+        observed_approval: Option<ApprovalObservation>,
+    ) -> Result<Self, SubscriptionEnrollmentPaymentResultBuildError> {
         require_subscription_attempt(&attempt)?;
         if attempt.status() == PaymentAttemptStatus::Approved {
             return Err(SubscriptionEnrollmentPaymentResultBuildError::NotAppliedAttemptApproved);
         }
         Ok(Self {
             attempt,
-            state: SubscriptionEnrollmentPaymentResultState::NotApplied,
+            state: SubscriptionEnrollmentPaymentResultState::NotApplied(observed_approval),
             observation_diagnostics: Vec::new(),
         })
     }
@@ -163,7 +176,9 @@ impl SubscriptionEnrollmentPaymentResult {
         }
         Ok(Self {
             attempt,
-            state: SubscriptionEnrollmentPaymentResultState::ConfirmationPending(evidence),
+            state: SubscriptionEnrollmentPaymentResultState::NotApplied(Some(
+                ApprovalObservation::AwaitingConfirmation(evidence),
+            )),
             observation_diagnostics: Vec::new(),
         })
     }
@@ -216,66 +231,82 @@ impl SubscriptionEnrollmentPaymentResult {
     pub const fn subscription(&self) -> Option<&Subscription> {
         match &self.state {
             SubscriptionEnrollmentPaymentResultState::Applied(subscription) => Some(subscription),
-            SubscriptionEnrollmentPaymentResultState::NotApplied
-            | SubscriptionEnrollmentPaymentResultState::ConfirmationPending(_) => None,
+            SubscriptionEnrollmentPaymentResultState::NotApplied(_) => None,
         }
     }
 
     /// Returns the effective attempt status for this result, reporting
-    /// [`PaymentAttemptStatus::Unknown`] when unattached approved evidence is
-    /// still awaiting confirmation.
+    /// [`PaymentAttemptStatus::Unknown`] when the call carries an approval
+    /// outside the attempt row. Use [`Self::decision`] for the product outcome.
     pub const fn status(&self) -> PaymentAttemptStatus {
-        match &self.state {
-            SubscriptionEnrollmentPaymentResultState::ConfirmationPending(_) => {
-                PaymentAttemptStatus::Unknown
-            }
-            SubscriptionEnrollmentPaymentResultState::Applied(_)
-            | SubscriptionEnrollmentPaymentResultState::NotApplied => self.attempt.status(),
+        if self.observed_approval().is_some() {
+            PaymentAttemptStatus::Unknown
+        } else {
+            self.attempt.status()
         }
     }
 
-    /// Returns the processor evidence associated with this result, preferring
-    /// unattached approved evidence when confirmation is pending.
+    /// Returns the foreground approved observation when present, otherwise the
+    /// evidence on the durable attempt row.
     pub fn processor_evidence(&self) -> &ProcessorEvidence {
+        self.observed_approval()
+            .map(ApprovalObservation::evidence)
+            .unwrap_or_else(|| self.attempt.state().processor_evidence())
+    }
+
+    const fn observed_approval(&self) -> Option<&ApprovalObservation> {
         match &self.state {
-            SubscriptionEnrollmentPaymentResultState::ConfirmationPending(evidence) => {
-                evidence.evidence()
+            SubscriptionEnrollmentPaymentResultState::NotApplied(observation) => {
+                observation.as_ref()
             }
-            SubscriptionEnrollmentPaymentResultState::Applied(_)
-            | SubscriptionEnrollmentPaymentResultState::NotApplied => {
-                self.attempt.state().processor_evidence()
-            }
+            SubscriptionEnrollmentPaymentResultState::Applied(_) => None,
         }
     }
 
     /// Returns the exhaustive payment decision for this result.
-    pub const fn decision(&self) -> SubscriptionPaymentDecision<'_> {
+    pub const fn decision(&self) -> PaymentDecision<SubscriptionPaymentOutcome<'_>> {
+        PaymentDecision::from_observation(self.outcome(), &self.attempt, self.observed_approval())
+    }
+
+    const fn outcome(&self) -> SubscriptionPaymentOutcome<'_> {
         match &self.state {
             SubscriptionEnrollmentPaymentResultState::Applied(subscription) => {
-                SubscriptionPaymentDecision::Applied(subscription)
+                SubscriptionPaymentOutcome::Applied(subscription)
             }
-            SubscriptionEnrollmentPaymentResultState::ConfirmationPending(_) => {
-                SubscriptionPaymentDecision::ConfirmationPending
+            SubscriptionEnrollmentPaymentResultState::NotApplied(observation)
+                if ApprovalObservation::requires_confirmation(
+                    observation.as_ref(),
+                    self.attempt.phase(),
+                ) =>
+            {
+                SubscriptionPaymentOutcome::ConfirmationPending
             }
-            SubscriptionEnrollmentPaymentResultState::NotApplied => match self.attempt.phase() {
-                PaymentAttemptPhase::Prepared => SubscriptionPaymentDecision::Prepared,
+            SubscriptionEnrollmentPaymentResultState::NotApplied(_) => match self.attempt.phase() {
+                PaymentAttemptPhase::Prepared => SubscriptionPaymentOutcome::Prepared,
                 PaymentAttemptPhase::SubmittedPending
                 | PaymentAttemptPhase::OutcomeUnknown
                 | PaymentAttemptPhase::UnsubmittedReview
                 | PaymentAttemptPhase::SubmittedReviewRequired => {
-                    SubscriptionPaymentDecision::ConfirmationPending
+                    SubscriptionPaymentOutcome::ConfirmationPending
                 }
                 PaymentAttemptPhase::ParkedApproval(park) => {
-                    SubscriptionPaymentDecision::ParkedApproval(park)
+                    SubscriptionPaymentOutcome::ParkedApproval(park)
                 }
                 PaymentAttemptPhase::StoppedBeforeSubmission { code } => {
-                    SubscriptionPaymentDecision::StoppedBeforeSubmission { code }
+                    SubscriptionPaymentOutcome::StoppedBeforeSubmission { code }
                 }
-                PaymentAttemptPhase::Declined => SubscriptionPaymentDecision::Declined,
+                PaymentAttemptPhase::ReservationExpired => {
+                    SubscriptionPaymentOutcome::ReservationExpired
+                }
+                PaymentAttemptPhase::Declined => SubscriptionPaymentOutcome::Declined,
                 PaymentAttemptPhase::ExternallyReversed { code } => {
-                    SubscriptionPaymentDecision::ExternallyReversed { code }
+                    SubscriptionPaymentOutcome::ExternallyReversed { code }
                 }
-                PaymentAttemptPhase::Failed => SubscriptionPaymentDecision::Failed,
+                PaymentAttemptPhase::Failed {
+                    submission_recorded,
+                } => SubscriptionPaymentOutcome::Failed {
+                    submission_recorded,
+                },
                 PaymentAttemptPhase::Approved => {
                     panic!("not-applied payment results cannot wrap an approved attempt")
                 }
@@ -291,18 +322,15 @@ impl SubscriptionEnrollmentPaymentResult {
     /// approvals awaiting external reversal return `false`.
     pub const fn is_confirmation_pending(&self) -> bool {
         matches!(
-            self.decision(),
-            SubscriptionPaymentDecision::ConfirmationPending
+            self.outcome(),
+            SubscriptionPaymentOutcome::ConfirmationPending
         )
     }
 
     /// Returns whether this result carries approved processor evidence that
     /// could not yet be attached to the locked attempt row in this call.
     pub const fn has_unattached_approved_evidence(&self) -> bool {
-        matches!(
-            &self.state,
-            SubscriptionEnrollmentPaymentResultState::ConfirmationPending(_)
-        )
+        self.observed_approval().is_some()
     }
 
     /// Consumes the result into its original durable parts.
@@ -338,10 +366,11 @@ impl SubscriptionEnrollmentPaymentResult {
             SubscriptionEnrollmentPaymentResultState::Applied(subscription) => {
                 (self.attempt, Some(subscription), None)
             }
-            SubscriptionEnrollmentPaymentResultState::NotApplied => (self.attempt, None, None),
-            SubscriptionEnrollmentPaymentResultState::ConfirmationPending(evidence) => {
-                (self.attempt, None, Some(evidence.into_evidence()))
-            }
+            SubscriptionEnrollmentPaymentResultState::NotApplied(observation) => (
+                self.attempt,
+                None,
+                observation.map(ApprovalObservation::into_evidence),
+            ),
         };
         (attempt, subscription, pending_evidence, diagnostics)
     }

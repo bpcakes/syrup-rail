@@ -12,7 +12,7 @@ use syrup_rail::{
     Money, OperatorReviewPageLimit, PaymentAttempt, PaymentAttemptId, PaymentAttemptKind,
     PaymentAttemptStatus, PaymentResolutionCode, PlanKey, ProcessorCharge, ProcessorChargeId,
     ProcessorChargeProgression, ProcessorChargeReviewCursor, ProcessorChargeReviewItem,
-    ProcessorChargeReviewPage, ProcessorChargeRole, ProcessorEvidence, SubscriberId,
+    ProcessorChargeReviewPage, ProcessorEvidence, SubscriberId,
     review_required_attempt_can_be_manually_failed, review_required_manual_failure_evidence,
 };
 use thiserror::Error;

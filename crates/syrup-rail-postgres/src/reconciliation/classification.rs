@@ -70,7 +70,7 @@ pub(super) async fn lock_attempt_for_classification(
             ) AS transaction_id
         FROM billing_payment_attempts
         WHERE id = $1
-        FOR UPDATE SKIP LOCKED
+        FOR NO KEY UPDATE SKIP LOCKED
         "#,
     )
     .bind(locator.id)
@@ -106,51 +106,13 @@ pub(super) async fn lock_pending_charge_for_classification(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     charge_id: Uuid,
     attempt_id: Uuid,
-) -> Result<Option<(ChargeRole, Option<String>, ChargeIdentityMatch, bool)>, sqlx::Error> {
+) -> Result<Option<(ProcessorChargeRole, Option<String>, bool)>, sqlx::Error> {
     let row = sqlx::query(
         r#"
         SELECT charges.charge_role,
             billing_canonical_gateway_transaction_id(
                 charges.gateway_transaction_id
             ) AS transaction_id,
-            CASE
-                WHEN billing_canonical_gateway_transaction_id(
-                    attempts.gateway_transaction_id
-                ) IS NOT NULL
-                    AND billing_canonical_gateway_transaction_id(
-                        charges.gateway_transaction_id
-                    ) IS NOT NULL
-                THEN billing_canonical_gateway_transaction_id(
-                    attempts.gateway_transaction_id
-                ) = billing_canonical_gateway_transaction_id(
-                    charges.gateway_transaction_id
-                )
-                WHEN billing_canonical_gateway_transaction_id(
-                    attempts.gateway_transaction_id
-                ) IS NULL
-                    AND billing_canonical_gateway_transaction_id(
-                        charges.gateway_transaction_id
-                    ) IS NULL
-                THEN attempts.gateway_order_id = charges.gateway_order_id
-                    AND attempts.gateway_payment_method_reference
-                        IS NOT DISTINCT FROM charges.gateway_payment_method_reference
-                    AND attempts.gateway_response
-                        IS NOT DISTINCT FROM charges.gateway_response
-                    AND attempts.gateway_response_code
-                        IS NOT DISTINCT FROM charges.gateway_response_code
-                    AND attempts.gateway_response_text
-                        IS NOT DISTINCT FROM charges.gateway_response_text
-                    AND attempts.gateway_condition
-                        IS NOT DISTINCT FROM charges.gateway_condition
-                    AND attempts.payment_type IS NOT DISTINCT FROM charges.payment_type
-                    AND attempts.card_brand IS NOT DISTINCT FROM charges.card_brand
-                    AND attempts.card_last4 IS NOT DISTINCT FROM charges.card_last4
-                    AND attempts.card_exp_month
-                        IS NOT DISTINCT FROM charges.card_exp_month
-                    AND attempts.card_exp_year
-                        IS NOT DISTINCT FROM charges.card_exp_year
-                ELSE false
-            END AS same_charge,
             charges.attempt_id = attempts.id
                 AND charges.billing_scope_id = attempts.billing_scope_id
                 AND charges.gateway_account_id = attempts.gateway_account_id
@@ -174,19 +136,11 @@ pub(super) async fn lock_pending_charge_for_classification(
     .fetch_optional(&mut **transaction)
     .await?;
     row.map(|row| {
-        let role = match row.try_get::<String, _>("charge_role")?.as_str() {
-            "primary" => ChargeRole::Primary,
-            "additional" => ChargeRole::Additional,
-            _ => return Err(invalid_reconciliation_state()),
-        };
+        let role = crate::processor_charge_persistence::parse_role(row.try_get("charge_role")?)
+            .map_err(|_| invalid_reconciliation_state())?;
         Ok((
             role,
             row.try_get("transaction_id")?,
-            if row.try_get("same_charge")? {
-                ChargeIdentityMatch::Same
-            } else {
-                ChargeIdentityMatch::Different
-            },
             row.try_get("dimensions_match")?,
         ))
     })
@@ -197,19 +151,18 @@ pub(super) async fn classify_pending_charge(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     attempt: &LockedAttempt,
     charge_id: Uuid,
-    role: ChargeRole,
+    role: ProcessorChargeRole,
     transaction_id: Option<&str>,
-    identity_match: ChargeIdentityMatch,
-) -> Result<(ChargeProgression, Option<String>), sqlx::Error> {
+) -> Result<(ProcessorChargeProgression, Option<ProcessorChargeStateCode>), sqlx::Error> {
     let Some(transaction_id) = transaction_id else {
         return Ok((
-            ChargeProgression::ReconciliationRequired,
-            Some("processor_charge_transaction_identity_required".to_owned()),
+            ProcessorChargeProgression::ReconciliationRequired,
+            Some(ProcessorChargeStateCode::TransactionIdentityRequired),
         ));
     };
     let attestation = sqlx::query_as::<_, (Uuid, String)>(
         r#"
-        SELECT processor_charge_id, final_resolution_code
+        SELECT processor_charge_id, prior_resolution_code
         FROM billing_external_reversal_attestations
         WHERE attempt_id = $1 AND gateway_transaction_id = $2
         FOR UPDATE
@@ -219,67 +172,54 @@ pub(super) async fn classify_pending_charge(
     .bind(transaction_id)
     .fetch_optional(&mut **transaction)
     .await?;
-    if let Some((attested_charge_id, final_resolution_code)) = attestation {
+    if let Some((attested_charge_id, prior_resolution_code)) = attestation {
         if attested_charge_id != charge_id {
             return Err(invalid_reconciliation_state());
         }
-        let final_resolution_code = PaymentResolutionCode::try_from(final_resolution_code.as_str())
-            .map_err(|_| invalid_reconciliation_state())?;
-        return Ok((
-            ChargeProgression::ExternallyReversed,
-            Some(final_resolution_code.as_str().to_owned()),
-        ));
+        let prior =
+            crate::processor_charge_persistence::parse_charge_state_code(&prior_resolution_code)
+                .map_err(|_| invalid_reconciliation_state())?;
+        return Ok((ProcessorChargeProgression::ExternallyReversed, Some(prior)));
     }
 
-    let terminal_external_reversal = attempt.status == PaymentAttemptStatus::Failed
-        && attempt.resolution_code.is_some_and(|code| {
-            code.category() == syrup_rail::PaymentResolutionCategory::ExternallyReversed
-        });
-    let initial_grant_conflict = attempt.locator.kind == PaymentAttemptKind::SubscriptionInitial
-        && attempt.resolution_code
-            == Some(PaymentResolutionCode::SubscriptionInitialCurrentGrantConflict);
     if attempt.amount_cents > 0
-        && (role == ChargeRole::Additional
-            || terminal_external_reversal
-            || initial_grant_conflict
-            || (attempt.transaction_id.is_some()
-                && identity_match == ChargeIdentityMatch::Different))
+        && (role == ProcessorChargeRole::Additional
+            || crate::processor_charges::primary_sale_requires_reversal(
+                attempt.status,
+                attempt.resolution_code,
+                attempt.transaction_id.as_deref(),
+                transaction_id,
+            ))
     {
         return Ok((
-            ChargeProgression::ExternalReversalRequired,
-            Some(
-                if role == ChargeRole::Additional {
-                    "additional_approved_charge_identified"
-                } else {
-                    "processor_charge_external_reversal_required"
-                }
-                .to_owned(),
-            ),
+            ProcessorChargeProgression::ExternalReversalRequired,
+            Some(if role == ProcessorChargeRole::Additional {
+                ProcessorChargeStateCode::AdditionalApprovedChargeIdentified
+            } else {
+                ProcessorChargeStateCode::ExternalReversalRequired
+            }),
         ));
     }
-    if identity_match == ChargeIdentityMatch::Same
+    if attempt.transaction_id.as_deref() == Some(transaction_id)
         && attempt.status == PaymentAttemptStatus::Approved
     {
-        return Ok((ChargeProgression::Applied, None));
+        return Ok((ProcessorChargeProgression::Applied, None));
     }
     Ok((
-        ChargeProgression::ReconciliationRequired,
-        Some(
-            if role == ChargeRole::Additional {
-                "zero_amount_additional_approved_charge"
-            } else {
-                "approved_charge_waiting_for_application"
-            }
-            .to_owned(),
-        ),
+        ProcessorChargeProgression::ReconciliationRequired,
+        Some(if role == ProcessorChargeRole::Additional {
+            ProcessorChargeStateCode::ZeroAmountAdditionalApprovedCharge
+        } else {
+            ProcessorChargeStateCode::ApprovedChargeWaitingForApplication
+        }),
     ))
 }
 
 pub(super) async fn transition_pending_charge(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     charge_id: Uuid,
-    progression: ChargeProgression,
-    state_code: Option<&str>,
+    progression: ProcessorChargeProgression,
+    state_code: Option<ProcessorChargeStateCode>,
 ) -> Result<(), sqlx::Error> {
     let result = sqlx::query(
         r#"
@@ -323,7 +263,7 @@ pub(super) async fn transition_pending_charge(
     )
     .bind(charge_id)
     .bind(progression.as_str())
-    .bind(state_code)
+    .bind(state_code.map(ProcessorChargeStateCode::as_str))
     .execute(&mut **transaction)
     .await?;
     if result.rows_affected() != 1 {

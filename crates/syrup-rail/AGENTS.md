@@ -23,7 +23,7 @@ command/outcome types for application-independent subscription billing.
   optimistic/durable snapshots; `src/attempt.rs` remains the attempt lifecycle
   and target facade.
 - `src/enrollment/result.rs` owns `SubscriptionEnrollmentPaymentResult` and
-  `SubscriptionPaymentDecision`, re-exported from `src/enrollment.rs`.
+  `SubscriptionPaymentOutcome`, re-exported from `src/enrollment.rs`.
 - `src/subscription/{grant,discount,access}.rs` own their separate entitlement
   sources and policies; `src/subscription.rs` retains subscription lifecycle
   and cancellation facts while re-exporting the established public paths.

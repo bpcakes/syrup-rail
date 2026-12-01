@@ -124,35 +124,67 @@ pub async fn lock_payment_attempt_by_idempotency_in_transaction(
     subscriber_id: SubscriberId,
     idempotency_key: &IdempotencyKey,
 ) -> Result<Option<PaymentAttempt>, PaymentAttemptStoreError> {
-    let query = format!(
-        "{PAYMENT_ATTEMPT_SELECT} \
-         WHERE billing_scope_id = $1 AND subscriber_id = $2 AND idempotency_key = $3 \
-         FOR UPDATE"
-    );
-    // Only crate-owned SQL fragments are interpolated; values remain bound below.
-    let row = sqlx::query(sqlx::AssertSqlSafe(query))
-        .bind(billing_scope_id.as_uuid())
-        .bind(subscriber_id.as_uuid())
-        .bind(idempotency_key.expose())
-        .fetch_optional(&mut **transaction)
-        .await?;
-    row.as_ref().map(payment_attempt_from_row).transpose()
+    require_statement_snapshots(transaction).await?;
+    let id = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM billing_payment_attempts
+         WHERE billing_scope_id = $1 AND subscriber_id = $2 AND idempotency_key = $3 FOR UPDATE",
+    )
+    .bind(billing_scope_id.as_uuid())
+    .bind(subscriber_id.as_uuid())
+    .bind(idempotency_key.expose())
+    .fetch_optional(&mut **transaction)
+    .await?;
+    match id {
+        Some(id) => {
+            find_payment_attempt_by_id_on_connection(
+                transaction,
+                billing_scope_id,
+                PaymentAttemptId::new(id),
+            )
+            .await
+        }
+        None => Ok(None),
+    }
 }
 
+/// Operator and admission decisions fence child charge inserts before examining both ledgers.
 pub(crate) async fn lock_payment_attempt_by_id_on_connection(
     connection: &mut PgConnection,
     billing_scope_id: BillingScopeId,
     attempt_id: PaymentAttemptId,
 ) -> Result<Option<PaymentAttempt>, PaymentAttemptStoreError> {
-    let query =
-        format!("{PAYMENT_ATTEMPT_SELECT} WHERE billing_scope_id = $1 AND id = $2 FOR UPDATE");
-    // Only crate-owned SQL fragments are interpolated; values remain bound below.
-    let row = sqlx::query(sqlx::AssertSqlSafe(query))
+    let query = "SELECT id FROM billing_payment_attempts WHERE billing_scope_id = $1 AND id = $2 FOR UPDATE";
+    lock_and_read_attempt(connection, billing_scope_id, attempt_id, query).await
+}
+
+/// Outcome writers exclude other attempt writers while allowing a charge's foreign-key check.
+pub(crate) async fn lock_payment_attempt_for_outcome(
+    connection: &mut PgConnection,
+    billing_scope_id: BillingScopeId,
+    attempt_id: PaymentAttemptId,
+) -> Result<Option<PaymentAttempt>, PaymentAttemptStoreError> {
+    let query = "SELECT id FROM billing_payment_attempts WHERE billing_scope_id = $1 AND id = $2 FOR NO KEY UPDATE";
+    lock_and_read_attempt(connection, billing_scope_id, attempt_id, query).await
+}
+
+async fn lock_and_read_attempt(
+    connection: &mut PgConnection,
+    billing_scope_id: BillingScopeId,
+    attempt_id: PaymentAttemptId,
+    lock_query: &'static str,
+) -> Result<Option<PaymentAttempt>, PaymentAttemptStoreError> {
+    require_statement_snapshots(connection).await?;
+    // A lock wait can advance the attempt past the statement's charge snapshot.
+    // Read both ledgers in a fresh statement after acquiring the row lock.
+    let locked = sqlx::query_scalar::<_, Uuid>(lock_query)
         .bind(billing_scope_id.as_uuid())
         .bind(attempt_id.as_uuid())
         .fetch_optional(&mut *connection)
         .await?;
-    row.as_ref().map(payment_attempt_from_row).transpose()
+    if locked.is_none() {
+        return Ok(None);
+    }
+    find_payment_attempt_by_id_on_connection(connection, billing_scope_id, attempt_id).await
 }
 
 pub(crate) async fn find_payment_attempt_by_id_on_connection(
@@ -168,6 +200,21 @@ pub(crate) async fn find_payment_attempt_by_id_on_connection(
         .fetch_optional(&mut *connection)
         .await?;
     row.as_ref().map(payment_attempt_from_row).transpose()
+}
+
+/// Reads the final attempt and owned charge disposition after a ledger mutation.
+pub(crate) async fn reload_payment_attempt(
+    connection: &mut PgConnection,
+    attempt: &PaymentAttempt,
+) -> Result<PaymentAttempt, PaymentAttemptStoreError> {
+    let identity = attempt.identity();
+    find_payment_attempt_by_id_on_connection(
+        connection,
+        identity.billing_scope_id(),
+        identity.attempt_id(),
+    )
+    .await?
+    .ok_or_else(invalid_state)
 }
 
 fn billing_contact_snapshot_from_row(
@@ -243,7 +290,13 @@ pub(crate) fn payment_attempt_from_row(
             row.try_get("updated_at")?,
         ),
     );
-    PaymentAttempt::new(identity, request, state).map_err(|_| invalid_state())
+    let charge = row.try_get::<Option<Vec<Option<String>>>, _>("charge_disposition")?;
+    let disposition =
+        crate::processor_charge_persistence::attempt_charge_disposition(charge.as_deref())
+            .map_err(|_| invalid_state())?;
+    PaymentAttempt::new(identity, request, state)
+        .map(|attempt| attempt.with_charge_disposition(disposition))
+        .map_err(|_| invalid_state())
 }
 
 fn payment_attempt_target_from_row(

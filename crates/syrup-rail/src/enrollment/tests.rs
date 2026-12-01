@@ -1,3 +1,5 @@
+mod decision;
+
 use chrono::{DateTime, TimeZone, Utc};
 use uuid::Uuid;
 
@@ -72,7 +74,7 @@ fn result_test_attempt_with_target(
             PaymentAttemptLifecycle::default(),
             PaymentAttemptTimestamps::new(
                 None,
-                (status == PaymentAttemptStatus::Approved).then(|| result_test_instant(2)),
+                status.is_terminal().then(|| result_test_instant(2)),
                 None,
                 result_test_instant(0),
                 result_test_instant(2),
@@ -317,175 +319,9 @@ fn payment_result_constructors_reject_crossed_state_invariants() {
     assert!(confirmation_pending.is_confirmation_pending());
     assert!(confirmation_pending.has_unattached_approved_evidence());
     assert_eq!(
-        confirmation_pending.decision(),
-        SubscriptionPaymentDecision::ConfirmationPending
+        confirmation_pending.decision().outcome,
+        SubscriptionPaymentOutcome::ConfirmationPending
     );
-}
-
-#[test]
-fn payment_decisions_distinguish_confirmation_pending_parked_and_terminal_outcomes() {
-    let build_attempt =
-        |target: PaymentAttemptTarget,
-         status: PaymentAttemptStatus,
-         submitted_at: Option<DateTime<Utc>>,
-         resolution_code: Option<crate::PaymentResolutionCode>| {
-            let cents =
-                if target.kind() == crate::PaymentAttemptKind::SubscriptionPaymentMethodUpdate {
-                    0
-                } else {
-                    1_000
-                };
-            PaymentAttempt::new(
-                PaymentAttemptIdentity::new(
-                    PaymentAttemptId::new(Uuid::from_u128(1)),
-                    BillingScopeId::new(Uuid::from_u128(2)),
-                    SubscriberId::new(Uuid::from_u128(3)),
-                    GatewayAccountId::new(Uuid::from_u128(4)),
-                    GatewayConfigurationId::new(Uuid::from_u128(5)),
-                    GatewayAccountMode::Live,
-                ),
-                PaymentAttemptRequest::new(
-                    target,
-                    IdempotencyKey::new("decision-idempotency").unwrap(),
-                    PaymentAttemptFingerprint::new("decision-fingerprint").unwrap(),
-                    Money::new(cents, CurrencyCode::new("USD").unwrap()).unwrap(),
-                    GatewayOrderId::from_correlation("decision-order").unwrap(),
-                    BillingContactSnapshot::new(None, None),
-                ),
-                PaymentAttemptState::new(
-                    status,
-                    resolution_code,
-                    if status == PaymentAttemptStatus::Approved {
-                        approved_result_evidence("decision-approved")
-                    } else {
-                        ProcessorEvidence::default()
-                    },
-                    PaymentAttemptLifecycle::default(),
-                    PaymentAttemptTimestamps::new(
-                        submitted_at,
-                        status.is_terminal().then(|| result_test_instant(3)),
-                        (status == PaymentAttemptStatus::ReviewRequired)
-                            .then(|| result_test_instant(2)),
-                        result_test_instant(0),
-                        result_test_instant(3),
-                    ),
-                ),
-            )
-            .unwrap()
-        };
-
-    let renewal_target = || {
-        let period = BillingPeriod::new(result_test_instant(0), result_test_instant(10)).unwrap();
-        let payment_method_id = PaymentMethodId::new(Uuid::from_u128(7));
-        PaymentAttemptTarget::SubscriptionRenewal {
-            plan_key: plan("result-plan"),
-            payment_method_id,
-            period,
-            expected_state: SubscriptionPaymentStateSnapshot::new(
-                SubscriptionId::new(Uuid::from_u128(6)),
-                payment_method_id,
-                GatewayTransactionId::new("original-transaction").unwrap(),
-                SubscriptionStatus::Active,
-            )
-            .unwrap(),
-        }
-    };
-    let host_target = || PaymentAttemptTarget::HostCharge {
-        target_id: HostChargeTargetId::new(Uuid::from_u128(8)),
-    };
-
-    for (status, submitted_at) in [
-        (PaymentAttemptStatus::Pending, Some(result_test_instant(1))),
-        (PaymentAttemptStatus::Unknown, Some(result_test_instant(1))),
-        (PaymentAttemptStatus::ReviewRequired, None),
-        (
-            PaymentAttemptStatus::ReviewRequired,
-            Some(result_test_instant(1)),
-        ),
-    ] {
-        let sub_result = SubscriptionEnrollmentPaymentResult::not_applied(build_attempt(
-            renewal_target(),
-            status,
-            submitted_at,
-            None,
-        ))
-        .unwrap();
-        assert_eq!(
-            sub_result.decision(),
-            SubscriptionPaymentDecision::ConfirmationPending
-        );
-        assert!(sub_result.is_confirmation_pending());
-        assert!(!sub_result.has_unattached_approved_evidence());
-
-        let host_result =
-            HostChargePaymentResult::new(build_attempt(host_target(), status, submitted_at, None))
-                .unwrap();
-        assert_eq!(
-            host_result.decision(),
-            crate::HostChargePaymentDecision::ConfirmationPending
-        );
-        assert!(host_result.is_confirmation_pending());
-        assert!(!host_result.has_unattached_approved_evidence());
-    }
-
-    for code in [
-        crate::PaymentResolutionCode::SubscriptionApprovedPaymentMethodUpdateSubscriptionIneligible,
-        crate::PaymentResolutionCode::SubscriptionApprovedPaymentMethodUpdateStaleState,
-        crate::PaymentResolutionCode::SubscriptionApprovedPaymentMethodUpdateInactiveReplacementMethod,
-    ] {
-        let method = PaymentMethodId::new(Uuid::from_u128(7));
-        let target = PaymentAttemptTarget::SubscriptionPaymentMethodUpdate {
-            plan_key: plan("result-plan"),
-            payment_method_id: method,
-            expected_state: crate::PaymentMethodUpdateSnapshot::new(
-                SubscriptionId::new(Uuid::from_u128(6)), method,
-                GatewayTransactionId::new("original-transaction").unwrap(),
-            ),
-        };
-        let result = SubscriptionEnrollmentPaymentResult::not_applied(build_attempt(
-            target, PaymentAttemptStatus::ReviewRequired, Some(result_test_instant(1)), Some(code),
-        )).unwrap();
-        assert_eq!(result.decision(), SubscriptionPaymentDecision::ConfirmationPending);
-        assert!(result.is_confirmation_pending());
-    }
-
-    let parked_sub = SubscriptionEnrollmentPaymentResult::not_applied(build_attempt(
-        renewal_target(),
-        PaymentAttemptStatus::ReviewRequired,
-        Some(result_test_instant(1)),
-        Some(crate::PaymentResolutionCode::SubscriptionApprovedPeriodExpired),
-    ))
-    .unwrap();
-    assert_eq!(
-        parked_sub.decision(),
-        SubscriptionPaymentDecision::ParkedApproval(crate::ApprovalPark::ExpiredPeriod)
-    );
-    assert!(!parked_sub.is_confirmation_pending());
-
-    let parked_host = HostChargePaymentResult::new(build_attempt(
-        host_target(),
-        PaymentAttemptStatus::ReviewRequired,
-        Some(result_test_instant(1)),
-        Some(crate::PaymentResolutionCode::HostChargeApprovedStaleState),
-    ))
-    .unwrap();
-    assert_eq!(
-        parked_host.decision(),
-        crate::HostChargePaymentDecision::ParkedApproval(crate::ApprovalPark::StateConflict(
-            crate::PaymentResolutionCode::HostChargeApprovedStaleState
-        ))
-    );
-    assert!(!parked_host.is_confirmation_pending());
-
-    let paid_host = HostChargePaymentResult::new(build_attempt(
-        host_target(),
-        PaymentAttemptStatus::Approved,
-        Some(result_test_instant(1)),
-        None,
-    ))
-    .unwrap();
-    assert_eq!(paid_host.decision(), crate::HostChargePaymentDecision::Paid);
-    assert!(!paid_host.is_confirmation_pending());
 }
 
 fn plan(value: &str) -> PlanKey {

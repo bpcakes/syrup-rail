@@ -3,7 +3,7 @@ use super::*;
 pub(super) async fn apply_approved_outcome(
     coordinator: &dyn BillingTransactionCoordinator,
     reservation: &SubscriptionEnrollmentReservation,
-    evidence: &ProcessorEvidence,
+    approved: &ApprovedProcessorEvidence,
 ) -> Result<SubscriptionEnrollmentPaymentResult, SubscriptionEnrollmentApplicationError> {
     let identity = reservation.identity();
     let mut transaction = coordinator
@@ -19,7 +19,7 @@ pub(super) async fn apply_approved_outcome(
         transaction.connection(),
         subject_state,
         reservation,
-        evidence,
+        approved,
         expiry_policy,
     )
     .await;
@@ -30,12 +30,13 @@ async fn apply_approved_on_connection(
     connection: &mut PgConnection,
     subject_state: BillingTransactionSubjectState,
     reservation: &SubscriptionEnrollmentReservation,
-    evidence: &ProcessorEvidence,
+    approved: &ApprovedProcessorEvidence,
     expiry_policy: syrup_rail::SubscriptionPeriodExpiryPolicy,
 ) -> Result<
     (SubscriptionEnrollmentPaymentResult, Option<BillingEvent>),
     SubscriptionEnrollmentApplicationError,
 > {
+    let evidence = approved.evidence();
     set_application_timeouts(connection).await?;
     let identity = reservation.identity();
     lock_payment_method_domain(
@@ -51,7 +52,7 @@ async fn apply_approved_on_connection(
             .await?;
 
     let (conflicting_payment, conflict_diagnostics) =
-        stop_conflicting_subscription_approval(connection, &attempt, evidence).await?;
+        stop_conflicting_subscription_approval(connection, &attempt, approved).await?;
     if let Some(payment) = conflicting_payment {
         return Ok((payment, None));
     }
@@ -63,21 +64,17 @@ async fn apply_approved_on_connection(
                 INVALID_APPLICATION_STATE,
             ));
         };
-        observe_processor_charge(
-            connection,
-            &attempt,
-            evidence,
-            ProcessorChargeProgression::Applied,
-        )
-        .await?;
+        let attempt =
+            crate::processor_charges::observe_applied_charge(connection, &attempt, evidence)
+                .await?;
         return Ok((
             SubscriptionEnrollmentPaymentResult::applied(attempt, subscription)?,
             None,
         ));
     }
 
-    if is_parked_expired_period_approval(&attempt) {
-        return observe_parked_expired_period_approval(connection, attempt, evidence).await;
+    if attempt_row_records_expiry(&attempt) {
+        return observe_parked_expired_period_approval(connection, attempt, approved).await;
     }
 
     if subject_state != BillingTransactionSubjectState::LiveRecipient {
@@ -87,63 +84,65 @@ async fn apply_approved_on_connection(
     }
 
     if attempt.status().is_terminal() {
-        let observation = observe_processor_charge(
-            connection,
-            &attempt,
-            evidence,
-            ProcessorChargeProgression::ExternalReversalRequired,
-        )
-        .await?;
-        if let ObservedCharge::Owned(charge) = &observation
-            && charge_is_externally_reversed(connection, charge.id).await?
+        let observed =
+            crate::processor_charges::observe_compensating_charge(connection, &attempt, evidence)
+                .await?;
+        let ObservedCharge::Owned(charge) = observed else {
+            return Err(SubscriptionEnrollmentApplicationError::InvalidState(
+                crate::processor_charges::FOREIGN_APPROVAL,
+            ));
+        };
+        if !charge.is_unreversed_primary()
+            || matches!(
+                attempt.phase(),
+                syrup_rail::PaymentAttemptPhase::ExternallyReversed { .. }
+            )
         {
-            let payment = payment_result_for_attempt(connection, attempt)
-                .await?
-                .with_observation_diagnostics(conflict_diagnostics);
-            return Ok((payment, None));
+            let payment = crate::enrollment_application::subscription_result_after_observation(
+                connection,
+                attempt.identity(),
+                charge.id,
+                approved,
+            )
+            .await?;
+            return Ok((
+                payment.with_observation_diagnostics(conflict_diagnostics),
+                None,
+            ));
         }
         // Reopening a terminal attempt for review must not leave an expired
         // initial period applicable later, whatever the policy is by then.
-        if expiry_policy.rejects_expired_periods()
-            && evidence.transaction_id().is_some()
-            && let ObservedCharge::Owned(charge) = &observation
-            && charge.role == ProcessorChargeRole::Primary
-            && crate::period_expiry::period_has_expired_at_database_time(
-                connection,
-                super::initial_period_end(&attempt, reservation)?,
-            )
-            .await?
+        if charge.parked_for_expired_period()
+            || (expiry_policy.rejects_expired_periods()
+                && evidence.transaction_id().is_some()
+                && crate::period_expiry::period_has_expired_at_database_time(
+                    connection,
+                    super::initial_period_end(&attempt, reservation)?,
+                )
+                .await?)
         {
             let (payment, event) =
-                park_expired_period_approval(connection, &attempt, charge.id, evidence).await?;
+                park_expired_period_approval(connection, &attempt, charge, approved).await?;
             return Ok((
                 payment.with_observation_diagnostics(conflict_diagnostics),
                 event,
             ));
         }
-        let parked = park_locked_attempt(
+        let (payment, _) = crate::enrollment_application::park_subscription_charge(
             connection,
             &attempt,
-            evidence,
+            approved,
+            charge,
+            ProcessorChargeProgression::ExternalReversalRequired,
             None,
             TERMINAL_APPROVAL_RACE_TEXT,
         )
         .await?;
-        if let ObservedCharge::Owned(charge) = observation {
-            transition_charge(
-                connection,
-                charge.id,
-                ProcessorChargeProgression::ExternalReversalRequired,
-                None,
-            )
-            .await?;
-        }
-        let payment = SubscriptionEnrollmentPaymentResult::not_applied(parked)?
-            .with_observation_diagnostics(conflict_diagnostics);
+        let payment = payment.with_observation_diagnostics(conflict_diagnostics);
         return Ok((payment, None));
     }
 
-    let observation = observe_processor_charge(
+    let observation = crate::processor_charges::observe_processor_charge(
         connection,
         &attempt,
         evidence,
@@ -151,39 +150,24 @@ async fn apply_approved_on_connection(
     )
     .await?;
     let ObservedCharge::Owned(charge) = observation else {
-        let parked = park_locked_attempt(
-            connection,
-            &attempt,
-            evidence,
-            None,
-            "The approved gateway transaction is already owned by another payment attempt.",
-        )
-        .await?;
+        let parked =
+            crate::enrollment_application::park_foreign_approval(connection, &attempt).await?;
         return Ok((
             SubscriptionEnrollmentPaymentResult::not_applied(parked)?,
             None,
         ));
     };
-    if charge.role == ProcessorChargeRole::Additional {
-        transition_charge(
-            connection,
-            charge.id,
-            ProcessorChargeProgression::ExternalReversalRequired,
-            None,
-        )
-        .await?;
-        let parked = park_locked_attempt(
+    if !charge.is_unreversed_primary() {
+        return crate::enrollment_application::park_subscription_charge(
             connection,
             &attempt,
-            evidence,
+            approved,
+            charge,
+            ProcessorChargeProgression::ExternalReversalRequired,
             None,
-            "An additional approved charge requires manual reversal review.",
+            crate::enrollment_application::ADDITIONAL_APPROVED_CHARGE_TEXT,
         )
-        .await?;
-        return Ok((
-            SubscriptionEnrollmentPaymentResult::not_applied(parked)?,
-            None,
-        ));
+        .await;
     }
 
     let period_start_at = attempt.state().timestamps().submitted_or_created_at();
@@ -205,55 +189,41 @@ async fn apply_approved_on_connection(
     // initial approval, including a full-price restart and a paid trial. It
     // precedes the current-subscription and grant conflicts, which can later
     // clear, so an expired period always receives its permanent disposition.
-    if expiry_policy.rejects_expired_periods()
-        && evidence.transaction_id().is_some()
-        && crate::period_expiry::period_has_expired_at_database_time(connection, *period.end_at())
-            .await?
+    if charge.parked_for_expired_period()
+        || (expiry_policy.rejects_expired_periods()
+            && evidence.transaction_id().is_some()
+            && crate::period_expiry::period_has_expired_at_database_time(
+                connection,
+                *period.end_at(),
+            )
+            .await?)
     {
-        return park_expired_period_approval(connection, &attempt, charge.id, evidence).await;
+        return park_expired_period_approval(connection, &attempt, charge, approved).await;
     }
 
     if current_subscription_exists(connection, reservation).await? {
-        transition_charge(
-            connection,
-            charge.id,
-            ProcessorChargeProgression::ExternalReversalRequired,
-            Some(PaymentResolutionCode::SubscriptionInitialCurrentSubscriptionConflict),
-        )
-        .await?;
-        let parked = park_locked_attempt(
+        return crate::enrollment_application::park_subscription_charge(
             connection,
             &attempt,
-            evidence,
+            approved,
+            charge,
+            ProcessorChargeProgression::ExternalReversalRequired,
             Some(PaymentResolutionCode::SubscriptionInitialCurrentSubscriptionConflict),
             CURRENT_SUBSCRIPTION_CONFLICT_TEXT,
         )
-        .await?;
-        return Ok((
-            SubscriptionEnrollmentPaymentResult::not_applied(parked)?,
-            None,
-        ));
+        .await;
     }
     if active_grant_exists(connection, reservation).await? {
-        transition_charge(
-            connection,
-            charge.id,
-            ProcessorChargeProgression::ExternalReversalRequired,
-            Some(PaymentResolutionCode::SubscriptionInitialCurrentGrantConflict),
-        )
-        .await?;
-        let parked = park_locked_attempt(
+        return crate::enrollment_application::park_subscription_charge(
             connection,
             &attempt,
-            evidence,
+            approved,
+            charge,
+            ProcessorChargeProgression::ExternalReversalRequired,
             Some(PaymentResolutionCode::SubscriptionInitialCurrentGrantConflict),
             CURRENT_GRANT_CONFLICT_TEXT,
         )
-        .await?;
-        return Ok((
-            SubscriptionEnrollmentPaymentResult::not_applied(parked)?,
-            None,
-        ));
+        .await;
     }
 
     let transaction_id =

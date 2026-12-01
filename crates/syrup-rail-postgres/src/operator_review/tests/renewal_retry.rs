@@ -13,6 +13,33 @@ async fn retry_policy(database: &TestDatabase, subscription_id: Uuid) -> Result<
 }
 
 #[tokio::test]
+async fn conflicting_approval_keeps_a_text_only_renewal_open() -> Result<(), Box<dyn Error>> {
+    let database = TestDatabase::start("rail_foreign").await?;
+    let account = create_gateway_account(&database.pool, "nmi").await?;
+    let (_, id) =
+        insert_review_renewal(&database, &account, Uuid::now_v7(), "foreign-sale").await?;
+    sqlx::query("UPDATE billing_payment_attempts SET status = 'unknown', gateway_response_text = 'Timeout' WHERE id = $1")
+        .bind(id).execute(&database.pool).await?;
+    let attempt = payment_attempt_by_id_for_test(&database, account.billing_scope_id, id).await?;
+    let mut tx = database.pool.begin().await?;
+    crate::enrollment_application::park_foreign_approval(&mut tx, &attempt).await?;
+    tx.commit().await?;
+    let coordinator = TestCoordinator {
+        pool: database.pool.clone(),
+        events: Arc::new(Mutex::new(Vec::new())),
+        fail_event: false,
+    };
+    let outcome = fail_review_required_renewal_for_retry(
+        &database.pool,
+        &coordinator,
+        PaymentAttemptId::new(id),
+    )
+    .await?;
+    assert!(matches!(outcome, ManualAttemptFailureOutcome::KeptOpen(_)));
+    database.cleanup().await
+}
+
+#[tokio::test]
 async fn immediate_renewal_retry_is_due_atomic_and_concurrent_replay_safe()
 -> Result<(), Box<dyn Error>> {
     let database = TestDatabase::start("rail_retry_now").await?;
@@ -179,7 +206,14 @@ async fn immediate_renewal_retry_keeps_unsafe_or_ineligible_attempts_open()
             ("exhausted", "UPDATE billing_subscriptions SET status = 'past_due', next_payment_attempt_at = NULL WHERE id = (SELECT subscription_id FROM billing_payment_attempts WHERE id = $1)"),
         ] {
             let (_, attempt_id) = insert_review_renewal(&database, &account, Uuid::now_v7(), suffix).await?;
-            sqlx::query(update).bind(attempt_id).execute(&database.pool).await?;
+            let mut writer = database.pool.begin().await?;
+            sqlx::query(update).bind(attempt_id).execute(&mut *writer).await?;
+            if suffix == "charge-only" {
+                assert!(fail_review_required_renewal_for_retry(
+                    &database.pool, &coordinator, PaymentAttemptId::new(attempt_id),
+                ).await.is_err(), "uncommitted charge blocks the retry decision");
+            }
+            writer.commit().await?;
             let before = payment_attempt_by_id_for_test(&database, account.billing_scope_id, attempt_id).await?;
             assert!(matches!(fail_review_required_renewal_for_retry(&database.pool, &coordinator, PaymentAttemptId::new(attempt_id)).await?, ManualAttemptFailureOutcome::KeptOpen(_)), "{suffix}");
             assert_eq!(payment_attempt_by_id_for_test(&database, account.billing_scope_id, attempt_id).await?, before, "{suffix}");

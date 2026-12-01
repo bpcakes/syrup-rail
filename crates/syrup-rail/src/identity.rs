@@ -302,6 +302,17 @@ pub enum PaymentAttemptKind {
 }
 
 impl PaymentAttemptKind {
+    /// Whether a matching command can resume this kind of prepared reservation.
+    pub const fn supports_prepared_replay(self) -> bool {
+        match self {
+            Self::SubscriptionRenewal => false,
+            Self::HostCharge
+            | Self::SubscriptionInitial
+            | Self::SubscriptionRecovery
+            | Self::SubscriptionPaymentMethodUpdate => true,
+        }
+    }
+
     pub const ALL: [Self; 5] = [
         Self::HostCharge,
         Self::SubscriptionInitial,

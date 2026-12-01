@@ -607,7 +607,7 @@ async fn attempt_candidates(
                 )
             )
         ORDER BY attempts.created_at, attempts.id
-        FOR UPDATE OF attempts
+        FOR NO KEY UPDATE OF attempts
         "#,
     )
     .bind(evidence.transaction_id.as_deref())

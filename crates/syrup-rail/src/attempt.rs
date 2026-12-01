@@ -453,19 +453,6 @@ impl PaymentAttemptState {
     pub const fn timestamps(&self) -> PaymentAttemptTimestamps {
         self.timestamps
     }
-
-    /// Returns the mutually exclusive lifecycle phase of this attempt state.
-    pub const fn phase(&self) -> PaymentAttemptPhase {
-        PaymentAttemptPhase::from_state(self)
-    }
-
-    /// Returns the canonical idempotency replay disposition for this state.
-    pub const fn replay_disposition(&self) -> PaymentAttemptReplayDisposition {
-        PaymentAttemptReplayDisposition::for_status_and_submission(
-            self.status,
-            self.timestamps.submitted_at(),
-        )
-    }
 }
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
@@ -488,11 +475,35 @@ pub enum PaymentAttemptError {
     InvalidLifecycleAmount,
 }
 
+/// Charge awaiting external reversal in this attempt's ledger snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChargeReversalReview {
+    /// The original sale and its recorded reason for reversal review.
+    Primary(crate::ApprovalPark),
+    /// A separate sale on the same payment attempt.
+    Additional,
+}
+
+/// Processor-charge evidence retained alongside an attempt.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AttemptChargeDisposition {
+    /// No processor charge has been retained for this attempt.
+    #[default]
+    Unobserved,
+    /// At least one retained charge awaits application or reconciliation.
+    Unresolved,
+    /// Every retained charge has been applied or externally reversed.
+    Settled,
+    /// At least one retained sale requires external reversal.
+    ReversalRequired(ChargeReversalReview),
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub struct PaymentAttempt {
     identity: PaymentAttemptIdentity,
     request: PaymentAttemptRequest,
     state: PaymentAttemptState,
+    charge_disposition: AttemptChargeDisposition,
 }
 
 impl PaymentAttempt {
@@ -544,7 +555,59 @@ impl PaymentAttempt {
             identity,
             request,
             state,
+            charge_disposition: AttemptChargeDisposition::Unobserved,
         })
+    }
+
+    /// Includes the charge disposition read in the same ledger snapshot.
+    pub const fn with_charge_disposition(mut self, disposition: AttemptChargeDisposition) -> Self {
+        self.charge_disposition = disposition;
+        self
+    }
+
+    /// The disposition of the processor charges retained for this attempt.
+    pub const fn charge_disposition(&self) -> AttemptChargeDisposition {
+        self.charge_disposition
+    }
+
+    /// The outstanding charge disposition from the same ledger snapshot.
+    pub const fn reversal_review(&self) -> Option<ChargeReversalReview> {
+        match self.charge_disposition {
+            AttemptChargeDisposition::ReversalRequired(review) => Some(review),
+            _ => None,
+        }
+    }
+
+    /// Whether this reservation can still be admitted to its first submission.
+    pub const fn is_prepared_for_submission(&self) -> bool {
+        matches!(self.phase(), PaymentAttemptPhase::Prepared)
+    }
+
+    /// Whether local cleanup may close this attempt after its kind-specific stale window.
+    /// An ordinary retained charge still needs reconciliation or reversal if cleanup runs.
+    pub const fn is_locally_expirable(&self) -> bool {
+        matches!(
+            self.status(),
+            PaymentAttemptStatus::Pending | PaymentAttemptStatus::ReviewRequired
+        ) && self.state.timestamps().submitted_at().is_none()
+            && !matches!(
+                self.state.resolution_code(),
+                Some(crate::PaymentResolutionCode::SubscriptionApprovedPeriodExpired)
+            )
+            && !matches!(
+                self.reversal_review(),
+                Some(ChargeReversalReview::Primary(
+                    crate::ApprovalPark::ExpiredPeriod
+                ))
+            )
+    }
+
+    /// Compares the durable attempt row for optimistic revalidation. Charge
+    /// progression has its own ledger and can change independently.
+    pub fn same_attempt_row(&self, other: &Self) -> bool {
+        self.identity == other.identity
+            && self.request == other.request
+            && self.state == other.state
     }
 
     pub const fn identity(&self) -> PaymentAttemptIdentity {
@@ -569,12 +632,19 @@ impl PaymentAttempt {
 
     /// Returns the mutually exclusive lifecycle phase of this attempt.
     pub const fn phase(&self) -> PaymentAttemptPhase {
-        self.state.phase()
+        PaymentAttemptPhase::from_attempt(self)
     }
 
     /// Returns the canonical idempotency replay disposition for this attempt.
     pub const fn replay_disposition(&self) -> PaymentAttemptReplayDisposition {
-        self.state.replay_disposition()
+        match self.phase() {
+            PaymentAttemptPhase::Prepared if self.kind().supports_prepared_replay() => {
+                PaymentAttemptReplayDisposition::ResumePrepared
+            }
+            PaymentAttemptPhase::Prepared => PaymentAttemptReplayDisposition::AwaitPreparedRenewal,
+            _ if self.is_locally_expirable() => PaymentAttemptReplayDisposition::CheckLocalExpiry,
+            _ => PaymentAttemptReplayDisposition::ReturnCanonical,
+        }
     }
 }
 

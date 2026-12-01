@@ -495,7 +495,7 @@ fn attempt_phases_and_replay_dispositions_classify_all_states_deterministically(
         PaymentAttemptReplayDisposition::ResumePrepared
     );
     assert!(prepared.replay_disposition().may_reach_provider());
-    assert!(prepared.replay_disposition().is_locally_expirable());
+    assert!(prepared.is_locally_expirable());
 
     let submitted_pending = build(PaymentAttemptStatus::Pending, Some(instant(1)), None);
     assert_eq!(
@@ -508,12 +508,63 @@ fn attempt_phases_and_replay_dispositions_classify_all_states_deterministically(
         PaymentAttemptReplayDisposition::ReturnCanonical
     );
 
+    for (attempt, expirable) in [(&prepared, true), (&submitted_pending, false)] {
+        let observed = attempt
+            .clone()
+            .with_charge_disposition(crate::AttemptChargeDisposition::Unresolved);
+        assert_eq!(observed.phase(), PaymentAttemptPhase::OutcomeUnknown);
+        assert_eq!(
+            observed.replay_disposition(),
+            if expirable {
+                PaymentAttemptReplayDisposition::CheckLocalExpiry
+            } else {
+                PaymentAttemptReplayDisposition::ReturnCanonical
+            }
+        );
+        assert_eq!(observed.is_locally_expirable(), expirable);
+        let parked = attempt.clone().with_charge_disposition(
+            crate::AttemptChargeDisposition::ReversalRequired(
+                crate::ChargeReversalReview::Primary(crate::ApprovalPark::ExpiredPeriod),
+            ),
+        );
+        assert!(!parked.is_locally_expirable());
+    }
+
     let unknown = build(PaymentAttemptStatus::Unknown, Some(instant(1)), None);
     assert_eq!(unknown.phase(), PaymentAttemptPhase::OutcomeUnknown);
     assert!(unknown.phase().is_confirmation_pending());
     assert_eq!(
         unknown.replay_disposition(),
         PaymentAttemptReplayDisposition::ReturnCanonical
+    );
+
+    let stale =
+        crate::ApprovalPark::StateConflict(PaymentResolutionCode::HostChargeApprovedStaleState);
+    for status in [
+        PaymentAttemptStatus::Pending,
+        PaymentAttemptStatus::Unknown,
+        PaymentAttemptStatus::ReviewRequired,
+    ] {
+        let open = build(status, Some(instant(1)), None);
+        let parked =
+            open.with_charge_disposition(crate::AttemptChargeDisposition::ReversalRequired(
+                crate::ChargeReversalReview::Primary(stale),
+            ));
+        assert_eq!(parked.phase(), PaymentAttemptPhase::ParkedApproval(stale));
+        assert_eq!(
+            parked.replay_disposition(),
+            PaymentAttemptReplayDisposition::ReturnCanonical
+        );
+    }
+    let separately_reversed =
+        unknown
+            .clone()
+            .with_charge_disposition(crate::AttemptChargeDisposition::ReversalRequired(
+                crate::ChargeReversalReview::Additional,
+            ));
+    assert_eq!(
+        separately_reversed.phase(),
+        PaymentAttemptPhase::OutcomeUnknown
     );
 
     let unsubmitted_review = build(PaymentAttemptStatus::ReviewRequired, None, None);
@@ -524,14 +575,10 @@ fn attempt_phases_and_replay_dispositions_classify_all_states_deterministically(
     assert!(unsubmitted_review.phase().is_confirmation_pending());
     assert_eq!(
         unsubmitted_review.replay_disposition(),
-        PaymentAttemptReplayDisposition::RepairUnsubmittedReview
+        PaymentAttemptReplayDisposition::CheckLocalExpiry
     );
     assert!(!unsubmitted_review.replay_disposition().may_reach_provider());
-    assert!(
-        unsubmitted_review
-            .replay_disposition()
-            .is_locally_expirable()
-    );
+    assert!(unsubmitted_review.is_locally_expirable());
 
     let submitted_review = build(PaymentAttemptStatus::ReviewRequired, Some(instant(1)), None);
     assert_eq!(
@@ -542,6 +589,25 @@ fn attempt_phases_and_replay_dispositions_classify_all_states_deterministically(
     assert_eq!(
         submitted_review.replay_disposition(),
         PaymentAttemptReplayDisposition::ReturnCanonical
+    );
+
+    let additional = submitted_review.clone().with_charge_disposition(
+        crate::AttemptChargeDisposition::ReversalRequired(crate::ChargeReversalReview::Additional),
+    );
+    assert!(additional.same_attempt_row(&submitted_review));
+    assert_eq!(
+        additional.phase(),
+        PaymentAttemptPhase::SubmittedReviewRequired
+    );
+    let primary = submitted_review.clone().with_charge_disposition(
+        crate::AttemptChargeDisposition::ReversalRequired(crate::ChargeReversalReview::Primary(
+            crate::ApprovalPark::ChargeReversalRequired,
+        )),
+    );
+    assert!(primary.same_attempt_row(&additional));
+    assert_eq!(
+        primary.phase(),
+        PaymentAttemptPhase::ParkedApproval(crate::ApprovalPark::ChargeReversalRequired)
     );
 
     let parked = build(
@@ -592,7 +658,20 @@ fn attempt_phases_and_replay_dispositions_classify_all_states_deterministically(
     );
     assert!(reversed.phase().is_terminal());
 
+    let uncoded_stop = build(PaymentAttemptStatus::Failed, None, None);
+    assert_eq!(
+        uncoded_stop.phase(),
+        PaymentAttemptPhase::Failed {
+            submission_recorded: false
+        }
+    );
+
     let failed = build(PaymentAttemptStatus::Failed, Some(instant(1)), None);
-    assert_eq!(failed.phase(), PaymentAttemptPhase::Failed);
+    assert_eq!(
+        failed.phase(),
+        PaymentAttemptPhase::Failed {
+            submission_recorded: true
+        }
+    );
     assert!(failed.phase().is_terminal());
 }

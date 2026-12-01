@@ -1,8 +1,83 @@
 use thiserror::Error;
 
+/// A foreground approval retained separately from the durable attempt evidence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ApprovalObservation {
+    /// The observed charge still needs confirmation.
+    AwaitingConfirmation(crate::ApprovedProcessorEvidence),
+    /// The charge ledger routed this approval to external reversal review.
+    AwaitingReversal(crate::ApprovedProcessorEvidence),
+}
+
+impl ApprovalObservation {
+    /// A separately observed approval rules out first submission. A reversal can
+    /// coexist with a terminal product outcome or an already parked primary.
+    pub(crate) const fn requires_confirmation(
+        observation: Option<&Self>,
+        phase: crate::PaymentAttemptPhase,
+    ) -> bool {
+        match (observation, phase) {
+            (None, _) | (_, crate::PaymentAttemptPhase::ParkedApproval(_)) => false,
+            (Some(Self::AwaitingConfirmation(_)), _)
+            | (Some(_), crate::PaymentAttemptPhase::Prepared) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) const fn evidence(&self) -> &crate::ProcessorEvidence {
+        match self {
+            Self::AwaitingConfirmation(evidence) | Self::AwaitingReversal(evidence) => {
+                evidence.evidence()
+            }
+        }
+    }
+
+    pub(crate) fn into_evidence(self) -> crate::ProcessorEvidence {
+        match self {
+            Self::AwaitingConfirmation(evidence) | Self::AwaitingReversal(evidence) => {
+                evidence.into_evidence()
+            }
+        }
+    }
+}
+
+/// Product outcome and charge-ledger work observed in the same payment snapshot.
+/// A terminal or applied payment can have a separate charge awaiting reversal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PaymentDecision<T> {
+    /// Outcome of the requested payment.
+    pub outcome: T,
+    /// An owned processor charge requires external reversal review.
+    pub has_charge_awaiting_reversal: bool,
+}
+
+impl<T> PaymentDecision<T> {
+    pub(crate) const fn from_observation(
+        outcome: T,
+        attempt: &crate::PaymentAttempt,
+        observation: Option<&ApprovalObservation>,
+    ) -> Self {
+        Self {
+            outcome,
+            has_charge_awaiting_reversal: attempt.reversal_review().is_some()
+                || matches!(observation, Some(ApprovalObservation::AwaitingReversal(_))),
+        }
+    }
+
+    /// Projects the product outcome while preserving the charge-ledger disposition.
+    pub fn map<U>(self, project: impl FnOnce(T) -> U) -> PaymentDecision<U> {
+        PaymentDecision {
+            outcome: project(self.outcome),
+            has_charge_awaiting_reversal: self.has_charge_awaiting_reversal,
+        }
+    }
+}
+
 /// Reason a charge is in external reversal review.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ApprovalPark {
+    /// An owned charge requires external reversal review without a more specific attempt reason.
+    ChargeReversalRequired,
     /// Current application state conflicts with the approval. A later
     /// reconciled application can recheck the conflict.
     StateConflict(PaymentResolutionCode),
@@ -18,6 +93,8 @@ pub enum ApprovalPark {
 /// variant allowlists.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PaymentResolutionCategory {
+    /// A local reservation expired. Review or processor observations may precede expiry.
+    ReservationExpired,
     /// The attempt or reservation was deterministically stopped before any
     /// provider mutation was submitted. No money moved and no external reversal
     /// is required.
@@ -196,8 +273,10 @@ impl PaymentResolutionCode {
     /// Returns the closed lifecycle category for this resolution code.
     pub const fn category(self) -> PaymentResolutionCategory {
         match self {
-            Self::SubscriptionInitialPreparedAttemptExpired
-            | Self::SubscriptionRenewalRetryStateChangedBeforeCharge
+            Self::SubscriptionInitialPreparedAttemptExpired => {
+                PaymentResolutionCategory::ReservationExpired
+            }
+            Self::SubscriptionRenewalRetryStateChangedBeforeCharge
             | Self::GatewayLiveReadinessFailedBeforeSubmission
             | Self::GatewayTestReadinessFailedBeforeSubmission
             | Self::GatewayMalformedBeforeSubmission

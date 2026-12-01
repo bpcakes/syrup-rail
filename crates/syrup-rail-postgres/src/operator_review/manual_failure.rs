@@ -112,7 +112,9 @@ impl ManualFailureMode<'_> {
             && (matches!(self, Self::Ordinary(_))
                 || (attempt.kind() == PaymentAttemptKind::SubscriptionRenewal
                     && attempt.state().timestamps().submitted_at().is_some()
-                    && attempt.state().resolution_code().is_none()))
+                    && attempt.state().resolution_code().is_none()
+                    && attempt.charge_disposition()
+                        == syrup_rail::AttemptChargeDisposition::Unobserved))
     }
 }
 
@@ -166,10 +168,7 @@ async fn fail_review_required(
         if current.identity() != preloaded.identity() || current.request() != preloaded.request() {
             return Err(OperatorReviewError::InvalidState(INVALID_OPERATOR_STATE));
         }
-        if !mode.accepts(&current)
-            || (current.kind() != PaymentAttemptKind::SubscriptionPaymentMethodUpdate
-                && processor_charge_blocks_failure(connection, attempt_id, mode).await?)
-        {
+        if !mode.accepts(&current) {
             return Ok((ManualAttemptFailureOutcome::KeptOpen(current), Vec::new()));
         }
 
@@ -198,7 +197,7 @@ async fn fail_review_required(
             )
             .await?;
         }
-        let attempt = lock_payment_attempt_by_id_on_connection(
+        let attempt = crate::attempts::find_payment_attempt_by_id_on_connection(
             connection,
             identity.billing_scope_id(),
             attempt_id,
@@ -355,29 +354,6 @@ async fn payment_attempt_by_id(
         .map(payment_attempt_from_row)
         .transpose()
         .map_err(Into::into)
-}
-
-async fn processor_charge_blocks_failure(
-    connection: &mut PgConnection,
-    attempt_id: PaymentAttemptId,
-    mode: ManualFailureMode<'_>,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        r#"
-        SELECT EXISTS (
-            SELECT 1
-            FROM billing_processor_charges
-            WHERE attempt_id = $1
-                AND ($2 OR progression_state IN (
-                    'pending', 'reconciliation_required', 'external_reversal_required'
-                ))
-        )
-        "#,
-    )
-    .bind(attempt_id.as_uuid())
-    .bind(matches!(mode, ManualFailureMode::RetryRenewal))
-    .fetch_one(&mut *connection)
-    .await
 }
 
 async fn update_attempt_for_manual_failure(

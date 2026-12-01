@@ -28,8 +28,8 @@ use syrup_rail::{
     SubscriptionBillingPortalSnapshot, SubscriptionDiscountClaim, SubscriptionDiscountClaimOutcome,
     SubscriptionDiscountClearOutcome, SubscriptionEnrollmentExpectedTerms,
     SubscriptionEnrollmentPaymentResult, SubscriptionId, SubscriptionPastDueAccessChangeOutcome,
-    SubscriptionPaymentContext, SubscriptionPaymentDecision, SubscriptionPaymentHistoryCursor,
-    SubscriptionPaymentHistoryPage, SubscriptionPaymentHistoryPageLimit,
+    SubscriptionPaymentContext, SubscriptionPaymentHistoryCursor, SubscriptionPaymentHistoryPage,
+    SubscriptionPaymentHistoryPageLimit, SubscriptionPaymentOutcome,
     SubscriptionPeriodExpiryPolicy, SubscriptionPeriodRetirementOutcome,
     SubscriptionRecoveryReservation,
 };
@@ -288,14 +288,15 @@ impl BillingTransaction for HostTransaction {
 
 /// Product-facing interpretation of a durable enrollment result.
 ///
-/// Only `Activated` grants subscription access. Unknown, submitted-pending, or
+/// `PaymentApplied` acknowledges the original enrollment payment. Authorize
+/// current access from the entitlement projection. Unknown, submitted-pending, or
 /// non-parked `ReviewRequired` attempts stay `ConfirmationPending` until
 /// reconciliation or operator review resolves them. Approvals parked for
 /// external reversal can still activate if an enrollment conflict clears and
 /// reconciliation applies the approval. Expired periods stay parked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EnrollmentDecision {
-    Activated {
+    PaymentApplied {
         attempt_id: PaymentAttemptId,
         subscription_id: SubscriptionId,
     },
@@ -316,28 +317,29 @@ pub enum EnrollmentDecision {
 /// the host's product-facing [`EnrollmentDecision`].
 pub fn classify_enrollment_result(
     result: &SubscriptionEnrollmentPaymentResult,
-) -> EnrollmentDecision {
+) -> syrup_rail::PaymentDecision<EnrollmentDecision> {
     let attempt_id = result.attempt().identity().attempt_id();
-    match result.decision() {
-        SubscriptionPaymentDecision::Applied(subscription) => EnrollmentDecision::Activated {
+    result.decision().map(|outcome| match outcome {
+        SubscriptionPaymentOutcome::Applied(subscription) => EnrollmentDecision::PaymentApplied {
             attempt_id,
             subscription_id: subscription.id(),
         },
-        SubscriptionPaymentDecision::ConfirmationPending => {
+        SubscriptionPaymentOutcome::ConfirmationPending => {
             EnrollmentDecision::ConfirmationPending { attempt_id }
         }
-        SubscriptionPaymentDecision::ParkedApproval(reason) => {
+        SubscriptionPaymentOutcome::ParkedApproval(reason) => {
             EnrollmentDecision::ParkedApproval { attempt_id, reason }
         }
-        SubscriptionPaymentDecision::Prepared
-        | SubscriptionPaymentDecision::StoppedBeforeSubmission { .. }
-        | SubscriptionPaymentDecision::Declined
-        | SubscriptionPaymentDecision::ExternallyReversed { .. }
-        | SubscriptionPaymentDecision::Failed => EnrollmentDecision::NotActivated {
+        SubscriptionPaymentOutcome::Prepared
+        | SubscriptionPaymentOutcome::ReservationExpired
+        | SubscriptionPaymentOutcome::StoppedBeforeSubmission { .. }
+        | SubscriptionPaymentOutcome::Declined
+        | SubscriptionPaymentOutcome::ExternallyReversed { .. }
+        | SubscriptionPaymentOutcome::Failed { .. } => EnrollmentDecision::NotActivated {
             attempt_id,
-            status: result.status(),
+            status: result.attempt().status(),
         },
-    }
+    })
 }
 
 /// Conservative automatic-retry action for a failed authorized billing
@@ -389,7 +391,7 @@ pub async fn enroll_authorized_subscriber(
     service: &SubscriptionBillingService,
     payment: SubscriptionPaymentContext,
     expected_terms: SubscriptionEnrollmentExpectedTerms,
-) -> Result<EnrollmentDecision, SubscriptionBillingServiceError> {
+) -> Result<syrup_rail::PaymentDecision<EnrollmentDecision>, SubscriptionBillingServiceError> {
     let result = service
         .enroll(EnrollSubscription::new(payment, expected_terms))
         .await?;
@@ -632,8 +634,8 @@ mod decision_tests {
         )
         .unwrap();
         assert_eq!(
-            classify_enrollment_result(&applied),
-            EnrollmentDecision::Activated {
+            classify_enrollment_result(&applied).outcome,
+            EnrollmentDecision::PaymentApplied {
                 attempt_id,
                 subscription_id,
             }
@@ -659,7 +661,7 @@ mod decision_tests {
         )
         .unwrap();
         assert_eq!(
-            classify_enrollment_result(&unattached),
+            classify_enrollment_result(&unattached).outcome,
             EnrollmentDecision::ConfirmationPending { attempt_id }
         );
 
@@ -674,7 +676,7 @@ mod decision_tests {
             ))
             .unwrap();
             assert_eq!(
-                classify_enrollment_result(&open),
+                classify_enrollment_result(&open).outcome,
                 EnrollmentDecision::ConfirmationPending { attempt_id }
             );
         }
@@ -696,7 +698,7 @@ mod decision_tests {
                 ApprovalPark::StateConflict(code)
             };
             assert_eq!(
-                classify_enrollment_result(&parked),
+                classify_enrollment_result(&parked).outcome,
                 EnrollmentDecision::ParkedApproval { attempt_id, reason }
             );
         }
@@ -715,7 +717,7 @@ mod decision_tests {
             ))
             .unwrap();
             assert_eq!(
-                classify_enrollment_result(&not_activated),
+                classify_enrollment_result(&not_activated).outcome,
                 EnrollmentDecision::NotActivated { attempt_id, status }
             );
         }

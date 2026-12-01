@@ -110,13 +110,86 @@ async fn stale_local_subscription_charges_fail_without_exact_query() -> Result<(
             .await?
             .is_empty()
         );
+        let order =
+            syrup_rail::GatewayOrderId::from_correlation(&format!("order_{}", renewal.simple()))?;
+        crate::store_compensating_processor_charge(
+            &database.pool,
+            syrup_rail::PaymentAttemptId::new(renewal),
+            &order,
+            &syrup_rail::ProcessorEvidence::new(
+                Some(syrup_rail::GatewayTransactionId::new("held-renewal")?),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Default::default(),
+            ),
+        )
+        .await?;
+        let mut held = database.pool.begin().await?;
+        sqlx::query("SELECT id FROM billing_processor_charges WHERE attempt_id = $1 FOR UPDATE")
+            .bind(renewal)
+            .execute(&mut *held)
+            .await?;
+        let mut foreground = database.pool.acquire().await?;
+        sqlx::query("BEGIN").execute(&mut *foreground).await?;
+        let subscription = sqlx::query_scalar(
+            "SELECT subscription_id FROM billing_payment_attempts WHERE id = $1",
+        )
+        .bind(renewal)
+        .fetch_one(&mut *foreground)
+        .await?;
+        assert_eq!(
+            crate::attempts::fail_stale_unsubmitted_subscription_charges(
+                &mut foreground,
+                syrup_rail::SubscriptionId::new(subscription)
+            )
+            .await?,
+            0
+        );
+        let before: i64 = sqlx::query_scalar("SELECT txid_current()")
+            .fetch_one(&mut *foreground)
+            .await?;
+        // A coordinator may own an explicit SQL transaction outside SQLx's depth tracking.
+        held.rollback().await?;
+        assert_eq!(
+            crate::attempts::fail_stale_unsubmitted_subscription_charges(
+                &mut foreground,
+                syrup_rail::SubscriptionId::new(subscription)
+            )
+            .await?,
+            1
+        );
+        let after: i64 = sqlx::query_scalar("SELECT txid_current()")
+            .fetch_one(&mut *foreground)
+            .await?;
+        assert_eq!(after, before);
+        sqlx::query("ROLLBACK").execute(&mut *foreground).await?;
+        assert_eq!(attempt_status(&database.pool, renewal).await?, "pending");
+        let mut held = database.pool.begin().await?;
+        sqlx::query("SELECT id FROM billing_processor_charges WHERE attempt_id = $1 FOR UPDATE")
+            .bind(renewal)
+            .execute(&mut *held)
+            .await?;
+        assert_eq!(
+            fail_stale_unsubmitted_subscription_charges(
+                &database.pool,
+                GatewayAccountId::new(account.gateway_account_id)
+            )
+            .await?,
+            1
+        );
+        assert_eq!(attempt_status(&database.pool, recovery).await?, "failed");
+        assert_eq!(attempt_status(&database.pool, renewal).await?, "pending");
+        held.rollback().await?;
         assert_eq!(
             fail_stale_unsubmitted_subscription_charges(
                 &database.pool,
                 GatewayAccountId::new(account.gateway_account_id),
             )
             .await?,
-            2
+            1
         );
         assert_eq!(attempt_status(&database.pool, renewal).await?, "failed");
         assert_eq!(attempt_status(&database.pool, recovery).await?, "failed");
@@ -144,6 +217,21 @@ async fn stale_local_subscription_charges_fail_without_exact_query() -> Result<(
                 "Subscription renewal was abandoned before gateway submission.".to_owned(),
             ]
         );
+        let mut ddl = database.pool.begin().await?;
+        sqlx::query("LOCK TABLE billing_processor_charges IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *ddl)
+            .await?;
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            fail_stale_unsubmitted_subscription_charges(
+                &database.pool,
+                GatewayAccountId::new(account.gateway_account_id),
+            ),
+        )
+        .await?
+        .expect_err("ledger lock must respect the phase timeout");
+        assert!(super::super::is_lock_not_available(&blocked));
+        ddl.rollback().await?;
         Ok::<_, Box<dyn Error>>(())
     }
     .await;

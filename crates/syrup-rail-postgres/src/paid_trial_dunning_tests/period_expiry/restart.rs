@@ -70,3 +70,417 @@ pub(super) async fn expired_restart(
     .await?;
     Ok((subscriber_id, enrollment))
 }
+
+#[tokio::test]
+async fn evidence_only_late_approval_of_an_old_declined_restart_reaches_operator_reversal()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::start("pe_old_declined").await?;
+    let result = async {
+        // Declined 40 days ago, so exact reconciliation no longer rescans it.
+        let (subscriber_id, enrollment) =
+            expired_restart(&harness, "old-declined-restart", RestartOutcome::Declined).await?;
+        let (_, other) =
+            expired_restart(&harness, "unidentified-declined", RestartOutcome::Declined).await?;
+        let unidentified = GatewayPaymentOutcome::new(
+            GatewayPaymentStatus::Approved,
+            ProcessorEvidence::default(),
+        );
+        let unresolved = apply_subscription_enrollment_gateway_outcome(
+            harness.pool(),
+            &UnavailableCoordinator,
+            &other,
+            &unidentified,
+        )
+        .await?;
+        assert_eq!(
+            unresolved.decision().outcome,
+            syrup_rail::SubscriptionPaymentOutcome::ConfirmationPending
+        );
+        assert!(unresolved.has_unattached_approved_evidence());
+        assert_eq!(
+            unresolved.attempt().status(),
+            PaymentAttemptStatus::Declined
+        );
+        let attempt_id = enrollment.identity().attempt_id();
+        let sale = approved_outcome("old_declined_restart_sale");
+        let observe = || {
+            apply_subscription_enrollment_gateway_outcome(
+                harness.pool(),
+                &UnavailableCoordinator,
+                &enrollment,
+                &sale,
+            )
+        };
+        let mut holder = harness.pool().begin().await?;
+        crate::attempts::lock_subscription_aggregate(
+            &mut holder,
+            subscriber_id,
+            enrollment.plan_key(),
+        )
+        .await?;
+        for _ in 0..2 {
+            assert!(observe().await?.decision().has_charge_awaiting_reversal);
+        }
+        holder.rollback().await?;
+        // The terminal attempt keeps its status, but its approved money is
+        // queued for operator reversal with the typed expiry reason.
+        assert_eq!(
+            attempt_disposition(harness.pool(), attempt_id).await?.0,
+            "declined"
+        );
+        let charges = attempt_charges(harness.pool(), attempt_id).await?;
+        assert_eq!(charges.len(), 1);
+        assert_eq!(
+            (charges[0].1.as_str(), charges[0].2.as_deref()),
+            ("external_reversal_required", Some(EXPIRED_APPROVAL))
+        );
+        let ExternalReversalAttestationOutcome::Attested {
+            attestation,
+            attempt,
+        } = attest_refund(&harness, charges[0].0, "old_declined_restart_sale").await?
+        else {
+            return Err("expected attestation".into());
+        };
+        assert_eq!(attestation.prior_resolution_code(), EXPIRED_APPROVAL);
+        assert_eq!(attempt.status(), PaymentAttemptStatus::Declined);
+        let mut holder = harness.pool().begin().await?;
+        crate::attempts::lock_subscription_aggregate(
+            &mut holder,
+            subscriber_id,
+            enrollment.plan_key(),
+        )
+        .await?;
+        let replay = observe().await?;
+        assert_eq!(
+            replay.decision().outcome,
+            syrup_rail::SubscriptionPaymentOutcome::Declined
+        );
+        assert!(!replay.decision().has_charge_awaiting_reversal);
+        assert!(!replay.has_unattached_approved_evidence());
+        holder.rollback().await?;
+        let lifecycles: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM billing_subscriptions WHERE subscriber_id = $1",
+        )
+        .bind(subscriber_id.as_uuid())
+        .fetch_one(harness.pool())
+        .await?;
+        assert_eq!(lifecycles, 0);
+        Ok::<_, Box<dyn Error>>(())
+    }
+    .await;
+    let cleanup = harness.cleanup().await;
+    result?;
+    cleanup
+}
+
+#[tokio::test]
+async fn expired_restart_keeps_an_unidentified_additional_approval_visible()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::start("pe_separate").await?;
+    let result = async {
+        let (subscriber, enrollment) = expired_restart(
+            &harness,
+            "separate-approval",
+            RestartOutcome::AwaitingResponse,
+        )
+        .await?;
+        let parked = apply_subscription_enrollment_gateway_outcome(
+            harness.pool(),
+            &harness.enforcing,
+            &enrollment,
+            &approved_outcome("parked-primary"),
+        )
+        .await?;
+        let mut held = harness.pool().begin().await?;
+        crate::attempts::lock_subscription_aggregate(&mut held, subscriber, enrollment.plan_key())
+            .await?;
+        let additional = GatewayPaymentOutcome::new(
+            GatewayPaymentStatus::Approved,
+            ProcessorEvidence::default(),
+        );
+        let observed = apply_subscription_enrollment_gateway_outcome(
+            harness.pool(),
+            &UnavailableCoordinator,
+            &enrollment,
+            &additional,
+        )
+        .await?;
+        assert_eq!(observed.decision().outcome, parked.decision().outcome);
+        assert!(observed.has_unattached_approved_evidence());
+        assert_eq!(observed.processor_evidence(), additional.evidence());
+        held.rollback().await?;
+        Ok::<_, Box<dyn Error>>(())
+    }
+    .await;
+    let cleanup = harness.cleanup().await;
+    result?;
+    cleanup
+}
+
+struct SnapshotCoordinator(Mutex<Option<Box<dyn BillingTransaction>>>);
+
+#[async_trait]
+impl BillingTransactionCoordinator for SnapshotCoordinator {
+    async fn begin(
+        &self,
+        _: BillingEventSubject,
+        _: Duration,
+    ) -> Result<Box<dyn BillingTransaction>, BillingTransactionError> {
+        Ok(self
+            .0
+            .lock()
+            .await
+            .take()
+            .expect("single renewal transaction"))
+    }
+}
+
+#[tokio::test]
+async fn stale_renewal_restores_the_expiry_recorded_by_lock_free_compensation()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::start("pe_saved_expiry").await?;
+    let result = async {
+        let (subscriber, subscription) = harness.trial(suspend_policy()?, "saved-expiry").await?;
+        let start = harness.due_period_ending_in(subscription, ChronoDuration::seconds(3)).await?;
+        let renewal = reserve_and_admit_renewal(harness.pool(), &harness.gateway, harness.renewal(subscription, start)).await?;
+        harness.wait_until_ended(*renewal.period().end_at()).await?;
+        let sale = approved_outcome("saved-expiry-sale");
+        sqlx::raw_sql("CREATE FUNCTION reject_attempt_review() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'injected attempt write failure'; END $$;
+            CREATE TRIGGER reject_review BEFORE UPDATE OF status ON billing_payment_attempts
+            FOR EACH ROW WHEN (NEW.status = 'review_required') EXECUTE FUNCTION reject_attempt_review()")
+            .execute(harness.pool()).await?;
+        let mut stale = harness.permissive.begin(BillingEventSubject::new(harness.scope, subscriber), Duration::from_secs(1)).await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(stale.connection()).await?;
+        sqlx::query("SELECT id FROM billing_payment_attempts WHERE id = $1")
+            .bind(renewal.identity().attempt_id().as_uuid()).fetch_one(stale.connection()).await?;
+        let mut held = harness.pool().begin().await?;
+        crate::attempts::lock_subscription_aggregate(&mut held, subscriber, renewal.plan_key()).await?;
+        let identity = renewal.identity();
+        crate::attempts::lock_payment_attempt_for_outcome(&mut held, identity.billing_scope_id(), identity.attempt_id()).await?;
+        let retained = apply_subscription_renewal_gateway_outcome(harness.pool(), &UnavailableCoordinator, &renewal, &sale).await?;
+        assert_eq!(retained.attempt().status(), PaymentAttemptStatus::Pending);
+        assert!(retained.decision().has_charge_awaiting_reversal);
+        assert_eq!(retained.decision().outcome, syrup_rail::SubscriptionPaymentOutcome::ParkedApproval(syrup_rail::ApprovalPark::ExpiredPeriod));
+        held.rollback().await?;
+        let durable = apply_subscription_renewal_gateway_outcome(harness.pool(), &UnavailableCoordinator, &renewal, &sale).await?;
+        assert_eq!(durable.decision(), retained.decision());
+        assert_eq!(durable.attempt().status(), PaymentAttemptStatus::Pending);
+        let events_before_decline = harness.events.lock().await.len();
+        let stale_decline = apply_subscription_renewal_gateway_outcome(
+            harness.pool(), &SnapshotCoordinator(Mutex::new(Some(stale))), &renewal, &declined_outcome("late-decline"),
+        ).await;
+        assert!(matches!(stale_decline, Err(SubscriptionEnrollmentApplicationError::Sql(sqlx::Error::InvalidArgument(_)))));
+        sqlx::query("DROP TRIGGER reject_review ON billing_payment_attempts").execute(harness.pool()).await?;
+        assert_eq!(harness.events.lock().await.len(), events_before_decline);
+        let declined = apply_subscription_renewal_gateway_outcome(
+            harness.pool(), &harness.permissive, &renewal, &declined_outcome("late-decline"),
+        ).await?;
+        assert_eq!(declined.attempt().status(), PaymentAttemptStatus::Pending);
+        assert_eq!(declined.decision(), retained.decision());
+        assert_eq!(harness.events.lock().await.len(), events_before_decline);
+        sqlx::query("UPDATE billing_subscriptions SET initial_transaction_id = 'stale-renewal-anchor' WHERE id = $1")
+            .bind(subscription.as_uuid()).execute(harness.pool()).await?;
+        let replay = apply_subscription_renewal_gateway_outcome(harness.pool(), &harness.permissive, &renewal, &sale).await?;
+        assert_eq!(replay.decision().outcome, syrup_rail::SubscriptionPaymentOutcome::ParkedApproval(syrup_rail::ApprovalPark::ExpiredPeriod));
+        let charges = attempt_charges(harness.pool(), identity.attempt_id()).await?;
+        assert_eq!(charges[0].2.as_deref(), Some(EXPIRED_APPROVAL));
+        Ok::<_, Box<dyn Error>>(())
+    }.await;
+    let cleanup = harness.cleanup().await;
+    result?;
+    cleanup
+}
+
+#[tokio::test]
+async fn renewal_admission_waits_for_an_independent_charge() -> Result<(), Box<dyn Error>> {
+    let harness = Harness::start("renew_charge").await?;
+    let result = async {
+        let (_, subscription) = harness.trial(suspend_policy()?, "renew-charge").await?;
+        let start = harness
+            .due_period_ending_in(subscription, ChronoDuration::hours(3))
+            .await?;
+        let pool = harness.pool();
+        let mut reserve = pool.begin().await?;
+        let SubscriptionRenewalReservationOutcome::Reserved(reservation, attempt) =
+            reserve_subscription_renewal_in_transaction(
+                &mut reserve,
+                harness.renewal(subscription, start),
+                &harness.gateway,
+                GatewayAccountMode::Live,
+            )
+            .await?
+        else {
+            return Err("expected prepared renewal".into());
+        };
+        reserve.commit().await?;
+        let mut writer = pool.begin().await?;
+        crate::processor_charges::retain_approved_charge(
+            &mut writer,
+            &attempt,
+            approved_outcome("independent-sale").evidence(),
+            crate::processor_charges::LockFreeApprovalPolicy::Reconcile,
+        )
+        .await?;
+        let mut admission = pool.begin().await?;
+        let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *admission)
+            .await?;
+        let (decision, release) = tokio::join!(
+            crate::admit_subscription_renewal_submission_in_transaction(
+                &mut admission,
+                &reservation
+            ),
+            crate::test_support::commit_after_lock_wait(writer, pid)
+        );
+        release?;
+        let syrup_rail::SubscriptionRenewalSubmissionOutcome::AlreadyAdmitted(current) = decision?
+        else {
+            return Err("renewal issued authority after an independent charge".into());
+        };
+        assert_eq!(
+            current.phase(),
+            syrup_rail::PaymentAttemptPhase::OutcomeUnknown
+        );
+        assert!(current.is_locally_expirable());
+        assert!(current.state().timestamps().submitted_at().is_none());
+        admission.rollback().await?;
+        // A stale local renewal normally becomes dispatchable. An expiry recorded
+        // only on its independent charge must still block this exact period.
+        sqlx::query("UPDATE billing_payment_attempts SET created_at = now() - interval '31 minutes' WHERE id = $1")
+            .bind(attempt.identity().attempt_id().as_uuid()).execute(pool).await?;
+        for parked in [false, true] {
+            if parked {
+                sqlx::query("UPDATE billing_processor_charges SET progression_state = 'external_reversal_required',
+                    external_reversal_required_at = now(), reconciliation_required_at = NULL, state_code = $2 WHERE attempt_id = $1")
+                    .bind(attempt.identity().attempt_id().as_uuid()).bind(EXPIRED_APPROVAL).execute(pool).await?;
+            }
+            let mut reader = pool.begin().await?;
+            assert_eq!(crate::renewal_attempt_state(&mut reader, subscription, start, None).await?.has_blocking_attempt, parked);
+            reader.commit().await?;
+            assert_eq!(crate::due_renewals(pool).await?.iter().any(|d| d.subscription_id() == subscription), !parked);
+        }
+        Ok::<_, Box<dyn Error>>(())
+    }
+    .await;
+    harness.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+async fn expired_sale_with_a_different_transaction_leaves_declined_enrollment_closed()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::start("pe_terminal_init").await?;
+    let result = async {
+        let (_, enrollment) =
+            expired_restart(&harness, "late-declined-restart", RestartOutcome::Declined).await?;
+        let id = enrollment.identity().attempt_id();
+        let original = attempt_disposition(harness.pool(), id).await?;
+        let sale = approved_outcome("late_declined_restart_sale");
+        for coordinator in [&harness.enforcing, &harness.permissive] {
+            let payment = apply_subscription_enrollment_gateway_outcome(
+                harness.pool(),
+                coordinator,
+                &enrollment,
+                &sale,
+            )
+            .await?;
+            assert!(payment.subscription().is_none());
+            assert!(payment.decision().has_charge_awaiting_reversal);
+            assert_eq!(attempt_disposition(harness.pool(), id).await?, original);
+        }
+        let charges = attempt_charges(harness.pool(), id).await?;
+        assert_eq!(charges.len(), 1);
+        assert_eq!(charges[0].2.as_deref(), Some(EXPIRED_APPROVAL));
+        assert!(matches!(
+            attest_refund(&harness, charges[0].0, "late_declined_restart_sale").await?,
+            ExternalReversalAttestationOutcome::Attested { .. }
+        ));
+        assert_eq!(attempt_disposition(harness.pool(), id).await?, original);
+        Ok::<_, Box<dyn Error>>(())
+    }
+    .await;
+    harness.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+async fn replay_of_reversed_additional_sale_leaves_primary_enrollment_open()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::start("reversed_extra").await?;
+    let result = async {
+        let (_, enrollment) = expired_restart(&harness, "reversed-extra", RestartOutcome::AwaitingResponse).await?;
+        let primary = approved_outcome("original-sale");
+        let extra = approved_outcome("extra-sale");
+        let id = enrollment.identity().attempt_id();
+        for sale in [&primary, &extra] {
+            crate::store_compensating_processor_charge(harness.pool(), id, enrollment.gateway_order_id(), sale.evidence()).await?;
+        }
+        let charge = sqlx::query_scalar("SELECT id FROM billing_processor_charges WHERE attempt_id = $1 AND charge_role = 'additional'")
+            .bind(id.as_uuid()).fetch_one(harness.pool()).await?;
+        assert!(matches!(attest_refund(&harness, charge, "extra-sale").await?, ExternalReversalAttestationOutcome::Attested { .. }));
+        let replay = apply_subscription_enrollment_gateway_outcome(harness.pool(), &harness.permissive, &enrollment, &extra).await?;
+        assert_eq!(replay.attempt().status(), PaymentAttemptStatus::Pending);
+        assert!(!replay.decision().has_charge_awaiting_reversal);
+        assert!(!replay.has_unattached_approved_evidence());
+        let primary = apply_subscription_enrollment_gateway_outcome(harness.pool(), &harness.permissive, &enrollment, &primary).await?;
+        assert!(primary.subscription().is_some());
+        Ok::<_, Box<dyn Error>>(())
+    }.await;
+    harness.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+async fn attestation_closes_a_legacy_reopened_initial_expiry_park() -> Result<(), Box<dyn Error>> {
+    let harness = Harness::start("legacy_expiry").await?;
+    let result = async {
+        let (_, enrollment) = expired_restart(&harness, "legacy-expiry", RestartOutcome::Declined).await?;
+        let id = enrollment.identity().attempt_id();
+        let sale = approved_outcome("legacy-late-sale");
+        apply_subscription_enrollment_gateway_outcome(harness.pool(), &harness.enforcing, &enrollment, &sale).await?;
+        let charge = attempt_charges(harness.pool(), id).await?[0].0;
+        // The released writer reopened the declined row and retained both its transaction ID and resolved_at.
+        let reopen = || sqlx::query("UPDATE billing_payment_attempts SET status = 'review_required',
+            resolution_code = 'subscription_approved_period_expired' WHERE id = $1 AND resolved_at IS NOT NULL")
+            .bind(id.into_uuid()).execute(harness.pool());
+        assert_eq!(reopen().await?.rows_affected(), 1);
+        let ExternalReversalAttestationOutcome::Attested { attempt, .. } = attest_refund(&harness, charge, "legacy-late-sale").await? else {
+            return Err("expected attested legacy charge".into());
+        };
+        assert_eq!(attempt.status(), PaymentAttemptStatus::Failed);
+        assert_eq!(attempt.state().processor_evidence().transaction_id().unwrap().expose(), "legacy-expiry_decline");
+        assert_eq!(reopen().await?.rows_affected(), 1);
+        let ExternalReversalAttestationOutcome::Replayed { attempt, .. } = attest_refund(&harness, charge, "legacy-late-sale").await? else {
+            return Err("expected replay of legacy attestation".into());
+        };
+        assert_eq!(attempt.status(), PaymentAttemptStatus::Failed);
+        Ok::<_, Box<dyn Error>>(())
+    }.await;
+    harness.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+async fn attempt_locked_renewal_compensation_routes_a_conflicting_sale_to_reversal()
+-> Result<(), Box<dyn Error>> {
+    let harness = Harness::start("locked_conflict").await?;
+    let result = async {
+        let (subscriber, subscription) = harness.trial(suspend_policy()?, "charge-conflict").await?;
+        let start = harness.due_period_ending_in(subscription, ChronoDuration::hours(3)).await?;
+        let renewal = reserve_and_admit_renewal(harness.pool(), &harness.gateway, harness.renewal(subscription, start)).await?;
+        sqlx::query("UPDATE billing_payment_attempts SET status = 'unknown', gateway_transaction_id = 'original-renewal' WHERE id = $1")
+            .bind(renewal.identity().attempt_id().into_uuid()).execute(harness.pool()).await?;
+        let mut held = harness.pool().begin().await?;
+        crate::attempts::lock_subscription_aggregate(&mut held, subscriber, renewal.plan_key()).await?;
+        let sale = approved_outcome("other-renewal");
+        let retained = apply_subscription_renewal_gateway_outcome(harness.pool(), &UnavailableCoordinator, &renewal, &sale).await?;
+        assert_eq!(retained.attempt().reversal_review(), Some(syrup_rail::ChargeReversalReview::Additional));
+        assert_eq!(retained.decision().outcome, syrup_rail::SubscriptionPaymentOutcome::ConfirmationPending);
+        assert!(retained.decision().has_charge_awaiting_reversal);
+        held.rollback().await?;
+        Ok::<_, Box<dyn Error>>(())
+    }.await;
+    harness.cleanup().await?;
+    result
+}

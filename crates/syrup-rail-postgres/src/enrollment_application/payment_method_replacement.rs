@@ -9,18 +9,15 @@ use syrup_rail::{
     GatewayPaymentOutcome, GatewayPaymentStatus, GatewayProviderKey,
     GatewayStorePaymentMethodRequest, PaymentAttempt, PaymentAttemptId, PaymentAttemptStatus,
     PaymentCardDisplay, PaymentMethodId, PaymentResolutionCode, ProcessorChargeProgression,
-    ProcessorChargeRole, ProcessorEvidence, ReplaceSubscriptionPaymentMethod,
-    SubscriptionEnrollmentPaymentResult, SubscriptionPaymentMethodReplacement,
-    SubscriptionPaymentMethodReplacementSubmissionOutcome,
+    ProcessorEvidence, ReplaceSubscriptionPaymentMethod, SubscriptionEnrollmentPaymentResult,
+    SubscriptionPaymentMethodReplacement, SubscriptionPaymentMethodReplacementSubmissionOutcome,
     SubscriptionPaymentMethodReplacementSubmissionRejection,
 };
 
 use crate::{
     BillingTransactionCoordinator, BillingTransactionSubjectState,
     attempts::find_payment_attempt_by_id_on_connection,
-    processor_charges::{
-        LockFreeApprovedEvidenceTerms, ObservedCharge, observe_processor_charge, transition_charge,
-    },
+    processor_charges::{ObservedCharge, observe_processor_charge, transition_charge},
 };
 
 use super::{
@@ -35,9 +32,9 @@ use super::{
     is_retryable_evidence_error, load_applied_subscription, load_subscription,
     lock_expected_reservation_attempt, lock_payment_method_domain, lock_subscription_aggregate,
     mark_attempt_approved, mutation_error_evidence, park_locked_attempt,
-    payment_result_for_attempt, persist_approved_evidence_without_attempt_lock,
-    reconcile_non_approved_evidence, resolve_locked_outcome, resolve_pool_outcome,
-    set_application_timeouts, stop_conflicting_subscription_approval, upsert_payment_method,
+    payment_result_for_attempt, reconcile_non_approved_evidence, resolve_locked_outcome,
+    resolve_pool_outcome, set_application_timeouts, stop_conflicting_subscription_approval,
+    upsert_payment_method,
 };
 
 mod approval;
@@ -520,7 +517,7 @@ async fn apply_locked_reconciled_payment_method_replacement_decision(
                 let parked = park_locked_payment_method_replacement_approved_outcome(
                     connection,
                     attempt,
-                    outcome.evidence(),
+                    &approved_evidence,
                     PAYMENT_METHOD_REPLACEMENT_INCOMPLETE_APPROVAL_TEXT,
                 )
                 .await?;
@@ -681,9 +678,13 @@ async fn park_payment_method_replacement_approved_outcome(
     approved_evidence: &ApprovedProcessorEvidence,
     message: &'static str,
 ) -> Result<SubscriptionEnrollmentPaymentResult, SubscriptionEnrollmentApplicationError> {
-    let evidence = approved_evidence.evidence();
-    match try_park_payment_method_replacement_approved_outcome(pool, reservation, evidence, message)
-        .await
+    match try_park_payment_method_replacement_approved_outcome(
+        pool,
+        reservation,
+        approved_evidence,
+        message,
+    )
+    .await
     {
         Ok(result) => Ok(result),
         Err(_) => {
@@ -730,38 +731,26 @@ async fn recover_payment_method_replacement_approved_evidence(
     reservation: &SubscriptionPaymentMethodReplacement,
     approved_evidence: &ApprovedProcessorEvidence,
 ) -> Result<SubscriptionEnrollmentPaymentResult, SubscriptionEnrollmentApplicationError> {
-    observe_payment_method_replacement_approved_evidence_with_retry(
+    let id = super::record_subscription_approval_with_retry(
         pool,
-        reservation,
+        OutcomeReservation::PaymentMethodReplacement(reservation),
         approved_evidence.evidence(),
+        syrup_rail::SubscriptionPeriodExpiryPolicy::Disabled,
     )
     .await?;
-    let mut transaction = pool.begin().await?;
-    let attempt = find_payment_attempt_by_id_on_connection(
-        &mut transaction,
-        reservation.identity().billing_scope_id(),
-        reservation.identity().attempt_id(),
+    super::subscription_result_after_observation(
+        &mut *pool.acquire().await?,
+        reservation.identity(),
+        id,
+        approved_evidence,
     )
-    .await?
-    .ok_or(SubscriptionEnrollmentApplicationError::InvalidState(
-        INVALID_APPLICATION_STATE,
-    ))?;
-    let result = if attempt.status() == PaymentAttemptStatus::Approved {
-        payment_result_for_attempt(&mut transaction, attempt).await?
-    } else {
-        SubscriptionEnrollmentPaymentResult::confirmation_pending(
-            attempt,
-            approved_evidence.clone(),
-        )?
-    };
-    transaction.commit().await?;
-    Ok(result)
+    .await
 }
 
 async fn try_park_payment_method_replacement_approved_outcome(
     pool: &PgPool,
     reservation: &SubscriptionPaymentMethodReplacement,
-    evidence: &ProcessorEvidence,
+    approved: &ApprovedProcessorEvidence,
     message: &'static str,
 ) -> Result<SubscriptionEnrollmentPaymentResult, SubscriptionEnrollmentApplicationError> {
     let mut transaction = pool.begin().await?;
@@ -774,7 +763,7 @@ async fn try_park_payment_method_replacement_approved_outcome(
     let result = park_locked_payment_method_replacement_approved_outcome(
         &mut transaction,
         attempt,
-        evidence,
+        approved,
         message,
     )
     .await?;
@@ -819,7 +808,9 @@ async fn try_park_reconciled_payment_method_replacement_approved_outcome(
             park_locked_payment_method_replacement_approved_outcome(
                 &mut transaction,
                 attempt,
-                outcome.evidence(),
+                &outcome.approved_evidence().ok_or(
+                    SubscriptionEnrollmentApplicationError::InvalidState(INVALID_APPLICATION_STATE),
+                )?,
                 message,
             )
             .await?
@@ -846,89 +837,34 @@ async fn try_park_reconciled_payment_method_replacement_approved_outcome(
 async fn park_locked_payment_method_replacement_approved_outcome(
     connection: &mut PgConnection,
     attempt: PaymentAttempt,
-    evidence: &ProcessorEvidence,
+    approved: &ApprovedProcessorEvidence,
     message: &'static str,
 ) -> Result<SubscriptionEnrollmentPaymentResult, SubscriptionEnrollmentApplicationError> {
-    let attempt = if attempt.status() == PaymentAttemptStatus::Approved {
-        observe_processor_charge(
-            &mut *connection,
-            &attempt,
-            evidence,
-            ProcessorChargeProgression::Applied,
-        )
-        .await?;
-        attempt
-    } else if attempt.status().is_terminal() {
-        observe_processor_charge(
-            &mut *connection,
-            &attempt,
-            evidence,
-            ProcessorChargeProgression::ReconciliationRequired,
-        )
-        .await?;
-        attempt
-    } else {
-        let observation = observe_processor_charge(
-            &mut *connection,
-            &attempt,
-            evidence,
-            ProcessorChargeProgression::Pending,
-        )
-        .await?;
-        let message = match observation {
-            ObservedCharge::Owned(_) => message,
-            ObservedCharge::OwnedByOtherAttempt => {
-                "The approved gateway transaction is already owned by another payment attempt."
-            }
-        };
-        park_locked_attempt(&mut *connection, &attempt, evidence, None, message).await?
-    };
-    payment_result_for_attempt(connection, attempt).await
-}
-
-async fn observe_payment_method_replacement_approved_evidence_with_retry(
-    pool: &PgPool,
-    reservation: &SubscriptionPaymentMethodReplacement,
-    evidence: &ProcessorEvidence,
-) -> Result<(), SubscriptionEnrollmentApplicationError> {
-    for attempt_index in 0..APPROVED_EVIDENCE_WRITE_ATTEMPTS {
-        let result = async {
-            let mut transaction = pool.begin().await?;
-            set_application_timeouts(&mut transaction).await?;
-            let attempt = lock_expected_reservation_attempt(
-                &mut transaction,
-                OutcomeReservation::PaymentMethodReplacement(reservation),
-            )
-            .await?;
-            observe_processor_charge(
-                &mut transaction,
-                &attempt,
-                evidence,
-                ProcessorChargeProgression::Pending,
-            )
-            .await?;
-            transaction.commit().await?;
-            Ok::<(), SubscriptionEnrollmentApplicationError>(())
-        }
-        .await;
-        match result {
-            Ok(()) => return Ok(()),
-            Err(error)
-                if is_retryable_evidence_error(&error)
-                    && attempt_index + 1 < APPROVED_EVIDENCE_WRITE_ATTEMPTS =>
-            {
-                tokio::time::sleep(APPROVED_EVIDENCE_RETRY_DELAY).await;
-            }
-            Err(error) if is_retryable_evidence_error(&error) => break,
-            Err(error) => return Err(error),
-        }
+    let evidence = approved.evidence();
+    if attempt.status() == PaymentAttemptStatus::Approved {
+        let applied =
+            crate::processor_charges::observe_applied_charge(connection, &attempt, evidence)
+                .await?;
+        return payment_result_for_attempt(connection, applied).await;
     }
-    // A payment-method replacement has no billing period to expire.
-    persist_approved_evidence_without_attempt_lock(
-        pool,
-        LockFreeApprovedEvidenceTerms::payment_method_replacement(reservation),
-        evidence,
-        crate::processor_charges::LockFreeApprovalPolicy::Reconcile,
+    let progression = if attempt.status().is_terminal() {
+        ProcessorChargeProgression::ReconciliationRequired
+    } else {
+        ProcessorChargeProgression::Pending
+    };
+    let observation = observe_processor_charge(connection, &attempt, evidence, progression).await?;
+    if attempt.status().is_resolvable() {
+        let ObservedCharge::Owned(charge) = observation else {
+            let parked = super::park_foreign_approval(connection, &attempt).await?;
+            return payment_result_for_attempt(connection, parked).await;
+        };
+        park_locked_attempt(connection, &attempt, charge, evidence, None, message).await?;
+    }
+    super::subscription_result_after_observation(
+        connection,
+        attempt.identity(),
+        observation.owned_id()?,
+        approved,
     )
     .await
 }

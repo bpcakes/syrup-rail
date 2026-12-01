@@ -158,3 +158,81 @@ pub(crate) fn reconcile_non_approved_evidence(
 fn identifiers_conflict<T: Eq>(persisted: Option<&T>, observed: Option<&T>) -> bool {
     matches!((persisted, observed), (Some(persisted), Some(observed)) if persisted != observed)
 }
+
+pub(super) const ADDITIONAL_APPROVED_CHARGE_TEXT: &str =
+    "An additional approved charge requires manual reversal review.";
+pub(super) const ADDITIONAL_APPROVED_VALIDATION_TEXT: &str =
+    "An additional approved stored-method result requires manual review.";
+pub(super) const FOREIGN_APPROVAL_TEXT: &str =
+    "The approved gateway transaction is already owned by another payment attempt.";
+
+/// Earlier writers prepended the local review reason to the response text.
+/// Recognize that persisted representation for sparse approvals on replay.
+pub(crate) fn matches_legacy_approval_note(
+    attempt: &PaymentAttempt,
+    stored: &str,
+    observed: Option<&GatewayDiagnostic>,
+) -> bool {
+    let notes: &[&str] = match attempt.kind() {
+        PaymentAttemptKind::SubscriptionInitial => &[
+            INCOMPLETE_APPROVAL_TEXT,
+            FOREIGN_APPROVAL_TEXT,
+            TERMINAL_APPROVAL_RACE_TEXT,
+            ADDITIONAL_APPROVED_CHARGE_TEXT,
+            APPROVED_STORAGE_FAILURE_TEXT,
+            CURRENT_GRANT_CONFLICT_TEXT,
+            CURRENT_SUBSCRIPTION_CONFLICT_TEXT,
+            PERIOD_EXPIRED_APPROVAL_TEXT,
+        ],
+        PaymentAttemptKind::SubscriptionRenewal => &[
+            RENEWAL_INCOMPLETE_APPROVAL_TEXT,
+            FOREIGN_APPROVAL_TEXT,
+            ADDITIONAL_APPROVED_CHARGE_TEXT,
+            RENEWAL_APPROVED_STORAGE_FAILURE_TEXT,
+            RENEWAL_STALE_STATE_TEXT,
+            PERIOD_EXPIRED_APPROVAL_TEXT,
+        ],
+        PaymentAttemptKind::SubscriptionRecovery => &[
+            RECOVERY_INCOMPLETE_APPROVAL_TEXT,
+            FOREIGN_APPROVAL_TEXT,
+            ADDITIONAL_APPROVED_CHARGE_TEXT,
+            RECOVERY_APPROVED_STORAGE_FAILURE_TEXT,
+            RECOVERY_STALE_STATE_TEXT,
+            PERIOD_EXPIRED_APPROVAL_TEXT,
+        ],
+        PaymentAttemptKind::SubscriptionPaymentMethodUpdate => &[
+            PAYMENT_METHOD_REPLACEMENT_INCOMPLETE_APPROVAL_TEXT,
+            FOREIGN_APPROVAL_TEXT,
+            ADDITIONAL_APPROVED_VALIDATION_TEXT,
+            PAYMENT_METHOD_REPLACEMENT_STORAGE_FAILURE_TEXT,
+            PAYMENT_METHOD_REPLACEMENT_STALE_STATE_TEXT,
+        ],
+        PaymentAttemptKind::HostCharge => &[
+            FOREIGN_APPROVAL_TEXT,
+            crate::host_charge_application::APPROVED_STORAGE_FAILURE_TEXT,
+            crate::host_charge_application::APPROVED_STALE_TARGET_TEXT,
+        ],
+    };
+    let mut remaining = stored;
+    loop {
+        let prefix = &stored[..stored.len() - remaining.len()];
+        for note in notes {
+            let text = match observed {
+                Some(observed) => format!("{prefix}{note} {}", observed.expose()),
+                None => format!("{prefix}{note}"),
+            };
+            // PostgreSQL LEFT bounded characters before the row codec bounded UTF-8 bytes.
+            let rendered: String = text.chars().take(512).collect();
+            if GatewayDiagnostic::new(&rendered).expose() == stored {
+                return true;
+            }
+        }
+        let Some(suffix) = notes
+            .iter()
+            .find_map(|note| remaining.strip_prefix(note)?.strip_prefix(' '))
+        else {
+            return false;
+        };
+        remaining = suffix;
+    }
+}

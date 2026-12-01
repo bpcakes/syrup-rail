@@ -1,5 +1,380 @@
 use super::*;
 
+/// A decline or return to prepared must serialize with both insertion and
+/// identification of the primary sale before deciding whether expiry is final.
+pub(super) async fn lock_reservation_for_resolution(
+    connection: &mut PgConnection,
+    reservation: OutcomeReservation<'_>,
+) -> Result<PaymentAttempt, SubscriptionEnrollmentApplicationError> {
+    crate::attempts::require_statement_snapshots(connection).await?;
+    let identity = reservation.identity();
+    let status = sqlx::query_scalar::<_, String>(
+        "SELECT status FROM billing_payment_attempts
+         WHERE billing_scope_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(identity.billing_scope_id().as_uuid())
+    .bind(identity.attempt_id().as_uuid())
+    .fetch_optional(&mut *connection)
+    .await?
+    .ok_or(SubscriptionEnrollmentApplicationError::InvalidState(
+        INVALID_APPLICATION_STATE,
+    ))?;
+    let status = status.parse::<PaymentAttemptStatus>().map_err(|_| {
+        SubscriptionEnrollmentApplicationError::InvalidState(INVALID_APPLICATION_STATE)
+    })?;
+    if status.is_resolvable() {
+        sqlx::query(
+            "SELECT id FROM billing_processor_charges
+             WHERE attempt_id = $1 AND charge_role = 'primary' FOR UPDATE",
+        )
+        .bind(identity.attempt_id().as_uuid())
+        .execute(&mut *connection)
+        .await?;
+    }
+    find_payment_attempt_by_id_on_connection(
+        connection,
+        identity.billing_scope_id(),
+        identity.attempt_id(),
+    )
+    .await?
+    .filter(|attempt| reservation.matches_attempt(attempt))
+    .ok_or(SubscriptionEnrollmentApplicationError::InvalidState(
+        INVALID_APPLICATION_STATE,
+    ))
+}
+
+/// A late approval can create charge review work while the original renewal or
+/// recovery remains terminal dunning history.
+pub(super) async fn observe_terminal_subscription_charge(
+    connection: &mut PgConnection,
+    attempt: PaymentAttempt,
+    approved: &syrup_rail::ApprovedProcessorEvidence,
+    expired_period_end: Option<DateTime<Utc>>,
+) -> Result<SubscriptionEnrollmentPaymentResult, SubscriptionEnrollmentApplicationError> {
+    let id = record_subscription_approval(
+        connection,
+        &attempt,
+        approved.evidence(),
+        expired_period_end,
+    )
+    .await?;
+    subscription_result_after_observation(connection, attempt.identity(), id, approved).await
+}
+
+/// A failed or declined recurring attempt stays terminal. Even when only the
+/// attempt lock is available, route an identified late sale to reversal review.
+async fn record_subscription_approval(
+    connection: &mut PgConnection,
+    attempt: &PaymentAttempt,
+    evidence: &ProcessorEvidence,
+    expired_period_end: Option<DateTime<Utc>>,
+) -> Result<Uuid, SubscriptionEnrollmentApplicationError> {
+    let observation =
+        crate::processor_charges::observe_compensating_charge(connection, attempt, evidence)
+            .await?;
+    let id = observation.owned_id()?;
+    if matches!(observation, ObservedCharge::Owned(charge) if charge.parked_for_expired_period()) {
+        // This path only owes durable evidence. The application owns the attempt update.
+        return Ok(id);
+    }
+    park_observed_approval_if_period_expired(
+        connection,
+        attempt,
+        &observation,
+        evidence,
+        expired_period_end,
+    )
+    .await?;
+    Ok(id)
+}
+
+pub(super) async fn record_subscription_approval_with_retry(
+    pool: &PgPool,
+    reservation: OutcomeReservation<'_>,
+    evidence: &ProcessorEvidence,
+    expiry_policy: syrup_rail::SubscriptionPeriodExpiryPolicy,
+) -> Result<Uuid, SubscriptionEnrollmentApplicationError> {
+    for attempt_index in 0..APPROVED_EVIDENCE_WRITE_ATTEMPTS {
+        let result = async {
+            let mut transaction = pool.begin().await?;
+            set_application_timeouts(&mut transaction).await?;
+            let attempt = lock_expected_reservation_attempt(&mut transaction, reservation).await?;
+            let expired_period_end = period_end_for_approval(reservation, &attempt, expiry_policy)?;
+            let id = record_subscription_approval(
+                &mut transaction,
+                &attempt,
+                evidence,
+                expired_period_end,
+            )
+            .await?;
+            transaction.commit().await?;
+            Ok(id)
+        }
+        .await;
+        match result {
+            Ok(id) => return Ok(id),
+            Err(error)
+                if is_retryable_evidence_error(&error)
+                    && attempt_index + 1 < APPROVED_EVIDENCE_WRITE_ATTEMPTS =>
+            {
+                tokio::time::sleep(APPROVED_EVIDENCE_RETRY_DELAY).await;
+            }
+            Err(error) if is_retryable_evidence_error(&error) => break,
+            Err(error) => return Err(error),
+        }
+    }
+    persist_approved_evidence_without_attempt_lock(pool, reservation, evidence, expiry_policy).await
+}
+
+fn period_end_for_approval(
+    reservation: OutcomeReservation<'_>,
+    attempt: &PaymentAttempt,
+    expiry_policy: syrup_rail::SubscriptionPeriodExpiryPolicy,
+) -> Result<Option<DateTime<Utc>>, SubscriptionEnrollmentApplicationError> {
+    if !expiry_policy.rejects_expired_periods() {
+        return Ok(None);
+    }
+    Ok(match reservation {
+        OutcomeReservation::Initial(initial) => {
+            Some(initial::initial_period_end(attempt, initial)?)
+        }
+        OutcomeReservation::Recovery(recovery) => Some(*recovery.period().end_at()),
+        OutcomeReservation::Renewal(renewal) => Some(*renewal.period().end_at()),
+        OutcomeReservation::PaymentMethodReplacement(_) => None,
+    })
+}
+
+pub(super) async fn persist_approved_evidence_without_attempt_lock(
+    pool: &PgPool,
+    reservation: OutcomeReservation<'_>,
+    evidence: &ProcessorEvidence,
+    expiry_policy: syrup_rail::SubscriptionPeriodExpiryPolicy,
+) -> Result<Uuid, SubscriptionEnrollmentApplicationError> {
+    let mut transaction = pool.begin().await?;
+    set_application_timeouts(&mut transaction).await?;
+    let identity = reservation.identity();
+    let attempt = find_payment_attempt_by_id_on_connection(
+        &mut transaction,
+        identity.billing_scope_id(),
+        identity.attempt_id(),
+    )
+    .await?
+    .filter(|attempt| reservation.matches_attempt(attempt))
+    .ok_or(SubscriptionEnrollmentApplicationError::InvalidState(
+        INVALID_APPLICATION_STATE,
+    ))?;
+    let policy = if let Some(end) = period_end_for_approval(reservation, &attempt, expiry_policy)?
+        && crate::period_expiry::period_has_expired_at_database_time(&mut transaction, end).await?
+    {
+        crate::processor_charges::LockFreeApprovalPolicy::ReverseExpiredPeriod
+    } else {
+        crate::processor_charges::LockFreeApprovalPolicy::Reconcile
+    };
+    match crate::processor_charges::retain_approved_charge(
+        &mut transaction,
+        &attempt,
+        evidence,
+        policy,
+    )
+    .await?
+    {
+        LockFreeApprovedEvidenceOutcome::Persisted(id)
+        | LockFreeApprovedEvidenceOutcome::ExactReplay(id) => {
+            transaction.commit().await?;
+            Ok(id)
+        }
+        LockFreeApprovedEvidenceOutcome::OwnedByOtherAttempt => {
+            Err(SubscriptionEnrollmentApplicationError::InvalidState(
+                crate::processor_charges::FOREIGN_APPROVAL,
+            ))
+        }
+        LockFreeApprovedEvidenceOutcome::NotDurable => {
+            Err(SubscriptionEnrollmentApplicationError::ApprovedEvidenceNotDurable)
+        }
+    }
+}
+
+/// The host transaction failed. Apply the same terminal charge policy under
+/// the subscription aggregate lock as a foreground renewal or recovery.
+pub(super) async fn try_park_recurring_approval(
+    pool: &PgPool,
+    reservation: OutcomeReservation<'_>,
+    approved: &syrup_rail::ApprovedProcessorEvidence,
+    message: &'static str,
+    expired_period_end: Option<DateTime<Utc>>,
+) -> Result<SubscriptionEnrollmentPaymentResult, SubscriptionEnrollmentApplicationError> {
+    let mut transaction = pool.begin().await?;
+    set_application_timeouts(&mut transaction).await?;
+    lock_subscription_aggregate(
+        &mut transaction,
+        reservation.identity().subscriber_id(),
+        reservation.plan_key(),
+    )
+    .await?;
+    let attempt = lock_expected_reservation_attempt(&mut transaction, reservation).await?;
+    let result = if attempt.status() == PaymentAttemptStatus::Approved {
+        let attempt = crate::processor_charges::observe_applied_charge(
+            &mut transaction,
+            &attempt,
+            approved.evidence(),
+        )
+        .await?;
+        payment_result_for_attempt(&mut transaction, attempt).await?
+    } else if attempt.status().is_terminal() {
+        observe_terminal_subscription_charge(
+            &mut transaction,
+            attempt,
+            approved,
+            expired_period_end,
+        )
+        .await?
+    } else {
+        park_compensated_approved_attempt(
+            &mut transaction,
+            &attempt,
+            approved,
+            message,
+            expired_period_end,
+        )
+        .await?
+    };
+    transaction.commit().await?;
+    Ok(result)
+}
+
+/// Only the matching charge can settle this observation. Both foreground
+/// application and compensation read the same persisted disposition.
+pub(super) async fn subscription_result_after_observation(
+    connection: &mut PgConnection,
+    identity: PaymentAttemptIdentity,
+    charge_id: Uuid,
+    approved: &syrup_rail::ApprovedProcessorEvidence,
+) -> Result<SubscriptionEnrollmentPaymentResult, SubscriptionEnrollmentApplicationError> {
+    let snapshot =
+        crate::processor_charges::attempt_with_observed_charge(connection, identity, charge_id)
+            .await?;
+    match snapshot.observation(approved) {
+        Some(observation) => Ok(
+            SubscriptionEnrollmentPaymentResult::not_applied_with_observation(
+                snapshot.attempt,
+                Some(observation),
+            )?,
+        ),
+        None => payment_result_for_attempt(connection, snapshot.attempt).await,
+    }
+}
+
+/// Persist both dispositions together, then project the same owned charge used
+/// by lock-free compensation when forming the foreground result.
+pub(super) async fn park_subscription_charge(
+    connection: &mut PgConnection,
+    attempt: &PaymentAttempt,
+    approved: &syrup_rail::ApprovedProcessorEvidence,
+    charge: ChargeRecord,
+    progression: ProcessorChargeProgression,
+    reason: Option<PaymentResolutionCode>,
+    message: &'static str,
+) -> Result<
+    (SubscriptionEnrollmentPaymentResult, Option<BillingEvent>),
+    SubscriptionEnrollmentApplicationError,
+> {
+    if !charge.is_externally_reversed() {
+        crate::processor_charges::transition_charge(connection, charge.id, progression, reason)
+            .await?;
+        park_locked_attempt(
+            connection,
+            attempt,
+            charge,
+            approved.evidence(),
+            reason,
+            message,
+        )
+        .await?;
+    }
+    Ok((
+        subscription_result_after_observation(connection, attempt.identity(), charge.id, approved)
+            .await?,
+        None,
+    ))
+}
+
+/// Record the ownership conflict without copying another attempt's gateway identifiers.
+pub(crate) async fn park_foreign_approval(
+    connection: &mut PgConnection,
+    attempt: &PaymentAttempt,
+) -> Result<PaymentAttempt, SubscriptionEnrollmentApplicationError> {
+    if attempt.status().is_terminal() {
+        return Err(SubscriptionEnrollmentApplicationError::InvalidState(
+            crate::processor_charges::FOREIGN_APPROVAL,
+        ));
+    }
+    persist_attempt_transition(
+        connection,
+        attempt,
+        attempt.state().processor_evidence(),
+        AttemptTransition::LateApprovalReview {
+            resolution_code: attempt.state().resolution_code(),
+            message: Some(FOREIGN_APPROVAL_TEXT),
+        },
+    )
+    .await
+    .map_err(map_attempt_transition_error)?;
+    Ok(crate::attempts::reload_payment_attempt(connection, attempt).await?)
+}
+
+pub(crate) async fn park_locked_attempt(
+    connection: &mut PgConnection,
+    attempt: &PaymentAttempt,
+    charge: ChargeRecord,
+    evidence: &ProcessorEvidence,
+    resolution_code: Option<PaymentResolutionCode>,
+    message: &'static str,
+) -> Result<(), SubscriptionEnrollmentApplicationError> {
+    if charge.is_externally_reversed()
+        || ((attempt.status().is_terminal() || resolution_code.is_some())
+            && !crate::processor_charges::is_attempt_sale(attempt, charge.role, evidence))
+    {
+        return Ok(());
+    }
+    // A generic application failure supplies no new disposition for a charge
+    // already parked with a specific reason. Its observation is durable.
+    if attempt.status() == PaymentAttemptStatus::ReviewRequired
+        && attempt.state().resolution_code().is_some()
+        && resolution_code.is_none()
+    {
+        return Ok(());
+    }
+    // A late approval is a separate processor observation. Its raw evidence is
+    // stored in the charge ledger before callers park the attempt, so replacing
+    // an existing attempt snapshot here would either erase a sparse durable
+    // identity or manufacture a cross-observation bundle. Only a still-pending
+    // attempt without an established gateway reference adopts this observation
+    // as its first attempt-level evidence.
+    let durable_evidence = attempt.state().processor_evidence();
+    let attempt_evidence = if charge.is_unreversed_primary()
+        && attempt.status() == PaymentAttemptStatus::Pending
+        && !durable_evidence.has_gateway_reference()
+    {
+        evidence
+    } else {
+        durable_evidence
+    };
+    persist_attempt_transition(
+        connection,
+        attempt,
+        attempt_evidence,
+        AttemptTransition::LateApprovalReview {
+            resolution_code,
+            // When the attempt keeps a different observation, keep the operator
+            // warning with that historical evidence. An attached approval already
+            // has its unmodified response on the attempt and its charge in the ledger.
+            message: (attempt_evidence != evidence).then_some(message),
+        },
+    )
+    .await
+    .map_err(map_attempt_transition_error)
+}
+
 pub(crate) async fn commit_rate_limit_cooldown(
     pool: &PgPool,
     reservation: OutcomeReservation<'_>,

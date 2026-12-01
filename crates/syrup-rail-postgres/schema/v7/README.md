@@ -85,6 +85,16 @@ scans the table. Writers do not stop.
    a build that requires v7, such as Syrup Rail 0.7.0, which records each
    response's AVS result.
 
+## Repairing historical charge disposition
+
+After every writer runs the payment-decision update, run
+`repair_terminal_charge_queue.sql` once with autocommit enabled. It requeues
+identified, positive charges still awaiting reconciliation after a decline or failure,
+after a grant conflict, or when the sale is additional or its transaction ID differs from the attempt’s. The ordinary account classifier verifies their disposition and routes
+them to reversal review. The script walks the charge primary key and commits
+every 250 rows inspected. A lock timeout or interrupted run can be retried from
+the beginning. Run it again after retiring an older writer used for rollback.
+
 ## Recovery
 
 Any failure before commit leaves schema v6 intact. After commit, any build

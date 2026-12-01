@@ -131,19 +131,26 @@ pub async fn fail_stale_unsubmitted_host_charges(
         .bind(policy.stale_after_seconds())
         .execute(&mut *transaction)
         .await;
-        let result = match result {
-            Ok(result) => result,
-            Err(error) if is_lock_not_available(&error) => {
+        let completed = async {
+            if result?.rows_affected() == 0 {
+                return Ok(false);
+            }
+            crate::processor_charges::promote_reversal_charges(
+                &mut transaction,
+                &[candidate.attempt_id],
+            )
+            .await?;
+            Ok(true)
+        }
+        .await;
+        match completed {
+            Ok(true) => {}
+            Err(error) if !is_lock_not_available(&error) => return Err(error.into()),
+            Ok(false) | Err(_) => {
                 transaction.rollback().await?;
                 summary.skipped += 1;
                 continue;
             }
-            Err(error) => return Err(error.into()),
-        };
-        if result.rows_affected() == 0 {
-            transaction.rollback().await?;
-            summary.skipped += 1;
-            continue;
         }
         transaction.commit().await?;
         summary.failed += 1;
@@ -178,7 +185,7 @@ async fn claim_stale_host_charge_candidates(
                     - ($4::bigint * interval '1 second')
             ORDER BY attempts.updated_at, attempts.created_at, attempts.id
             LIMIT $5
-            FOR UPDATE OF attempts SKIP LOCKED
+            FOR NO KEY UPDATE OF attempts SKIP LOCKED
         ), claimed_attempts AS (
             UPDATE billing_payment_attempts AS attempts
             SET updated_at = clock_timestamp()
@@ -219,12 +226,7 @@ async fn claim_stale_host_charge_candidates(
     Ok(candidates)
 }
 
-fn is_lock_not_available(error: &sqlx::Error) -> bool {
-    matches!(
-        error,
-        sqlx::Error::Database(error) if error.code().as_deref() == Some("55P03")
-    )
-}
+use crate::reconciliation::is_lock_not_available;
 
 #[cfg(test)]
 mod tests;

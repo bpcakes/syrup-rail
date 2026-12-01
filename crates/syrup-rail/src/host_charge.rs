@@ -2,13 +2,13 @@ use chrono::{DateTime, Utc};
 
 use crate::gateway::normalize_gateway_payment_diagnostics;
 use crate::{
-    ApprovalPark, ApprovedProcessorEvidence, BillingContact, BillingContactSnapshot,
-    BillingScopeId, ChargeAmount, GatewayAccountMode, GatewayConfigurationId,
-    GatewayPaymentDiagnostic, HostChargeTargetId, IdempotencyKey, PaymentAttempt,
-    PaymentAttemptFingerprint, PaymentAttemptId, PaymentAttemptIdentity, PaymentAttemptKind,
-    PaymentAttemptPhase, PaymentAttemptRequest, PaymentAttemptStatus, PaymentAttemptTarget,
-    PaymentResolutionCode, PaymentReversalKind, PaymentToken, ProcessorEvidence, ResolvedGateway,
-    SubscriberId,
+    ApprovalObservation, ApprovalPark, ApprovedProcessorEvidence, BillingContact,
+    BillingContactSnapshot, BillingScopeId, ChargeAmount, GatewayAccountMode,
+    GatewayConfigurationId, GatewayPaymentDiagnostic, HostChargeTargetId, IdempotencyKey,
+    PaymentAttempt, PaymentAttemptFingerprint, PaymentAttemptId, PaymentAttemptIdentity,
+    PaymentAttemptKind, PaymentAttemptPhase, PaymentAttemptRequest, PaymentAttemptStatus,
+    PaymentAttemptTarget, PaymentDecision, PaymentResolutionCode, PaymentReversalKind,
+    PaymentToken, ProcessorEvidence, ResolvedGateway, SubscriberId,
 };
 use thiserror::Error;
 
@@ -298,9 +298,11 @@ impl HostChargeTargetTransitionOutcome {
 /// submitted-pending, or non-parked `ReviewRequired` rows), parked approvals
 /// awaiting external reversal, and terminal failures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HostChargePaymentDecision {
+pub enum HostChargePaymentOutcome {
     /// The payment was approved and applied atomically to the host target.
     Paid,
+    /// Lifecycle reconciliation recorded a full reversal of the applied host charge.
+    Reversed(PaymentReversalKind),
     /// The attempt remains a token-free prepared reservation (`Pending` without
     /// `submitted_at`) and has not crossed the provider boundary.
     Prepared,
@@ -314,7 +316,7 @@ pub enum HostChargePaymentDecision {
     ParkedApproval(ApprovalPark),
     /// The attempt was deterministically stopped before provider submission.
     StoppedBeforeSubmission {
-        /// Canonical pre-submission stop code.
+        /// Reason recorded by the ledger.
         code: PaymentResolutionCode,
     },
     /// The processor deterministically declined the payment.
@@ -326,7 +328,10 @@ pub enum HostChargePaymentDecision {
         code: PaymentResolutionCode,
     },
     /// The attempt failed terminally without marking the target paid.
-    Failed,
+    Failed {
+        /// Whether the attempt ledger recorded admission to submission.
+        submission_recorded: bool,
+    },
 }
 
 /// Durable result of applying one host-target payment outcome.
@@ -337,14 +342,13 @@ pub enum HostChargePaymentDecision {
 #[derive(Clone, Debug)]
 pub struct HostChargePaymentResult {
     attempt: PaymentAttempt,
-    pending_confirmation_evidence: Option<ApprovedProcessorEvidence>,
+    observation: Option<ApprovalObservation>,
     observation_diagnostics: Vec<GatewayPaymentDiagnostic>,
 }
 
 impl PartialEq for HostChargePaymentResult {
     fn eq(&self, other: &Self) -> bool {
-        self.attempt == other.attempt
-            && self.pending_confirmation_evidence == other.pending_confirmation_evidence
+        self.attempt == other.attempt && self.observation == other.observation
     }
 }
 
@@ -360,25 +364,31 @@ pub enum HostChargePaymentResultBuildError {
 
 impl HostChargePaymentResult {
     pub fn new(attempt: PaymentAttempt) -> Result<Self, HostChargePaymentResultBuildError> {
-        require_host_charge_attempt(&attempt)?;
-        Ok(Self {
-            attempt,
-            pending_confirmation_evidence: None,
-            observation_diagnostics: Vec::new(),
-        })
+        Self::with_approval_observation(attempt, None)
     }
 
     pub fn confirmation_pending(
         attempt: PaymentAttempt,
         evidence: ApprovedProcessorEvidence,
     ) -> Result<Self, HostChargePaymentResultBuildError> {
+        Self::with_approval_observation(
+            attempt,
+            Some(ApprovalObservation::AwaitingConfirmation(evidence)),
+        )
+    }
+
+    /// Retains a separate observation with its recorded charge disposition.
+    pub fn with_approval_observation(
+        attempt: PaymentAttempt,
+        observation: Option<ApprovalObservation>,
+    ) -> Result<Self, HostChargePaymentResultBuildError> {
         require_host_charge_attempt(&attempt)?;
-        if attempt.status() == PaymentAttemptStatus::Approved {
+        if observation.is_some() && attempt.status() == PaymentAttemptStatus::Approved {
             return Err(HostChargePaymentResultBuildError::ConfirmationPendingAttemptApproved);
         }
         Ok(Self {
             attempt,
-            pending_confirmation_evidence: Some(evidence),
+            observation,
             observation_diagnostics: Vec::new(),
         })
     }
@@ -425,7 +435,7 @@ impl HostChargePaymentResult {
     }
 
     pub const fn status(&self) -> PaymentAttemptStatus {
-        if self.pending_confirmation_evidence.is_some() {
+        if self.observation.is_some() {
             PaymentAttemptStatus::Unknown
         } else {
             self.attempt.status()
@@ -433,37 +443,61 @@ impl HostChargePaymentResult {
     }
 
     pub fn processor_evidence(&self) -> &ProcessorEvidence {
-        self.pending_confirmation_evidence
+        self.observation
             .as_ref()
-            .map(ApprovedProcessorEvidence::evidence)
+            .map(ApprovalObservation::evidence)
             .unwrap_or_else(|| self.attempt.state().processor_evidence())
     }
 
     /// Returns the exhaustive payment decision for this host-charge result.
-    pub const fn decision(&self) -> HostChargePaymentDecision {
-        if self.pending_confirmation_evidence.is_some() {
-            return HostChargePaymentDecision::ConfirmationPending;
+    pub const fn decision(&self) -> PaymentDecision<HostChargePaymentOutcome> {
+        PaymentDecision::from_observation(self.outcome(), &self.attempt, self.observation.as_ref())
+    }
+
+    const fn outcome(&self) -> HostChargePaymentOutcome {
+        if ApprovalObservation::requires_confirmation(
+            self.observation.as_ref(),
+            self.attempt.phase(),
+        ) {
+            return HostChargePaymentOutcome::ConfirmationPending;
         }
         match self.attempt.phase() {
-            PaymentAttemptPhase::Approved => HostChargePaymentDecision::Paid,
-            PaymentAttemptPhase::Prepared => HostChargePaymentDecision::Prepared,
+            PaymentAttemptPhase::Approved => match self
+                .attempt
+                .state()
+                .lifecycle()
+                .state()
+                .full_reversal_kind()
+            {
+                Some(kind) => HostChargePaymentOutcome::Reversed(kind),
+                None => HostChargePaymentOutcome::Paid,
+            },
+            PaymentAttemptPhase::Prepared => HostChargePaymentOutcome::Prepared,
             PaymentAttemptPhase::SubmittedPending
             | PaymentAttemptPhase::OutcomeUnknown
             | PaymentAttemptPhase::UnsubmittedReview
             | PaymentAttemptPhase::SubmittedReviewRequired => {
-                HostChargePaymentDecision::ConfirmationPending
+                HostChargePaymentOutcome::ConfirmationPending
             }
             PaymentAttemptPhase::ParkedApproval(park) => {
-                HostChargePaymentDecision::ParkedApproval(park)
+                HostChargePaymentOutcome::ParkedApproval(park)
             }
             PaymentAttemptPhase::StoppedBeforeSubmission { code } => {
-                HostChargePaymentDecision::StoppedBeforeSubmission { code }
+                HostChargePaymentOutcome::StoppedBeforeSubmission { code }
             }
-            PaymentAttemptPhase::Declined => HostChargePaymentDecision::Declined,
+            // Only initial subscriptions carry the reservation-expiry code.
+            PaymentAttemptPhase::ReservationExpired => HostChargePaymentOutcome::Failed {
+                submission_recorded: self.attempt.state().timestamps().submitted_at().is_some(),
+            },
+            PaymentAttemptPhase::Declined => HostChargePaymentOutcome::Declined,
             PaymentAttemptPhase::ExternallyReversed { code } => {
-                HostChargePaymentDecision::ExternallyReversed { code }
+                HostChargePaymentOutcome::ExternallyReversed { code }
             }
-            PaymentAttemptPhase::Failed => HostChargePaymentDecision::Failed,
+            PaymentAttemptPhase::Failed {
+                submission_recorded,
+            } => HostChargePaymentOutcome::Failed {
+                submission_recorded,
+            },
         }
     }
 
@@ -475,15 +509,15 @@ impl HostChargePaymentResult {
     /// approvals awaiting external reversal return `false`.
     pub const fn is_confirmation_pending(&self) -> bool {
         matches!(
-            self.decision(),
-            HostChargePaymentDecision::ConfirmationPending
+            self.outcome(),
+            HostChargePaymentOutcome::ConfirmationPending
         )
     }
 
     /// Returns whether this result carries approved processor evidence that
     /// could not yet be attached to the locked attempt row in this call.
     pub const fn has_unattached_approved_evidence(&self) -> bool {
-        self.pending_confirmation_evidence.is_some()
+        self.observation.is_some()
     }
 }
 

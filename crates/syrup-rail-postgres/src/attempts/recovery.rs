@@ -538,6 +538,7 @@ pub(crate) async fn admit_subscription_recovery_submission_with_policy_in_transa
     expiry_policy: SubscriptionPeriodExpiryPolicy,
 ) -> Result<SubscriptionRecoverySubmissionOutcome, PaymentAttemptStoreError> {
     set_enrollment_timeouts(transaction).await?;
+    crate::attempts::require_statement_snapshots(transaction).await?;
     let identity = reservation.identity();
     lock_subscription_aggregate(
         transaction,
@@ -560,9 +561,7 @@ pub(crate) async fn admit_subscription_recovery_submission_with_policy_in_transa
     if !recovery_attempt_belongs_to_reservation(&attempt, reservation) {
         return Err(invalid_state());
     }
-    if attempt.status() != PaymentAttemptStatus::Pending
-        || attempt.state().timestamps().submitted_at().is_some()
-    {
+    if !attempt.is_prepared_for_submission() {
         return Ok(SubscriptionRecoverySubmissionOutcome::AlreadyAdmitted(
             attempt,
         ));

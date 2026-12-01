@@ -122,20 +122,44 @@ The compiled `syrup-rail-postgres` `host_integration` example is the canonical
 composition guide. `SubscriptionBillingServiceError::disposition()` is the
 stable operational classification boundary; callers retain a wildcard because
 the error and disposition enums are non-exhaustive.
-`SubscriptionEnrollmentPaymentResult::decision()` (`SubscriptionPaymentDecision`)
-and `HostChargePaymentResult::decision()` (`HostChargePaymentDecision`) are
-closed and exhaustive: they separate applied/paid outcomes, unsubmitted
+`SubscriptionEnrollmentPaymentResult::decision()` and `HostChargePaymentResult::decision()`
+return a `PaymentDecision`. Route `has_charge_awaiting_reversal` to charge review
+independently of the product outcome. A declined renewal can receive a late
+approval, and a paid host charge can have an additional charge awaiting reversal.
+Match `decision.outcome` exhaustively using `SubscriptionPaymentOutcome` or
+`HostChargePaymentOutcome`. They distinguish applied/paid outcomes, unsubmitted
 `Prepared` reservations, `ConfirmationPending` outcomes (covering unattached
 approved evidence as well as durable `Unknown`, submitted-pending, and
 non-parked `ReviewRequired` rows), `ParkedApproval` outcomes awaiting external
 refund or void, `StoppedBeforeSubmission`, `Declined`, `ExternallyReversed`,
-and `Failed`. A payment-method validation held for review is
+and `Failed`. Initial-enrollment `ReservationExpired` records expiry even when the reservation already carried an approval under review. A coded local stop carries its reason. For other terminal failures,
+`Failed { submission_recorded }` reports whether admission was recorded. An
+uncoded local cancellation and an exact processor failure can both lack an
+admission timestamp. A pending reservation with retained processor-charge evidence cannot submit again.
+Replay and final admission both consult the attempt and its charge ledger.
+Use `review_required_attempt_can_be_manually_failed()` on the loaded attempt for
+operator eligibility. An unresolved sale keeps the attempt open even when its
+provider response has no transaction ID or approval text.
+Use `PaymentAttempt::is_locally_expirable()` for stale cleanup eligibility.
+An ordinary retained charge prevents another submission while leaving its
+unsubmitted reservation eligible for cleanup once the stale window elapses.
+A prepared automatic renewal belongs to its reserving worker.
+Its replay disposition is `AwaitPreparedRenewal` until admission or local expiry. On replay of an applied host charge,
+a recorded full refund, void, or chargeback yields `Reversed(kind)`.
+An applied enrollment acknowledges the original payment. Use the entitlement
+projection for current access. For a late renewal or recovery approval sent to
+reversal review, `decision().outcome` preserves the terminal attempt outcome.
+The foreground `status()`, `processor_evidence()`, and parts accessors retain
+the separate approved observation. Use `processor_charge_review_page` for the
+durable charge identity when routing reversal work.
+A payment-method validation held for review is
 `ConfirmationPending`. A charge in reversal review carries an `ApprovalPark`.
-Keep tracking a `StateConflict` enrollment because a reconciled approval can
+An uncoded attempt in review carries `ChargeReversalRequired` when its primary
+charge awaits reversal. An additional charge sets the independent review flag. Keep tracking a `StateConflict` enrollment because a reconciled approval can
 activate it once the conflict clears. An `ExpiredPeriod` approval stays parked
 even if the host later disables expiry checks. `is_confirmation_pending()` matches `ConfirmationPending`, while
-`has_unattached_approved_evidence()` inspects only the lock-free fallback
-variant. `PaymentAttempt::phase()` (`PaymentAttemptPhase`),
+`has_unattached_approved_evidence()` reports an approved observation carried
+outside the attempt row. `PaymentAttempt::phase()` (`PaymentAttemptPhase`),
 `PaymentAttempt::replay_disposition()` (`PaymentAttemptReplayDisposition`), and
 `PaymentResolutionCode::category()` (`PaymentResolutionCategory`) expose the
 underlying durable state machine directly.
@@ -344,7 +368,7 @@ admission refuse an expired period with `BillingPeriodExpired`, and `renew`
 retires an expired due period instead of selling it.
 
 `admit_subscription_recovery_submission_with_transaction` consumes a
-caller-owned transaction, runs recovery final admission on it, commits, and
+caller-owned transaction. Use PostgreSQL’s default `READ COMMITTED` isolation for caller-owned admission, stale reservation cleanup, and coordinator transactions. Their locked revalidation must see independently committed charge evidence. The function runs admission, commits, and
 only then returns the one-shot authority accepted by
 `submit_admitted_subscription_recovery`; a failed admission or commit rolls the
 transaction back and yields none. A host composing that flow passes a failed

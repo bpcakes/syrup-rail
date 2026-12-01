@@ -47,4 +47,24 @@ id, billing_scope_id, subscriber_id, plan_key,
         subscription_initial_past_due_access, billing_last_name,
         billing_address_line1, billing_address_line2, billing_address_city,
         billing_address_region, billing_address_postal_code,
-        billing_address_country, gateway_avs_response
+        billing_address_country, gateway_avs_response,
+        (
+            -- The two disjoint branches use the attempt-keyed identified and unidentified indexes.
+            SELECT ARRAY[c.progression_state, CASE WHEN sale.is_attempt_sale THEN 'primary' ELSE 'additional' END, c.state_code]
+            FROM (
+                SELECT progression_state, charge_role, gateway_transaction_id, state_code
+                FROM billing_processor_charges WHERE attempt_id = billing_payment_attempts.id
+                    AND public.billing_canonical_gateway_transaction_id(gateway_transaction_id) IS NOT NULL
+                UNION ALL
+                SELECT progression_state, charge_role, gateway_transaction_id, state_code
+                FROM billing_processor_charges WHERE attempt_id = billing_payment_attempts.id
+                    AND public.billing_canonical_gateway_transaction_id(gateway_transaction_id) IS NULL
+            ) c
+            CROSS JOIN LATERAL (SELECT COALESCE(
+                public.billing_canonical_gateway_transaction_id(billing_payment_attempts.gateway_transaction_id)
+                    = c.gateway_transaction_id, c.charge_role = 'primary'
+            ) AS is_attempt_sale) sale
+            ORDER BY (c.progression_state = 'external_reversal_required') DESC,
+                (c.progression_state IN ('pending', 'reconciliation_required')) DESC, sale.is_attempt_sale DESC
+            LIMIT 1
+        ) AS charge_disposition

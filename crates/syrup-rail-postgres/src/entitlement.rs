@@ -368,9 +368,10 @@ where
     let initial_policy = LocalAttemptPolicy::for_kind(PaymentAttemptKind::SubscriptionInitial);
     let subscription_charge_policy =
         LocalAttemptPolicy::for_kind(PaymentAttemptKind::SubscriptionRenewal);
-    let row = sqlx::query(
+    let row = sqlx::query(crate::attempts::with_local_expiry!(
+        "$7",
         r#"
-        WITH clock AS MATERIALIZED (
+        , clock AS MATERIALIZED (
             SELECT clock_timestamp() AS observed_at
         ),
         paid_candidates AS MATERIALIZED (
@@ -443,7 +444,7 @@ where
             active_grant.granted_by_actor_id AS grant_actor_id,
             EXISTS (
                 SELECT 1
-                FROM billing_payment_attempts attempts
+                FROM attempts_with_local_expiry attempts
                 WHERE attempts.billing_scope_id = $1
                     AND attempts.subscriber_id = $2
                     AND attempts.plan_key = $3
@@ -457,8 +458,7 @@ where
                         )
                     )
                     AND NOT (
-                        attempts.status = ANY($7::text[])
-                        AND attempts.submitted_at IS NULL
+                        attempts.locally_expirable
                         AND attempts.created_at <= clock.observed_at
                             - ($5::bigint * interval '1 second')
                     )
@@ -473,7 +473,7 @@ where
             ) AS blocking_initial_attempt,
             EXISTS (
                 SELECT 1
-                FROM billing_payment_attempts attempts
+                FROM attempts_with_local_expiry attempts
                 WHERE attempts.subscription_id = paid.id
                     AND attempts.attempt_kind IN (
                         'subscription_renewal',
@@ -481,8 +481,7 @@ where
                     )
                     AND attempts.status IN ('pending', 'unknown', 'review_required')
                     AND NOT (
-                        attempts.status = ANY($7::text[])
-                        AND attempts.submitted_at IS NULL
+                        attempts.locally_expirable
                         AND attempts.created_at <= clock.observed_at
                             - ($6::bigint * interval '1 second')
                     )
@@ -534,8 +533,8 @@ where
                 AND discounts.status = 'active'
             LIMIT 1
         ) applied ON true
-        "#,
-    )
+        "#
+    ))
     .bind(query.billing_scope_id().as_uuid())
     .bind(query.subscriber_id().as_uuid())
     .bind(query.plan_key().as_str())

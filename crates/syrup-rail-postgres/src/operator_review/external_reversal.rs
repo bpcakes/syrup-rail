@@ -124,6 +124,23 @@ pub async fn attest_external_reversal(
             && existing.gateway_transaction_id() == expected_transaction_id
             && charge.progression() == ProcessorChargeProgression::ExternallyReversed
             && attestation_matches_source(&existing, &attempt, &charge);
+        let attempt = if matches && reopened_initial_review(&attempt, &charge) {
+            close_attested_attempt(
+                &mut transaction,
+                &attempt,
+                existing.final_resolution_code(),
+                existing.attested_at(),
+            )
+            .await?;
+            load_attempt(
+                &mut transaction,
+                locator.billing_scope_id,
+                locator.attempt_id,
+            )
+            .await?
+        } else {
+            attempt
+        };
         if matches && can_release_host_target(&attempt, &charge) {
             release_host_target(host, &mut transaction, &attempt).await?;
         }
@@ -181,26 +198,8 @@ pub async fn attest_external_reversal(
             "eligible processor charge did not accept external reversal",
         ));
     }
-    if charge.role() == ProcessorChargeRole::Primary && !attempt.status().is_terminal() {
-        let updated = sqlx::query(
-            r#"
-            UPDATE billing_payment_attempts
-            SET status = 'failed', resolution_code = $2,
-                resolved_at = $3, updated_at = $3
-            WHERE id = $1 AND status = $4
-            "#,
-        )
-        .bind(attempt.identity().attempt_id().as_uuid())
-        .bind(final_code.as_str())
-        .bind(attested_at)
-        .bind(attempt.status().as_str())
-        .execute(&mut *transaction)
-        .await?;
-        if updated.rows_affected() != 1 {
-            return Err(OperatorReviewError::InvalidState(
-                "eligible attempt did not accept external reversal",
-            ));
-        }
+    if settles_unresolved_attempt(&attempt, &charge) || reopened_initial_review(&attempt, &charge) {
+        close_attested_attempt(&mut transaction, &attempt, final_code, attested_at).await?;
     }
     if can_release_host_target(&attempt, &charge) {
         release_host_target(host, &mut transaction, &attempt).await?;
@@ -391,12 +390,59 @@ fn processor_charge_can_attest_external_reversal(charge: &ProcessorCharge) -> bo
         )
 }
 
+// Legacy initial enrollment could reopen an already resolved attempt for its
+// first approved charge. Its resolved_at timestamp survives that transition.
+// The attestation closes that review, even if the earlier decline had its own ID.
+fn reopened_initial_review(attempt: &PaymentAttempt, charge: &ProcessorCharge) -> bool {
+    attempt.kind() == PaymentAttemptKind::SubscriptionInitial
+        && attempt.status() == PaymentAttemptStatus::ReviewRequired
+        && attempt.state().timestamps().resolved_at().is_some()
+        && charge.role() == syrup_rail::ProcessorChargeRole::Primary
+        && matches!(
+            attempt.state().resolution_code(),
+            None | Some(PaymentResolutionCode::SubscriptionApprovedPeriodExpired)
+        )
+}
+
+async fn close_attested_attempt(
+    transaction: &mut Transaction<'_, Postgres>,
+    attempt: &PaymentAttempt,
+    final_code: PaymentResolutionCode,
+    attested_at: DateTime<Utc>,
+) -> Result<(), OperatorReviewError> {
+    let updated = sqlx::query(
+        r#"
+            UPDATE billing_payment_attempts
+            SET status = 'failed', resolution_code = $2,
+                resolved_at = $3, updated_at = clock_timestamp()
+            WHERE id = $1 AND status = $4
+            "#,
+    )
+    .bind(attempt.identity().attempt_id().as_uuid())
+    .bind(final_code.as_str())
+    .bind(attested_at)
+    .bind(attempt.status().as_str())
+    .execute(&mut **transaction)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(OperatorReviewError::InvalidState(
+            "eligible attempt did not accept external reversal",
+        ));
+    }
+    Ok(())
+}
+
+fn settles_unresolved_attempt(attempt: &PaymentAttempt, charge: &ProcessorCharge) -> bool {
+    !attempt.status().is_terminal()
+        && crate::processor_charges::is_attempt_sale(attempt, charge.role(), charge.evidence())
+}
+
 fn can_release_host_target(attempt: &PaymentAttempt, charge: &ProcessorCharge) -> bool {
     attempt.kind() == PaymentAttemptKind::HostCharge
         && (matches!(
             attempt.status(),
             PaymentAttemptStatus::Declined | PaymentAttemptStatus::Failed
-        ) || (charge.role() == ProcessorChargeRole::Primary && !attempt.status().is_terminal()))
+        ) || settles_unresolved_attempt(attempt, charge))
 }
 
 async fn release_host_target(

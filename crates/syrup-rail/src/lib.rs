@@ -36,11 +36,12 @@ pub use admission::{
     EndUserMutationOperation, EndUserMutationRetryAfter, EndUserMutationRetryAfterError,
 };
 pub use attempt::{
-    BillingContactSnapshot, PaymentAttempt, PaymentAttemptError, PaymentAttemptFingerprint,
-    PaymentAttemptFingerprintError, PaymentAttemptIdentity, PaymentAttemptLifecycle,
-    PaymentAttemptPhase, PaymentAttemptReplayDisposition, PaymentAttemptRequest,
-    PaymentAttemptSnapshotError, PaymentAttemptState, PaymentAttemptTarget,
-    PaymentAttemptTimestamps, PaymentMethodUpdateSnapshot, SubscriptionEnrollmentTermsVersion,
+    AttemptChargeDisposition, BillingContactSnapshot, ChargeReversalReview, PaymentAttempt,
+    PaymentAttemptError, PaymentAttemptFingerprint, PaymentAttemptFingerprintError,
+    PaymentAttemptIdentity, PaymentAttemptLifecycle, PaymentAttemptPhase,
+    PaymentAttemptReplayDisposition, PaymentAttemptRequest, PaymentAttemptSnapshotError,
+    PaymentAttemptState, PaymentAttemptTarget, PaymentAttemptTimestamps,
+    PaymentMethodUpdateSnapshot, SubscriptionEnrollmentTermsVersion,
     SubscriptionInitialApplication, SubscriptionPaymentStateSnapshot,
 };
 pub use billing_portal::{
@@ -66,7 +67,7 @@ pub use enrollment::{
     SubscriptionEnrollmentReservation, SubscriptionEnrollmentReservationBuildError,
     SubscriptionEnrollmentReservationOutcome, SubscriptionEnrollmentReservationRejection,
     SubscriptionEnrollmentSubmissionOutcome, SubscriptionEnrollmentSubmissionRejection,
-    SubscriptionEnrollmentTermsError, SubscriptionPaymentDecision,
+    SubscriptionEnrollmentTermsError, SubscriptionPaymentOutcome,
 };
 pub use event::{
     BillingEvent, BillingEventKey, BillingEventSubject, PaymentCardDisplay, SubscriptionEndReason,
@@ -102,7 +103,7 @@ pub use gateway_value::{
     sanitize_gateway_detail, truncate_gateway_detail_to_length,
 };
 pub use host_charge::{
-    ChargeHostTarget, HostChargePaymentDecision, HostChargePaymentResult,
+    ChargeHostTarget, HostChargePaymentOutcome, HostChargePaymentResult,
     HostChargePaymentResultBuildError, HostChargeReservation, HostChargeReservationBuildError,
     HostChargeTargetNoChange, HostChargeTargetRejection, HostChargeTargetSnapshot,
     HostChargeTargetTransition, HostChargeTargetTransitionKind, HostChargeTargetTransitionOutcome,
@@ -172,7 +173,8 @@ pub use renewal::{
     rate_limit_retry_after_seconds, renewal_attempt_idempotency_key, renewal_failure_disposition,
 };
 pub use resolution::{
-    ApprovalPark, PaymentResolutionCategory, PaymentResolutionCode, PaymentResolutionCodeParseError,
+    ApprovalObservation, ApprovalPark, PaymentDecision, PaymentResolutionCategory,
+    PaymentResolutionCode, PaymentResolutionCodeParseError,
 };
 pub use resolver::{GatewayResolutionError, GatewayResolver, ResolvedGateway};
 pub use subscription::{

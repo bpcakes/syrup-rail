@@ -326,6 +326,10 @@ async fn same_key_stale_replay_expires_at_the_exact_boundary_without_a_live_offe
     );
     assert_eq!(expired.status(), PaymentAttemptStatus::Failed);
     assert_eq!(
+        expired.phase(),
+        syrup_rail::PaymentAttemptPhase::ReservationExpired
+    );
+    assert_eq!(
         expired.state().resolution_code(),
         Some(PaymentResolutionCode::SubscriptionInitialPreparedAttemptExpired)
     );
@@ -372,7 +376,8 @@ async fn legacy_unsubmitted_review_replay_expires_before_live_policy() -> Result
         r#"
         UPDATE billing_payment_attempts
         SET status = 'review_required',
-            gateway_response_text = 'legacy empty exact-query observation',
+            gateway_transaction_id = 'stale-approved-sale', gateway_response_code = '100',
+            gateway_response_text = 'Approved subscription enrollment is missing required processor identity.',
             created_at = clock_timestamp() - interval '31 minutes'
         WHERE id = $1
         "#,
@@ -380,6 +385,24 @@ async fn legacy_unsubmitted_review_replay_expires_before_live_policy() -> Result
     .bind(prepared.identity().attempt_id().as_uuid())
     .execute(&database.pool)
     .await?;
+    let mut observation = database.pool.begin().await?;
+    crate::observe_processor_charge_in_transaction(
+        &mut observation,
+        prepared.identity().attempt_id(),
+        prepared.request().gateway_order_id(),
+        &ProcessorEvidence::new(
+            Some(GatewayTransactionId::new("stale-approved-sale")?),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Default::default(),
+        ),
+        syrup_rail::ProcessorChargeProgression::ReconciliationRequired,
+    )
+    .await?;
+    observation.commit().await?;
     sqlx::query(
         "DELETE FROM host_subscription_offers WHERE billing_scope_id = $1 AND plan_key = $2",
     )
@@ -388,6 +411,91 @@ async fn legacy_unsubmitted_review_replay_expires_before_live_policy() -> Result
     .execute(&database.pool)
     .await?;
 
+    // A charge-only expiry park survives the same sweep that retires ordinary stale reservations.
+    let mut parked = database.pool.begin().await?;
+    sqlx::query("UPDATE billing_payment_attempts SET status = 'pending', review_required_at = NULL WHERE id = $1")
+        .bind(prepared.identity().attempt_id().as_uuid()).execute(&mut *parked).await?;
+    sqlx::query("UPDATE billing_processor_charges SET progression_state = 'external_reversal_required',
+        reconciliation_required_at = NULL, external_reversal_required_at = now(), state_code = 'subscription_approved_period_expired'
+        WHERE attempt_id = $1")
+        .bind(prepared.identity().attempt_id().as_uuid()).execute(&mut *parked).await?;
+    let identity = prepared.identity();
+    let deletion = syrup_rail::DeletionBlockerQuery::new(
+        identity.billing_scope_id(),
+        identity.subscriber_id(),
+    );
+    let entitlement = syrup_rail::EntitlementQuery::new(
+        identity.billing_scope_id(),
+        identity.subscriber_id(),
+        reservation.plan_key().clone(),
+    );
+    for attempt_side in [false, true] {
+        if attempt_side {
+            sqlx::query(
+                "UPDATE billing_processor_charges SET state_code = NULL WHERE attempt_id = $1",
+            )
+            .bind(identity.attempt_id().as_uuid())
+            .execute(&mut *parked)
+            .await?;
+            sqlx::query("UPDATE billing_payment_attempts SET status = 'review_required', resolution_code = 'subscription_approved_period_expired' WHERE id = $1")
+                .bind(identity.attempt_id().as_uuid()).execute(&mut *parked).await?;
+        }
+        assert!(
+            crate::billing_deletion_blockers(&mut parked, deletion)
+                .await?
+                .unresolved_payment()
+        );
+        assert!(matches!(
+            crate::entitlement::entitlement_on_connection(&mut parked, &entitlement).await?,
+            syrup_rail::Entitlement::Missing {
+                next_action: syrup_rail::MissingSubscriptionAction::ConfirmInitialPayment,
+                ..
+            }
+        ));
+        assert_eq!(
+            expire_stale_initial_attempts(
+                &mut parked,
+                prepared.identity().billing_scope_id(),
+                prepared.identity().subscriber_id(),
+                reservation.plan_key()
+            )
+            .await?,
+            0
+        );
+    }
+    parked.rollback().await?;
+
+    // A temporary park describes the sale. The terminal reason describes the reservation.
+    let mut stale_conflict = database.pool.begin().await?;
+    let conflict = PaymentResolutionCode::SubscriptionInitialCurrentGrantConflict;
+    sqlx::query("UPDATE billing_payment_attempts SET resolution_code = $2 WHERE id = $1")
+        .bind(identity.attempt_id().as_uuid())
+        .bind(conflict.as_str())
+        .execute(&mut *stale_conflict)
+        .await?;
+    sqlx::query("UPDATE billing_processor_charges SET state_code = 'processor_charge_external_reversal_required', progression_state = 'external_reversal_required',
+        reconciliation_required_at = NULL, external_reversal_required_at = now() WHERE attempt_id = $1")
+        .bind(identity.attempt_id().as_uuid()).execute(&mut *stale_conflict).await?;
+    let replay =
+        preflight_subscription_enrollment_in_transaction(&mut stale_conflict, &command).await?;
+    let SubscriptionEnrollmentPreflightOutcome::Replay(expired) = replay else {
+        panic!("expected expired enrollment")
+    };
+    assert_eq!(
+        expired.phase(),
+        syrup_rail::PaymentAttemptPhase::ReservationExpired
+    );
+    assert_eq!(
+        expired.reversal_review(),
+        Some(syrup_rail::ChargeReversalReview::Primary(
+            syrup_rail::ApprovalPark::StateConflict(conflict)
+        ))
+    );
+    stale_conflict.rollback().await?;
+
+    // Background evidence may reach the charge ledger before anyone updates the attempt row.
+    sqlx::query("UPDATE billing_payment_attempts SET status = 'pending', review_required_at = NULL WHERE id = $1")
+        .bind(prepared.identity().attempt_id().as_uuid()).execute(&database.pool).await?;
     let replay_command = enrollment_command(
         account,
         subscriber_id,
@@ -405,7 +513,17 @@ async fn legacy_unsubmitted_review_replay_expires_before_live_policy() -> Result
         expired.identity().attempt_id(),
         prepared.identity().attempt_id()
     );
+    assert_eq!(
+        expired.reversal_review(),
+        Some(syrup_rail::ChargeReversalReview::Primary(
+            syrup_rail::ApprovalPark::ChargeReversalRequired
+        ))
+    );
     assert_eq!(expired.status(), PaymentAttemptStatus::Failed);
+    assert_eq!(
+        expired.phase(),
+        syrup_rail::PaymentAttemptPhase::ReservationExpired
+    );
     assert_eq!(
         expired.state().resolution_code(),
         Some(PaymentResolutionCode::SubscriptionInitialPreparedAttemptExpired)
@@ -433,7 +551,9 @@ async fn legacy_unsubmitted_review_replay_expires_before_live_policy() -> Result
             &replacement,
         )
         .await?,
-        SubscriptionEnrollmentReservationOutcome::Reserved(_)
+        SubscriptionEnrollmentReservationOutcome::Rejected(
+            SubscriptionEnrollmentReservationRejection::UnresolvedProcessorCharge
+        )
     ));
     transaction.commit().await?;
     database.cleanup().await

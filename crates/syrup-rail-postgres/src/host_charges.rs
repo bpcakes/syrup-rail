@@ -293,7 +293,7 @@ pub async fn preflight_host_charge_in_transaction(
         if disposition == PaymentAttemptReplayDisposition::ReturnCanonical {
             return Ok(HostChargePreflightOutcome::Replay(Box::new(observed)));
         }
-        if disposition == PaymentAttemptReplayDisposition::RepairUnsubmittedReview
+        if disposition == PaymentAttemptReplayDisposition::CheckLocalExpiry
             || prepared_replay_required_mode_changed(&observed, required_gateway_account_mode)
         {
             let locked = crate::lock_payment_attempt_by_idempotency_in_transaction(
@@ -492,6 +492,7 @@ pub async fn admit_host_charge_submission_in_transaction(
     reservation: &HostChargeReservation,
 ) -> Result<HostChargeSubmissionOutcome, HostChargeStoreError> {
     crate::attempts::set_enrollment_timeouts(transaction).await?;
+    crate::attempts::require_statement_snapshots(transaction).await?;
     let identity = reservation.identity();
     let target_id = reservation.snapshot().target_id();
     // Observe without locking before entering the host callback. The callback
@@ -507,9 +508,7 @@ pub async fn admit_host_charge_submission_in_transaction(
     if !host_charge_attempt_matches_reservation_without_required_mode(&observed, reservation) {
         return Err(HostChargeStoreError::InvalidState);
     }
-    if observed.status() != syrup_rail::PaymentAttemptStatus::Pending
-        || observed.state().timestamps().submitted_at().is_some()
-    {
+    if !observed.is_prepared_for_submission() {
         return Ok(HostChargeSubmissionOutcome::AlreadyAdmitted(observed));
     }
     if !host_charge_attempt_matches_reservation(&observed, reservation) {
@@ -538,9 +537,7 @@ pub async fn admit_host_charge_submission_in_transaction(
     if !host_charge_attempt_matches_reservation_without_required_mode(&attempt, reservation) {
         return Err(HostChargeStoreError::InvalidState);
     }
-    if attempt.status() != syrup_rail::PaymentAttemptStatus::Pending
-        || attempt.state().timestamps().submitted_at().is_some()
-    {
+    if !attempt.is_prepared_for_submission() {
         return Ok(HostChargeSubmissionOutcome::AlreadyAdmitted(attempt));
     }
     if !host_charge_attempt_matches_reservation(&attempt, reservation) {
@@ -575,6 +572,11 @@ pub async fn admit_host_charge_submission_in_transaction(
         if updated.rows_affected() != 1 {
             return Err(HostChargeStoreError::InvalidState);
         }
+        crate::processor_charges::promote_reversal_charges(
+            transaction,
+            std::slice::from_ref(identity.attempt_id().as_uuid()),
+        )
+        .await?;
         let attempt = crate::find_payment_attempt_by_id_in_transaction(
             transaction,
             identity.billing_scope_id(),

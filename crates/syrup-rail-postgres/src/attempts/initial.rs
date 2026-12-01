@@ -87,7 +87,7 @@ pub async fn reserve_subscription_enrollment_in_transaction(
         }
         if matches!(
             existing.replay_disposition(),
-            PaymentAttemptReplayDisposition::RepairUnsubmittedReview
+            PaymentAttemptReplayDisposition::CheckLocalExpiry
                 | PaymentAttemptReplayDisposition::ReturnCanonical
         ) {
             return Ok(SubscriptionEnrollmentReservationOutcome::Replay(existing));
@@ -154,7 +154,7 @@ pub async fn reserve_subscription_enrollment_in_transaction(
     .await?
         && matches!(
             existing.replay_disposition(),
-            PaymentAttemptReplayDisposition::RepairUnsubmittedReview
+            PaymentAttemptReplayDisposition::CheckLocalExpiry
                 | PaymentAttemptReplayDisposition::ReturnCanonical
         )
     {
@@ -341,7 +341,8 @@ pub async fn preflight_subscription_enrollment_in_transaction(
             PaymentAttemptReplayDisposition::ResumePrepared => {
                 return Ok(SubscriptionEnrollmentPreflightOutcome::Continue);
             }
-            PaymentAttemptReplayDisposition::RepairUnsubmittedReview
+            PaymentAttemptReplayDisposition::CheckLocalExpiry
+            | PaymentAttemptReplayDisposition::AwaitPreparedRenewal
             | PaymentAttemptReplayDisposition::ReturnCanonical => {
                 return Ok(SubscriptionEnrollmentPreflightOutcome::Replay(Box::new(
                     existing,
@@ -397,6 +398,7 @@ pub async fn admit_subscription_enrollment_submission_in_transaction(
     reservation: &SubscriptionEnrollmentReservation,
 ) -> Result<SubscriptionEnrollmentSubmissionOutcome, PaymentAttemptStoreError> {
     set_enrollment_timeouts(transaction).await?;
+    crate::attempts::require_statement_snapshots(transaction).await?;
     let identity = reservation.identity();
     lock_subscription_aggregate(
         transaction,
@@ -424,9 +426,7 @@ pub async fn admit_subscription_enrollment_submission_in_transaction(
     {
         return Err(invalid_state());
     }
-    if attempt.state().timestamps().submitted_at().is_some()
-        || attempt.status() != PaymentAttemptStatus::Pending
-    {
+    if !attempt.is_prepared_for_submission() {
         return Ok(SubscriptionEnrollmentSubmissionOutcome::AlreadyAdmitted(
             attempt,
         ));

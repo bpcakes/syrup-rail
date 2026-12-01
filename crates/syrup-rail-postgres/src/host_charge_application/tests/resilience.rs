@@ -161,8 +161,7 @@ async fn terminal_approval_race_does_not_mark_host_target_paid() -> Result<(), B
             }),
         )
         .with_host_charge_targets(Arc::new(TestTargets));
-        let payment = service
-            .charge_host_target(ChargeHostTarget::new(
+        let command = ChargeHostTarget::new(
                 syrup_rail::BillingScopeId::new(account.billing_scope_id),
                 syrup_rail::SubscriberId::new(subscriber_id),
                 HostChargeTargetId::new(target_id),
@@ -170,8 +169,8 @@ async fn terminal_approval_race_does_not_mark_host_target_paid() -> Result<(), B
                 PaymentToken::new("tok_host_race")?,
                 IdempotencyKey::new("host-race")?,
                 None,
-            ))
-            .await?;
+            );
+        let payment = service.charge_host_target(command.clone()).await?;
 
         assert_eq!(payment.status(), PaymentAttemptStatus::Unknown);
         assert_eq!(payment.attempt().status(), PaymentAttemptStatus::Failed);
@@ -189,7 +188,57 @@ async fn terminal_approval_race_does_not_mark_host_target_paid() -> Result<(), B
         .bind(payment.attempt().identity().attempt_id().as_uuid())
         .fetch_one(&database.pool)
         .await?;
-        assert_eq!(charge_state, "pending");
+        assert_eq!(charge_state, "external_reversal_required");
+        assert!(payment.decision().has_charge_awaiting_reversal);
+        assert!(matches!(payment.decision().outcome, syrup_rail::HostChargePaymentOutcome::Failed { .. }));
+        assert_eq!(service.charge_host_target(command).await?.decision(), payment.decision());
+        assert_eq!(gateway.sale_calls.load(Ordering::SeqCst), 1);
+        let identity = payment.attempt().identity();
+        let additional = service.apply_reconciled_host_charge_outcome(
+            identity.billing_scope_id(), identity.attempt_id(), &approved_outcome("host_additional_sale"),
+        ).await?;
+        assert!(matches!(additional.decision().outcome, syrup_rail::HostChargePaymentOutcome::Failed { .. }));
+        assert!(additional.decision().has_charge_awaiting_reversal);
+        assert!(additional.has_unattached_approved_evidence());
+        // Replay the ledger snapshot left by a primary refund attestation.
+        let mut tx = database.pool.begin().await?;
+        sqlx::query(
+            "UPDATE billing_processor_charges SET progression_state = 'externally_reversed',
+            externally_reversed_at = clock_timestamp() WHERE attempt_id = $1 AND charge_role = 'primary'",
+        )
+        .bind(identity.attempt_id().as_uuid())
+        .execute(&mut *tx)
+        .await?;
+        let code = PaymentResolutionCode::ProcessorChargeExternallyRefunded;
+        sqlx::query("UPDATE billing_payment_attempts SET resolution_code = $2 WHERE id = $1")
+            .bind(identity.attempt_id().as_uuid())
+            .bind(code.as_str())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        let replay = service
+            .apply_reconciled_host_charge_outcome(
+                identity.billing_scope_id(),
+                identity.attempt_id(),
+                &approved_outcome("host_txn_terminal_race"),
+            )
+            .await?;
+        assert_eq!(
+            replay.decision(),
+            syrup_rail::PaymentDecision {
+                outcome: syrup_rail::HostChargePaymentOutcome::ExternallyReversed { code },
+                has_charge_awaiting_reversal: true,
+            }
+        );
+        let fallback = durably_park_host_charge_approved(
+            &database.pool,
+            &HostChargeReservation::from_attempt(payment.attempt())?,
+            &approved_outcome("host_txn_terminal_race")
+                .approved_evidence()
+                .unwrap(),
+        )
+        .await?;
+        assert_eq!(fallback.decision(), replay.decision());
         Ok::<_, Box<dyn Error>>(())
     }
     .await;

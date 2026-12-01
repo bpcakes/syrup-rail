@@ -15,7 +15,6 @@ pub const OPERATOR_REVIEW_PAGE_LIMIT: i64 = 100;
 pub const MANUAL_ATTEMPT_FAILURE_NOTE: &str = "Manual review confirmed no processor transaction.";
 pub const PAYMENT_METHOD_UPDATE_MANUAL_CLOSURE_NOTE: &str =
     "Manual review closed payment method update without changing subscription.";
-const PROCESSOR_RESPONSE_MARKER: &str = "Processor response:";
 
 static APPROVED_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(^|[^[:alnum:]-])approved([^[:alnum:]]|$)")
@@ -417,27 +416,31 @@ pub fn review_required_attempt_can_be_manually_failed(attempt: &PaymentAttempt) 
         return false;
     }
     let evidence = attempt.state().processor_evidence();
-    !evidence.has_gateway_reference() && !processor_evidence_indicates_approval(evidence)
+    matches!(
+        attempt.charge_disposition(),
+        crate::AttemptChargeDisposition::Unobserved | crate::AttemptChargeDisposition::Settled
+    ) && !evidence.has_gateway_reference()
+        && !processor_evidence_indicates_approval(evidence)
 }
 
 pub fn review_required_manual_failure_evidence(attempt: &PaymentAttempt) -> ProcessorEvidence {
     let current = attempt.state().processor_evidence();
-    let response_text = if attempt.kind() == PaymentAttemptKind::SubscriptionPaymentMethodUpdate
-        && payment_method_update_has_processor_evidence(current)
-    {
-        payment_method_update_manual_failure_response_text(
-            current.response_text().map(GatewayDiagnostic::expose),
-        )
-    } else {
-        GatewayDiagnostic::new(MANUAL_ATTEMPT_FAILURE_NOTE)
-    };
-    let condition = if attempt.kind() == PaymentAttemptKind::SubscriptionPaymentMethodUpdate
-        && payment_method_update_has_processor_evidence(current)
-    {
-        current.condition().cloned()
-    } else {
-        Some(GatewayDiagnostic::new("failed"))
-    };
+    // Closing a card validation attests only that the subscription was not changed.
+    // Preserve whatever the gateway returned, including text-only or empty observations.
+    let (response_text, condition) =
+        if attempt.kind() == PaymentAttemptKind::SubscriptionPaymentMethodUpdate {
+            (
+                payment_method_update_manual_failure_response_text(
+                    current.response_text().map(GatewayDiagnostic::expose),
+                ),
+                current.condition().cloned(),
+            )
+        } else {
+            (
+                GatewayDiagnostic::new(MANUAL_ATTEMPT_FAILURE_NOTE),
+                Some(GatewayDiagnostic::new("failed")),
+            )
+        };
     ProcessorEvidence::new(
         current.transaction_id().cloned(),
         current.payment_method_reference().cloned(),
@@ -450,27 +453,6 @@ pub fn review_required_manual_failure_evidence(attempt: &PaymentAttempt) -> Proc
     .with_avs_response(current.avs_response())
 }
 
-fn payment_method_update_has_processor_evidence(evidence: &ProcessorEvidence) -> bool {
-    evidence.has_gateway_reference()
-        || evidence.response().is_some()
-        || evidence.response_code().is_some()
-        || evidence.condition().is_some()
-        || evidence.avs_response().is_some()
-        || evidence.descriptor().payment_type().is_some()
-        || evidence.descriptor().card_brand().is_some()
-        || evidence.descriptor().card_last_four().is_some()
-        || evidence.descriptor().card_exp_month().is_some()
-        || evidence.descriptor().card_exp_year().is_some()
-        || evidence.response_text().is_some_and(|value| {
-            value
-                .expose()
-                .trim()
-                .to_ascii_lowercase()
-                .contains(&PROCESSOR_RESPONSE_MARKER.to_ascii_lowercase())
-                || gateway_text_says_approved(value.expose())
-        })
-}
-
 fn payment_method_update_manual_failure_response_text(existing: Option<&str>) -> GatewayDiagnostic {
     let Some(existing) = existing.map(str::trim).filter(|value| !value.is_empty()) else {
         return GatewayDiagnostic::new(PAYMENT_METHOD_UPDATE_MANUAL_CLOSURE_NOTE);
@@ -478,8 +460,11 @@ fn payment_method_update_manual_failure_response_text(existing: Option<&str>) ->
     if existing.contains(PAYMENT_METHOD_UPDATE_MANUAL_CLOSURE_NOTE) {
         return GatewayDiagnostic::new(existing);
     }
+    let room_for_provider =
+        crate::MAX_GATEWAY_TEXT_BYTES - PAYMENT_METHOD_UPDATE_MANUAL_CLOSURE_NOTE.len() - 1;
+    let provider = crate::truncate_gateway_detail_to_length(existing, room_for_provider);
     GatewayDiagnostic::new(&format!(
-        "{existing} {PAYMENT_METHOD_UPDATE_MANUAL_CLOSURE_NOTE}"
+        "{provider} {PAYMENT_METHOD_UPDATE_MANUAL_CLOSURE_NOTE}"
     ))
 }
 

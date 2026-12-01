@@ -17,6 +17,26 @@ use crate::schema_contract::{
     V6_TO_V7_UPGRADE_SQL, V7_INSTALL_SQL,
 };
 
+/// Commits only after PostgreSQL confirms the other connection is waiting on this transaction.
+pub(crate) async fn commit_after_lock_wait(
+    mut writer: sqlx::Transaction<'_, sqlx::Postgres>,
+    pid: i32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))")
+            .bind(pid)
+            .fetch_one(&mut *writer)
+            .await?
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok::<_, sqlx::Error>(())
+    })
+    .await??;
+    writer.commit().await?;
+    Ok(())
+}
+
 pub(crate) struct TestDatabase {
     harness: PostgresHarness,
     lease: DatabaseLease,

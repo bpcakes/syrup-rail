@@ -57,7 +57,7 @@ pub(crate) enum AttemptTransition {
     },
     LateApprovalReview {
         resolution_code: Option<PaymentResolutionCode>,
-        message: &'static str,
+        message: Option<&'static str>,
     },
 }
 
@@ -100,6 +100,7 @@ pub(crate) async fn persist_attempt_transition(
                 gateway_payment_method_reference = $3,
                 gateway_response = $4, gateway_response_code = $5,
                 gateway_response_text = CASE
+                    WHEN $14::text IS NULL THEN $6
                     WHEN $6 IS NULL THEN $14
                     ELSE left($14 || ' ' || $6, 512)
                 END,
@@ -138,6 +139,11 @@ pub(crate) async fn persist_attempt_transition(
         if result.rows_affected() != 1 {
             return Err(invalid_state());
         }
+        crate::processor_charges::promote_reversal_charges(
+            connection,
+            std::slice::from_ref(attempt.identity().attempt_id().as_uuid()),
+        )
+        .await?;
         return Ok(());
     }
 
@@ -206,10 +212,22 @@ pub(crate) async fn persist_attempt_transition(
     .bind(descriptor.card_exp_year())
     .bind(resolution_code.map(PaymentResolutionCode::as_str))
     .bind(avs_response)
-    .execute(connection)
+    .execute(&mut *connection)
     .await?;
     if result.rows_affected() != 1 {
         return Err(invalid_state());
+    }
+    if matches!(
+        status,
+        PaymentAttemptStatus::Declined | PaymentAttemptStatus::Failed
+    ) || evidence.transaction_id() != attempt.state().processor_evidence().transaction_id()
+        || resolution_code == Some(PaymentResolutionCode::SubscriptionInitialCurrentGrantConflict)
+    {
+        crate::processor_charges::promote_reversal_charges(
+            connection,
+            std::slice::from_ref(attempt.identity().attempt_id().as_uuid()),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -262,6 +280,11 @@ pub(super) async fn reject_prepared_attempt(
     .bind(resolution_code.as_str())
     .bind(message)
     .execute(&mut **transaction)
+    .await?;
+    crate::processor_charges::promote_reversal_charges(
+        transaction,
+        std::slice::from_ref(attempt.identity().attempt_id().as_uuid()),
+    )
     .await?;
     find_payment_attempt_by_id_in_transaction(
         transaction,

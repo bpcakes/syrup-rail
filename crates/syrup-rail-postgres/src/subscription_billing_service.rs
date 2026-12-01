@@ -11,7 +11,7 @@ use syrup_rail::{
     GatewayNotSubmittedError, GatewayPaymentDescriptor, GatewayPaymentOutcome, GatewayProviderKey,
     GatewayResolutionError, GatewayResolver, HostChargePaymentResult, HostChargeReservation,
     HostChargeTargetRejection, PaymentAttempt, PaymentAttemptId, PaymentAttemptKind,
-    PaymentAttemptStatus, PaymentResolutionCode, ProcessorEvidence, RecoverSubscriptionPayment,
+    PaymentResolutionCode, ProcessorEvidence, RecoverSubscriptionPayment,
     ReplaceSubscriptionPaymentMethod, SubscriptionDiscountClaim, SubscriptionDiscountClaimOutcome,
     SubscriptionDiscountClearOutcome, SubscriptionEnrollmentPaymentResult,
     SubscriptionEnrollmentPreflightOutcome, SubscriptionEnrollmentReservation,

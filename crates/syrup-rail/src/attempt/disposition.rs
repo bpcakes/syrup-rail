@@ -1,16 +1,14 @@
 #![warn(missing_docs)]
 
-use chrono::{DateTime, Utc};
-
 use crate::{
-    ApprovalPark, PaymentAttemptState, PaymentAttemptStatus, PaymentResolutionCategory,
+    ApprovalPark, PaymentAttempt, PaymentAttemptStatus, PaymentResolutionCategory,
     PaymentResolutionCode,
 };
 
 /// Replay action for a durable payment attempt.
 ///
 /// Provider submission and durable status are separate dimensions. A prepared
-/// attempt (`Pending` with `submitted_at == None`) can resume to provider
+/// attempt (pending without admission or retained charge evidence) can resume to provider
 /// submission, while an unsubmitted `ReviewRequired` attempt is locally
 /// repairable (expirable once its stale window elapses) without contacting a
 /// provider. Once an attempt has crossed the submission boundary or reached a
@@ -18,13 +16,15 @@ use crate::{
 /// idempotency response.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PaymentAttemptReplayDisposition {
-    /// The attempt is prepared (`Pending` without `submitted_at`) and a
+    /// The attempt is prepared and a
     /// matching same-mode replay may continue to provider submission.
     ResumePrepared,
-    /// The attempt is `ReviewRequired` without `submitted_at`; local replay
-    /// checks whether its stale window has elapsed before returning its
-    /// canonical result and never submits to a provider.
-    RepairUnsubmittedReview,
+    /// An automatic renewal is reserved by its worker. Repeating the renewal
+    /// command skips this reservation until the worker admits it or it expires.
+    AwaitPreparedRenewal,
+    /// The unsubmitted attempt needs local expiry revalidation. A replay can
+    /// return the recorded outcome or expire it without contacting the provider.
+    CheckLocalExpiry,
     /// The attempt has crossed the submission boundary or reached a canonical
     /// outcome; replay returns its durable state without mutating live context.
     ReturnCanonical,
@@ -35,48 +35,20 @@ impl PaymentAttemptReplayDisposition {
     pub const fn may_reach_provider(self) -> bool {
         matches!(self, Self::ResumePrepared)
     }
-
-    /// Returns whether the attempt is wholly local and eligible for stale
-    /// unsubmitted expiry once its kind-specific window elapses.
-    pub const fn is_locally_expirable(self) -> bool {
-        matches!(self, Self::ResumePrepared | Self::RepairUnsubmittedReview)
-    }
-
-    /// Classifies raw `(status, submitted_at)` persistence scalars using the
-    /// canonical replay state machine.
-    pub const fn for_status_and_submission(
-        status: PaymentAttemptStatus,
-        submitted_at: Option<DateTime<Utc>>,
-    ) -> Self {
-        match (status, submitted_at) {
-            (PaymentAttemptStatus::Pending, None) => Self::ResumePrepared,
-            (PaymentAttemptStatus::ReviewRequired, None) => Self::RepairUnsubmittedReview,
-            (PaymentAttemptStatus::Pending | PaymentAttemptStatus::ReviewRequired, Some(_))
-            | (
-                PaymentAttemptStatus::Approved
-                | PaymentAttemptStatus::Declined
-                | PaymentAttemptStatus::Unknown
-                | PaymentAttemptStatus::Failed,
-                _,
-            ) => Self::ReturnCanonical,
-        }
-    }
 }
 
-/// Mutually exclusive lifecycle phase of a durable [`PaymentAttemptState`].
+/// Mutually exclusive lifecycle phase of a durable [`PaymentAttempt`].
 ///
-/// Combines [`PaymentAttemptStatus`], submission timestamp presence, and
-/// [`PaymentResolutionCategory`] so callers do not have to cross-match raw
-/// status, `submitted_at`, and optional `resolution_code` fields by hand.
+/// Combines [`PaymentAttemptStatus`], submission timestamp presence, primary charge
+/// disposition, and [`PaymentResolutionCategory`] for the observed attempt.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PaymentAttemptPhase {
-    /// Durable token-free reservation (`Pending` without `submitted_at`) that
-    /// has not yet been admitted to provider submission.
+    /// Durable pending reservation with no recorded admission or processor charge.
     Prepared,
     /// Admitted to provider submission (`Pending` with `submitted_at`) while
-    /// awaiting a recorded provider outcome.
+    /// awaiting its first retained processor charge or recorded outcome.
     SubmittedPending,
-    /// Indeterminate provider or reconciliation observation (`Unknown`)
+    /// Indeterminate provider outcome or separately retained approval
     /// awaiting confirmation.
     OutcomeUnknown,
     /// Escalated to review without a recorded submission timestamp and without
@@ -94,10 +66,11 @@ pub enum PaymentAttemptPhase {
     Approved,
     /// Deterministically declined by the processor (`Declined`).
     Declined,
-    /// Terminally stopped before provider submission (`Failed` with a
-    /// [`PaymentResolutionCategory::StoppedBeforeSubmission`] code).
+    /// A stale local reservation expired, possibly after review of processor evidence.
+    ReservationExpired,
+    /// Terminal failure established to have occurred before provider submission.
     StoppedBeforeSubmission {
-        /// Exact canonical reason submission did not occur.
+        /// Reason recorded by the ledger.
         code: PaymentResolutionCode,
     },
     /// Terminally attested or reconciled as externally refunded or voided
@@ -108,26 +81,50 @@ pub enum PaymentAttemptPhase {
     },
     /// Terminal failure (`Failed` without a pre-submission or external-reversal
     /// resolution code).
-    Failed,
+    Failed {
+        /// Whether the attempt ledger recorded admission to submission.
+        submission_recorded: bool,
+    },
 }
 
 impl PaymentAttemptPhase {
-    /// Derives the canonical phase of `state`.
-    pub const fn from_state(state: &PaymentAttemptState) -> Self {
+    pub(super) const fn from_attempt(attempt: &PaymentAttempt) -> Self {
+        let state = attempt.state();
         let resolution = match state.resolution_code() {
             Some(code) => Some((code.category(), code)),
             None => None,
         };
-        match (state.status(), resolution) {
-            (PaymentAttemptStatus::Pending, _) if state.timestamps().submitted_at().is_some() => {
-                Self::SubmittedPending
+        if state.status().is_resolvable() {
+            let primary = match attempt.reversal_review() {
+                Some(crate::ChargeReversalReview::Primary(park)) => Some(park),
+                _ => None,
+            };
+            // Expiry is permanent. Otherwise retain the attempt's explicit review
+            // reason, or the primary charge's reason when only the charge records it.
+            let park = match (primary, state.status(), resolution) {
+                (Some(ApprovalPark::ExpiredPeriod), _, _) => Some(ApprovalPark::ExpiredPeriod),
+                (
+                    _,
+                    PaymentAttemptStatus::ReviewRequired,
+                    Some((PaymentResolutionCategory::ParkedApproval(park), _)),
+                ) => Some(park),
+                _ => primary,
+            };
+            if let Some(park) = park {
+                return Self::ParkedApproval(park);
             }
-            (PaymentAttemptStatus::Pending, _) => Self::Prepared,
+        }
+        match (state.status(), resolution) {
+            (PaymentAttemptStatus::Pending, _) => match attempt.charge_disposition {
+                crate::AttemptChargeDisposition::Unobserved
+                    if state.timestamps().submitted_at().is_some() =>
+                {
+                    Self::SubmittedPending
+                }
+                crate::AttemptChargeDisposition::Unobserved => Self::Prepared,
+                _ => Self::OutcomeUnknown,
+            },
             (PaymentAttemptStatus::Unknown, _) => Self::OutcomeUnknown,
-            (
-                PaymentAttemptStatus::ReviewRequired,
-                Some((PaymentResolutionCategory::ParkedApproval(park), _)),
-            ) => Self::ParkedApproval(park),
             (PaymentAttemptStatus::ReviewRequired, _)
                 if state.timestamps().submitted_at().is_some() =>
             {
@@ -144,7 +141,13 @@ impl PaymentAttemptPhase {
                 PaymentAttemptStatus::Failed,
                 Some((PaymentResolutionCategory::ExternallyReversed, code)),
             ) => Self::ExternallyReversed { code },
-            (PaymentAttemptStatus::Failed, _) => Self::Failed,
+            (
+                PaymentAttemptStatus::Failed,
+                Some((PaymentResolutionCategory::ReservationExpired, _)),
+            ) => Self::ReservationExpired,
+            (PaymentAttemptStatus::Failed, _) => Self::Failed {
+                submission_recorded: state.timestamps().submitted_at().is_some(),
+            },
         }
     }
 
@@ -169,9 +172,10 @@ impl PaymentAttemptPhase {
             self,
             Self::Approved
                 | Self::Declined
+                | Self::ReservationExpired
                 | Self::StoppedBeforeSubmission { .. }
                 | Self::ExternallyReversed { .. }
-                | Self::Failed
+                | Self::Failed { .. }
         )
     }
 }

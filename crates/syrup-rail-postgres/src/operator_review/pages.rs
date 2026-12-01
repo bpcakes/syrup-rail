@@ -7,14 +7,10 @@ pub async fn attempt_review_page(
 ) -> Result<AttemptReviewPage, OperatorReviewError> {
     let query = format!(
         r#"
-        {}
+        SELECT * FROM ({}) attempts
         WHERE status = 'review_required'
             AND review_required_at IS NOT NULL
-            AND NOT EXISTS (
-                SELECT 1 FROM billing_processor_charges charges
-                WHERE charges.attempt_id = billing_payment_attempts.id
-                    AND charges.progression_state = 'external_reversal_required'
-            )
+            AND charge_disposition[1] IS DISTINCT FROM 'external_reversal_required'
             AND (
                 $1::timestamptz IS NULL
                 OR (review_required_at, id) > ($1::timestamptz, $2::uuid)

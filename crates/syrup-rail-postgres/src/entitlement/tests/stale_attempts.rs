@@ -159,6 +159,20 @@ async fn stale_local_recovery_does_not_request_provider_confirmation() -> Result
                 ..
             }
         ));
+        sqlx::query(
+            "UPDATE billing_payment_attempts SET status = 'review_required',
+            resolution_code = 'subscription_approved_period_expired' WHERE id = $1",
+        )
+        .bind(attempt_id)
+        .execute(&database.pool)
+        .await?;
+        assert!(matches!(
+            entitlement(&database.pool, &query).await?,
+            Entitlement::PastDue {
+                next_action: PastDueAction::ConfirmRecoveryPayment,
+                ..
+            }
+        ));
         Ok::<_, Box<dyn Error>>(())
     }
     .await;

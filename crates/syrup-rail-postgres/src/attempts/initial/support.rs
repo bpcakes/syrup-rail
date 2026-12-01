@@ -5,17 +5,20 @@ pub(super) async fn initial_attempt_is_stale(
     attempt_id: PaymentAttemptId,
 ) -> Result<bool, sqlx::Error> {
     let policy = LocalAttemptPolicy::for_kind(PaymentAttemptKind::SubscriptionInitial);
-    sqlx::query_scalar(
+    sqlx::query_scalar(concat!(
         r#"
         SELECT attempt_kind = 'subscription_initial'
             AND status = ANY($2::text[])
+            AND "#,
+        include_str!("../stale_attempt_eligible.sql"),
+        r#"
             AND submitted_at IS NULL
             AND created_at <= clock_timestamp()
                 - ($3::bigint * interval '1 second')
-        FROM billing_payment_attempts
+        FROM billing_payment_attempts AS a
         WHERE id = $1
-        "#,
-    )
+        "#
+    ))
     .bind(attempt_id.as_uuid())
     .bind(LocalAttemptPolicy::expirable_status_values())
     .bind(policy.stale_after_seconds())
@@ -265,8 +268,7 @@ pub(super) fn pending_attempt_matches_request_without_required_mode(
         && identity.subscriber_id() == requested_identity.subscriber_id()
         && identity.gateway_account_id() == requested_identity.gateway_account_id()
         && identity.gateway_configuration_id() == requested_identity.gateway_configuration_id()
-        && attempt.status() == PaymentAttemptStatus::Pending
-        && attempt.state().timestamps().submitted_at().is_none()
+        && attempt.is_prepared_for_submission()
         && attempt.request().target() == requested.target()
         && attempt.request().fingerprint() == requested.fingerprint()
         && attempt.request().amount() == requested.amount()
@@ -442,6 +444,11 @@ pub(super) async fn reject_locked_prepared_initial(
     if result.rows_affected() != 1 {
         return Err(invalid_state());
     }
+    crate::processor_charges::promote_reversal_charges(
+        transaction,
+        std::slice::from_ref(identity.attempt_id().as_uuid()),
+    )
+    .await?;
     let attempt = find_payment_attempt_by_id_in_transaction(
         transaction,
         identity.billing_scope_id(),

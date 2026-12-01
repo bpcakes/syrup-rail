@@ -56,8 +56,9 @@ and transaction orchestration.
   — workflow-owned provider submission, foreground/reconciled outcome
   application, and compensation paths. Initial, renewal, and payment-method replacement
   approval mutations live in their nested `approval.rs` modules.
-- `src/enrollment_application/recovery/evidence.rs` owns bounded recovery
-  approval-evidence retries and the fallback that does not lock the attempt.
+- `src/enrollment_application/outcome_support.rs` owns recurring approval
+  evidence retries. The fallback uses the canonical charge writer and verifies
+  an exact replay against the required disposition without locking the attempt.
 - `src/enrollment_application/evidence_identity.rs` — which processor
   identifiers non-approved evidence keeps, replaces, or reports as conflicting
   across separate observations of one attempt.
@@ -272,7 +273,12 @@ and transaction orchestration.
   `src/operator_review/pages.rs`, and shared charge/attestation reconstruction
   in `src/processor_charge_persistence.rs`. Preserve exact plan-bearing
   revalidation, immutable evidence, replay/conflict semantics, and
-  same-transaction host release.
+  same-transaction host release. A reversal settles the attempt identified by its
+  recorded transaction ID, falling back to the primary charge when that ID is absent.
+  Earlier initial-enrollment writers could reopen an already resolved attempt for
+  its first approved charge. Attestation closes that historical review using
+  the retained resolution timestamp. Keep the prior reason on the reversed charge
+  and accept the final code stored by earlier pending-charge classifiers on replay.
 - Change processor-charge observation/transition entrypoints in
   `src/processor_charges.rs` and exact replay, progression, or compensating
   storage support in `src/processor_charges/storage.rs`; keep one canonical
@@ -347,7 +353,9 @@ and transaction orchestration.
   revalidates plan, claim, billing blockers, attempt fingerprint, and exact
   gateway configuration under locks immediately before submission admission.
 - Final admission must commit before it yields the non-cloneable one-shot sale
-  capability. No transaction or lock spans provider I/O, and an already
+  capability. Final admission requires fresh PostgreSQL statement snapshots
+  (normally READ COMMITTED) to revalidate independently retained charges.
+  No transaction or lock spans provider I/O, and an already
   admitted attempt never yields another sale capability.
 - Matching submitted/terminal/stale replay and same-key conflict resolve before
   host admission. A matching prepared retry rebinds to the durable attempt ID;
@@ -427,12 +435,17 @@ and transaction orchestration.
   `subscription_approved_period_expired`, without changing the subscription,
   method, discount, or events; the storage-failure compensation path, the
   attempt-locked evidence-only fallback, and the reopening of a terminal
-  initial attempt for review apply the same disposition. The evidence-only
+  initial attempt for review apply the same disposition. A different sale on a
+  closed attempt parks only the charge and preserves the terminal result. The evidence-only
   fallback never reopens a terminal attempt; it moves that attempt's primary
   charge to external-reversal review with the expiry code instead, as do the
   terminal-attempt branches of renewal and recovery application. An attempt parked with that code is never applied,
   resolved by a later non-approved observation, or re-parked generically,
   regardless of the current policy, and exact reconciliation never claims it.
+  Negative subscription outcomes lock the attempt against charge inserts and lock
+  its primary charge before re-reading the expiry disposition and deciding dunning.
+  Foreground compensation follows the durable charge ID even if reconciliation
+  identifies a transactionless observation before the result is loaded.
   The lock-free last-resort evidence write cannot lock the attempt: it leaves
   the attempt untouched, but under the policy a new identified primary charge
   for an expired period starts in external-reversal review with the expiry

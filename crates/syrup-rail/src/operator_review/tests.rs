@@ -172,6 +172,29 @@ fn manual_failure_policy_refuses_charge_risk_and_preserves_update_evidence() {
     assert!(response_text.contains("Processor response: Approved"));
     assert!(response_text.contains(PAYMENT_METHOD_UPDATE_MANUAL_CLOSURE_NOTE));
 
+    let text_only = review_attempt(
+        update.request().target().clone(),
+        0,
+        submitted_at,
+        ProcessorEvidence::new(
+            None,
+            None,
+            None,
+            None,
+            Some(GatewayDiagnostic::new(
+                &"x".repeat(crate::MAX_GATEWAY_TEXT_BYTES),
+            )),
+            None,
+            Default::default(),
+        ),
+    );
+    let closed = review_required_manual_failure_evidence(&text_only);
+    assert_eq!(closed.condition(), None);
+    let text = closed.response_text().unwrap().expose();
+    assert_eq!(text.len(), crate::MAX_GATEWAY_TEXT_BYTES);
+    assert!(text.starts_with('x'));
+    assert!(text.ends_with(PAYMENT_METHOD_UPDATE_MANUAL_CLOSURE_NOTE));
+
     // Even when AVS is the only structured processor evidence on a payment
     // method update, manual closure treats it as processor evidence rather than
     // asserting that no processor transaction occurred.

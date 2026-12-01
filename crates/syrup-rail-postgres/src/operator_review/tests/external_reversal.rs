@@ -1,4 +1,5 @@
 use super::*;
+use syrup_rail::ProcessorChargeRole;
 
 #[derive(Default)]
 struct ExactHostRelease {
@@ -39,6 +40,23 @@ impl ExternalReversalHostStore for ExactHostRelease {
 #[tokio::test]
 async fn external_reversal_is_exact_atomic_replayable_and_conflict_safe()
 -> Result<(), Box<dyn Error>> {
+    check_host_attestation(None, ProcessorChargeRole::Primary).await?;
+    check_host_attestation(
+        Some("txn-operator-additional"),
+        ProcessorChargeRole::Primary,
+    )
+    .await?;
+    check_host_attestation(
+        Some("txn-operator-additional"),
+        ProcessorChargeRole::Additional,
+    )
+    .await
+}
+
+async fn check_host_attestation(
+    attempt_transaction: Option<&str>,
+    first_role: ProcessorChargeRole,
+) -> Result<(), Box<dyn Error>> {
     let database = TestDatabase::start("rail_operator").await?;
     let account = create_gateway_account(&database.pool, "nmi").await?;
     let attempt_id = Uuid::now_v7();
@@ -72,11 +90,11 @@ async fn external_reversal_is_exact_atomic_replayable_and_conflict_safe()
                 id, billing_scope_id, subscriber_id, host_charge_target_id,
                 attempt_kind, status, idempotency_key, request_fingerprint,
                 amount_cents, currency, gateway_account_id,
-                gateway_configuration_id, gateway_order_id, review_required_at
+                gateway_configuration_id, gateway_order_id, review_required_at, gateway_transaction_id
             ) VALUES (
                 'live',
                 $1, $2, $3, $4, 'host_charge', 'review_required', $5, $6,
-                500, 'USD', $7, $8, $9, clock_timestamp()
+                500, 'USD', $7, $8, $9, clock_timestamp(), $10
             )
             "#,
     )
@@ -89,6 +107,7 @@ async fn external_reversal_is_exact_atomic_replayable_and_conflict_safe()
     .bind(account.gateway_account_id)
     .bind(account.gateway_configuration_id)
     .bind(&order_id)
+    .bind(attempt_transaction)
     .execute(&database.pool)
     .await?;
     sqlx::query(
@@ -115,6 +134,7 @@ async fn external_reversal_is_exact_atomic_replayable_and_conflict_safe()
     .bind(target_id)
     .execute(&database.pool)
     .await?;
+    let mut writer = database.pool.begin().await?;
     sqlx::query(
         r#"
             INSERT INTO billing_processor_charges (
@@ -138,8 +158,29 @@ async fn external_reversal_is_exact_atomic_replayable_and_conflict_safe()
     .bind(account.gateway_account_id)
     .bind(&order_id)
     .bind(target_id)
-    .execute(&database.pool)
+    .execute(&mut *writer)
     .await?;
+
+    let host = ExactHostRelease::default();
+    let actor = ActorId::new(Uuid::now_v7());
+    let reason = ExternalReversalReason::new("processor refund verified")?;
+    let transaction_id = GatewayTransactionId::new("txn-operator")?;
+    assert!(
+        attest_external_reversal(
+            &database.pool,
+            &host,
+            ProcessorChargeId::new(charge_id),
+            actor,
+            ExternalReversalKind::Refund,
+            &transaction_id,
+            &reason,
+        )
+        .await
+        .is_err(),
+        "an uncommitted additional charge fences release"
+    );
+    assert_eq!(host.calls.load(Ordering::SeqCst), 0);
+    writer.commit().await?;
 
     let page_limit = OperatorReviewPageLimit::new(1)?;
     let attempt_page = attempt_review_page(&database.pool, page_limit, None).await?;
@@ -185,9 +226,23 @@ async fn external_reversal_is_exact_atomic_replayable_and_conflict_safe()
         .expect("charge parser");
     preflight.rollback().await?;
 
-    let host = ExactHostRelease::default();
-    let actor = ActorId::new(Uuid::now_v7());
-    let reason = ExternalReversalReason::new("processor refund verified")?;
+    let additional_transaction = GatewayTransactionId::new("txn-operator-additional")?;
+    let (charge_id, transaction_id, second_id, second_transaction) =
+        if first_role == ProcessorChargeRole::Additional {
+            (
+                additional_charge_id,
+                additional_transaction,
+                charge_id,
+                transaction_id,
+            )
+        } else {
+            (
+                charge_id,
+                transaction_id,
+                additional_charge_id,
+                additional_transaction,
+            )
+        };
     let mismatch = GatewayTransactionId::new("txn-other")?;
     assert_eq!(
         attest_external_reversal(
@@ -202,7 +257,6 @@ async fn external_reversal_is_exact_atomic_replayable_and_conflict_safe()
         .await?,
         ExternalReversalAttestationOutcome::Ineligible
     );
-    let transaction_id = GatewayTransactionId::new("txn-operator")?;
     let attested = attest_external_reversal(
         &database.pool,
         &host,
@@ -220,14 +274,26 @@ async fn external_reversal_is_exact_atomic_replayable_and_conflict_safe()
     else {
         panic!("expected attestation");
     };
-    assert_eq!(attempt.status(), PaymentAttemptStatus::Failed);
+    let settles_attempt = attempt_transaction.is_none_or(|id| id == transaction_id.expose());
+    assert_eq!(
+        attempt.status(),
+        if settles_attempt {
+            PaymentAttemptStatus::Failed
+        } else {
+            PaymentAttemptStatus::ReviewRequired
+        }
+    );
     assert_eq!(attestation.actor_id(), actor);
-    assert_eq!(host.calls.load(Ordering::SeqCst), 1);
-    assert!(
+    assert_eq!(
+        host.calls.load(Ordering::SeqCst),
+        u64::from(settles_attempt)
+    );
+    assert_eq!(
         sqlx::query_scalar::<_, bool>("SELECT released FROM host_targets WHERE id = $1")
             .bind(target_id)
             .fetch_one(&database.pool)
-            .await?
+            .await?,
+        settles_attempt
     );
 
     assert!(matches!(
@@ -243,7 +309,10 @@ async fn external_reversal_is_exact_atomic_replayable_and_conflict_safe()
         .await?,
         ExternalReversalAttestationOutcome::Replayed { .. }
     ));
-    assert_eq!(host.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        host.calls.load(Ordering::SeqCst),
+        2 * u64::from(settles_attempt)
+    );
     assert_eq!(
         attest_external_reversal(
             &database.pool,
@@ -262,6 +331,27 @@ async fn external_reversal_is_exact_atomic_replayable_and_conflict_safe()
         ).bind(charge_id).fetch_one(&database.pool).await?;
     assert_eq!(counts, (1, "externally_reversed".to_owned()));
 
+    let second = attest_external_reversal(
+        &database.pool,
+        &host,
+        ProcessorChargeId::new(second_id),
+        actor,
+        ExternalReversalKind::Refund,
+        &second_transaction,
+        &reason,
+    )
+    .await?;
+    let ExternalReversalAttestationOutcome::Attested { attempt, .. } = second else {
+        panic!("expected attestation for the other sale");
+    };
+    assert_eq!(attempt.status(), PaymentAttemptStatus::Failed);
+    assert!(attempt.reversal_review().is_none());
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT released FROM host_targets WHERE id = $1")
+            .bind(target_id)
+            .fetch_one(&database.pool)
+            .await?
+    );
     database.cleanup().await?;
     Ok(())
 }
@@ -269,6 +359,25 @@ async fn external_reversal_is_exact_atomic_replayable_and_conflict_safe()
 #[tokio::test]
 async fn grant_conflict_replay_uses_the_persisted_prior_charge_classification()
 -> Result<(), Box<dyn Error>> {
+    for (state_code, prior_code) in [
+        (
+            "processor_charge_external_reversal_required",
+            PaymentResolutionCode::SubscriptionInitialCurrentGrantConflict,
+        ),
+        (
+            "subscription_approved_period_expired",
+            PaymentResolutionCode::SubscriptionApprovedPeriodExpired,
+        ),
+    ] {
+        check_grant_conflict_attestation(state_code, prior_code).await?;
+    }
+    Ok(())
+}
+
+async fn check_grant_conflict_attestation(
+    state_code: &str,
+    prior_code: PaymentResolutionCode,
+) -> Result<(), Box<dyn Error>> {
     let database = TestDatabase::start("rail_op_grant").await?;
     let account = create_gateway_account(&database.pool, "nmi").await?;
     let attempt_id = Uuid::now_v7();
@@ -328,7 +437,7 @@ async fn grant_conflict_replay_uses_the_persisted_prior_charge_classification()
             ) VALUES (
                 $1, $2, $3, $4, $5, 'txn-grant-conflict', '1', '100',
                 'Approved', 'complete', 'primary', 'external_reversal_required',
-                'processor_charge_external_reversal_required', clock_timestamp(),
+                $6, clock_timestamp(),
                 'subscription_initial', 'base', 500, 'USD', clock_timestamp()
             )
             "#,
@@ -338,6 +447,7 @@ async fn grant_conflict_replay_uses_the_persisted_prior_charge_classification()
     .bind(account.billing_scope_id)
     .bind(account.gateway_account_id)
     .bind(&order_id)
+    .bind(state_code)
     .execute(&database.pool)
     .await?;
 
@@ -366,16 +476,30 @@ async fn grant_conflict_replay_uses_the_persisted_prior_charge_classification()
         attempt.state().processor_evidence().avs_response(),
         syrup_rail::GatewayAvsResponse::parse("Y")
     );
+    sqlx::query(
+        "UPDATE billing_processor_charges SET progression_state = 'pending', state_code = NULL,
+        external_reversal_required_at = NULL, externally_reversed_at = NULL WHERE id = $1",
+    )
+    .bind(charge_id)
+    .execute(&database.pool)
+    .await?;
+    assert_eq!(
+        crate::classify_pending_processor_charges(
+            &database.pool,
+            GatewayAccountId::new(account.gateway_account_id),
+            1
+        )
+        .await?
+        .transitioned(),
+        1
+    );
     let state_code: String =
         sqlx::query_scalar("SELECT state_code FROM billing_processor_charges WHERE id = $1")
             .bind(charge_id)
             .fetch_one(&database.pool)
             .await?;
-    assert_eq!(
-        state_code,
-        PaymentResolutionCode::SubscriptionInitialCurrentGrantConflict.as_str()
-    );
-    assert!(matches!(
+    assert_eq!(state_code, prior_code.as_str());
+    let replay = || {
         attest_external_reversal(
             &database.pool,
             &host,
@@ -385,7 +509,16 @@ async fn grant_conflict_replay_uses_the_persisted_prior_charge_classification()
             &transaction_id,
             &reason,
         )
-        .await?,
+    };
+    assert!(matches!(
+        replay().await?,
+        ExternalReversalAttestationOutcome::Replayed { .. }
+    ));
+    // A previous classifier restored the attestation's final code to the charge.
+    sqlx::query("UPDATE billing_processor_charges SET state_code = 'subscription_initial_externally_refunded' WHERE id = $1")
+        .bind(charge_id).execute(&database.pool).await?;
+    assert!(matches!(
+        replay().await?,
         ExternalReversalAttestationOutcome::Replayed { .. }
     ));
 

@@ -134,7 +134,11 @@ pub(crate) fn attestation_matches_source(
                 .transaction_id()
                 .expect("eligible charge has transaction identity")
         && attestation.processor_evidence() == charge.evidence()
-        && attestation.prior_resolution_code() == expected_prior_resolution_code(attempt, charge)
+        // Earlier pending-charge classifiers copied the final code to the charge.
+        && charge.state_code().is_some_and(|code| {
+            code.as_str() == attestation.prior_resolution_code()
+                || code == ProcessorChargeStateCode::PaymentResolution(attestation.final_resolution_code())
+        })
         && attestation.final_resolution_code()
             == expected_final_resolution_code(attempt.kind(), attestation.kind())
 }
@@ -143,35 +147,34 @@ pub(crate) fn expected_prior_resolution_code(
     attempt: &PaymentAttempt,
     charge: &ProcessorCharge,
 ) -> &'static str {
-    if charge.role() == ProcessorChargeRole::Primary
-        && charge.attempt_kind() == PaymentAttemptKind::SubscriptionInitial
-        && (attempt.state().resolution_code()
-            == Some(PaymentResolutionCode::SubscriptionInitialCurrentGrantConflict)
-            || charge.state_code()
-                == Some(ProcessorChargeStateCode::PaymentResolution(
+    if charge.role() == ProcessorChargeRole::Primary {
+        // The charge can acquire a more specific reason while its attempt is locked.
+        // On replay, the charge still carries the reason saved in the attestation.
+        let charge_reason = match charge.state_code() {
+            Some(ProcessorChargeStateCode::PaymentResolution(reason)) => Some(reason),
+            _ => None,
+        };
+        let attempt_reason =
+            crate::processor_charges::is_attempt_sale(attempt, charge.role(), charge.evidence())
+                .then(|| attempt.state().resolution_code())
+                .flatten();
+        for reason in [charge_reason, attempt_reason].into_iter().flatten() {
+            match (charge.attempt_kind(), reason) {
+                (
+                    PaymentAttemptKind::SubscriptionInitial,
                     PaymentResolutionCode::SubscriptionInitialCurrentGrantConflict,
-                )))
-    {
-        PaymentResolutionCode::SubscriptionInitialCurrentGrantConflict.as_str()
-    } else if charge.role() == ProcessorChargeRole::Primary
-        && matches!(
-            charge.attempt_kind(),
-            PaymentAttemptKind::SubscriptionInitial
-                | PaymentAttemptKind::SubscriptionRenewal
-                | PaymentAttemptKind::SubscriptionRecovery
-        )
-        && (attempt.state().resolution_code()
-            == Some(PaymentResolutionCode::SubscriptionApprovedPeriodExpired)
-            || charge.state_code()
-                == Some(ProcessorChargeStateCode::PaymentResolution(
+                )
+                | (
+                    PaymentAttemptKind::SubscriptionInitial
+                    | PaymentAttemptKind::SubscriptionRenewal
+                    | PaymentAttemptKind::SubscriptionRecovery,
                     PaymentResolutionCode::SubscriptionApprovedPeriodExpired,
-                )))
-    {
-        // Schema v6 retains the expiry reason through a verified reversal.
-        PaymentResolutionCode::SubscriptionApprovedPeriodExpired.as_str()
-    } else {
-        "processor_charge_external_reversal_required"
+                ) => return reason.as_str(),
+                _ => {}
+            }
+        }
     }
+    ProcessorChargeStateCode::ExternalReversalRequired.as_str()
 }
 
 pub(crate) fn expected_final_resolution_code(
@@ -204,6 +207,48 @@ pub(crate) fn parse_role(value: &str) -> Result<ProcessorChargeRole, OperatorRev
         "additional" => Ok(ProcessorChargeRole::Additional),
         _ => Err(OperatorReviewError::InvalidState(INVALID_OPERATOR_STATE)),
     }
+}
+
+/// Projects the highest-priority charge returned by the attempt snapshot.
+pub(crate) fn attempt_charge_disposition(
+    charge: Option<&[Option<String>]>,
+) -> Result<syrup_rail::AttemptChargeDisposition, OperatorReviewError> {
+    use syrup_rail::{
+        ApprovalPark, AttemptChargeDisposition, ChargeReversalReview, PaymentResolutionCategory,
+    };
+    let Some(charge) = charge else {
+        return Ok(AttemptChargeDisposition::Unobserved);
+    };
+    let [Some(state), Some(role), code] = charge else {
+        return Err(OperatorReviewError::InvalidState(INVALID_OPERATOR_STATE));
+    };
+    Ok(match parse_progression(state)? {
+        ProcessorChargeProgression::Pending
+        | ProcessorChargeProgression::ReconciliationRequired => {
+            AttemptChargeDisposition::Unresolved
+        }
+        ProcessorChargeProgression::Applied | ProcessorChargeProgression::ExternallyReversed => {
+            AttemptChargeDisposition::Settled
+        }
+        ProcessorChargeProgression::ExternalReversalRequired => {
+            let review = match parse_role(role)? {
+                ProcessorChargeRole::Additional => ChargeReversalReview::Additional,
+                ProcessorChargeRole::Primary => {
+                    let category = match code.as_deref().map(parse_charge_state_code).transpose()? {
+                        Some(ProcessorChargeStateCode::PaymentResolution(reason)) => {
+                            Some(reason.category())
+                        }
+                        _ => None,
+                    };
+                    ChargeReversalReview::Primary(match category {
+                        Some(PaymentResolutionCategory::ParkedApproval(park)) => park,
+                        _ => ApprovalPark::ChargeReversalRequired,
+                    })
+                }
+            };
+            AttemptChargeDisposition::ReversalRequired(review)
+        }
+    })
 }
 
 pub(crate) fn parse_progression(

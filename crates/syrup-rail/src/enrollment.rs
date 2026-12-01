@@ -11,7 +11,7 @@ use thiserror::Error;
 
 pub use result::{
     SubscriptionEnrollmentPaymentResult, SubscriptionEnrollmentPaymentResultBuildError,
-    SubscriptionPaymentDecision,
+    SubscriptionPaymentOutcome,
 };
 
 mod result;

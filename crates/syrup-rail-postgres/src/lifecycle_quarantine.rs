@@ -159,22 +159,7 @@ pub async fn claim_gateway_lifecycle_quarantine_alert(
     let mut transaction = pool.begin().await?;
     set_timeouts(&mut transaction).await?;
     ensure_account(&mut transaction, account).await?;
-    let owns_claim: bool = sqlx::query_scalar(
-        r#"
-        SELECT pg_try_advisory_xact_lock(
-            hashtextextended(
-                'syrup-rail:lifecycle-quarantine-alert:'
-                    || $1::uuid::text || ':' || $2::uuid::text,
-                0
-            )
-        )
-        "#,
-    )
-    .bind(account.billing_scope_id().as_uuid())
-    .bind(account.gateway_account_id().as_uuid())
-    .fetch_one(&mut *transaction)
-    .await?;
-    if !owns_claim {
+    if !try_lock_alert_claim(&mut transaction, account).await? {
         transaction.rollback().await?;
         return Ok(None);
     }
@@ -228,6 +213,27 @@ pub async fn claim_gateway_lifecycle_quarantine_alert(
         })
     })
     .transpose()
+}
+
+async fn try_lock_alert_claim(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: &GatewayLifecycleAccount,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"
+        SELECT pg_try_advisory_xact_lock(
+            hashtextextended(
+                'syrup-rail:lifecycle-quarantine-alert:'
+                    || $1::uuid::text || ':' || $2::uuid::text,
+                0
+            )
+        )
+        "#,
+    )
+    .bind(account.billing_scope_id().as_uuid())
+    .bind(account.gateway_account_id().as_uuid())
+    .fetch_one(&mut **transaction)
+    .await
 }
 
 pub async fn gateway_lifecycle_quarantine_review_page(
@@ -491,7 +497,7 @@ fn quarantine_reason(
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, io};
+    use std::error::Error;
 
     use super::*;
     use crate::{
@@ -503,7 +509,6 @@ mod tests {
     /// Bounds each step that must complete promptly, generously enough for a
     /// loaded host. A claim blocked on the held row lock waits until the
     /// blocker rolls back, which happens only after these steps.
-    const PROMPT_STEP_BOUND: Duration = Duration::from_secs(10);
 
     #[tokio::test]
     async fn concurrent_alert_claim_has_one_winner() -> Result<(), Box<dyn Error>> {
@@ -544,82 +549,21 @@ mod tests {
         )
         .await?;
 
-        let mut blocker = database.pool.begin().await?;
-        sqlx::query(
-            r#"
-            SELECT id
-            FROM billing_gateway_lifecycle_quarantines
-            WHERE billing_scope_id = $1
-                AND gateway_account_id = $2
-                AND resolved_at IS NULL
-            FOR UPDATE
-            "#,
-        )
-        .bind(first_account.billing_scope_id().as_uuid())
-        .bind(first_account.gateway_account_id().as_uuid())
-        .fetch_one(&mut *blocker)
-        .await?;
-        let mut observer = database.pool.acquire().await?;
-
-        let claim_pool = database.pool.clone();
-        let claim_account = first_account.clone();
-        let first_claim = tokio::spawn(async move {
-            claim_gateway_lifecycle_quarantine_alert(
-                &claim_pool,
-                &claim_account,
-                Duration::from_secs(3_600),
-            )
-            .await
-        });
-
-        tokio::time::timeout(PROMPT_STEP_BOUND, async {
-            loop {
-                if waiting_alert_claims(&mut observer).await? >= 1 {
-                    return Ok::<_, sqlx::Error>(());
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+        let cadence = Duration::from_secs(3_600);
+        let claim =
+            |account| claim_gateway_lifecycle_quarantine_alert(&database.pool, account, cadence);
+        let mut holder = database.pool.begin().await?;
+        assert!(try_lock_alert_claim(&mut holder, &first_account).await?);
+        let (contended, independent) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::try_join!(claim(&first_account), claim(&second_account))
         })
-        .await
-        .map_err(|_| io::Error::other("first alert claim did not reach its row-lock wait"))??;
+        .await??;
+        assert!(contended.is_none());
+        assert!(independent.is_some());
+        holder.rollback().await?;
 
-        let independent_claim = tokio::time::timeout(
-            PROMPT_STEP_BOUND,
-            claim_gateway_lifecycle_quarantine_alert(
-                &database.pool,
-                &second_account,
-                Duration::from_secs(3_600),
-            ),
-        )
-        .await
-        .map_err(|_| io::Error::other("a different account's alert claim was blocked"))??;
-        assert!(independent_claim.is_some());
-
-        let claim_pool = database.pool.clone();
-        let claim_account = first_account.clone();
-        let second_claim = tokio::spawn(async move {
-            claim_gateway_lifecycle_quarantine_alert(
-                &claim_pool,
-                &claim_account,
-                Duration::from_secs(3_600),
-            )
-            .await
-        });
-
-        tokio::time::timeout(PROMPT_STEP_BOUND, async {
-            loop {
-                let waiting_claims = waiting_alert_claims(&mut observer).await?;
-                if waiting_claims >= 2 || first_claim.is_finished() || second_claim.is_finished() {
-                    return Ok::<_, sqlx::Error>(());
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .map_err(|_| io::Error::other("alert claims did not reach a deterministic outcome"))??;
-
-        blocker.rollback().await?;
-        let (first_result, second_result) = tokio::try_join!(first_claim, second_claim)?;
+        let (first_result, second_result) =
+            tokio::join!(claim(&first_account), claim(&first_account));
         let successful_claims = [first_result?, second_result?]
             .into_iter()
             .filter(Option::is_some)
@@ -635,24 +579,8 @@ mod tests {
             .is_none()
         );
 
-        drop(observer);
         database.cleanup().await?;
         Ok(())
-    }
-
-    async fn waiting_alert_claims(observer: &mut sqlx::PgConnection) -> Result<i64, sqlx::Error> {
-        sqlx::query_scalar(
-            r#"
-            SELECT COUNT(*)::bigint
-            FROM pg_catalog.pg_stat_activity
-            WHERE datname = current_database()
-                AND pid <> pg_backend_pid()
-                AND wait_event_type = 'Lock'
-                AND query LIKE '%WITH due AS MATERIALIZED%'
-            "#,
-        )
-        .fetch_one(observer)
-        .await
     }
 
     #[tokio::test]

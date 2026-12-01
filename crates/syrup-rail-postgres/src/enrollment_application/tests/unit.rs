@@ -189,6 +189,12 @@ fn reservation_attempt_matching_preserves_initial_and_exact_rules() {
         gateway_order_id.clone(),
         "matching-key-one",
     );
+    assert!(OutcomeResolutionBoundary::Prepared.permits(&original));
+    assert!(!OutcomeResolutionBoundary::AdmittedNotSubmitted.permits(&original));
+    let observed = original
+        .clone()
+        .with_charge_disposition(syrup_rail::AttemptChargeDisposition::Unresolved);
+    assert!(!OutcomeResolutionBoundary::Prepared.permits(&observed));
     let changed_request = initial_attempt_for_matching(
         identity,
         plan_key.clone(),
@@ -211,7 +217,7 @@ fn reservation_attempt_matching_preserves_initial_and_exact_rules() {
     assert!(initial.matches(&changed_request));
     assert!(!initial.matches(&different_order));
 
-    let exact = ReservationAttemptExpectation::Exact {
+    let exact = ReservationAttemptExpectation::SubscriptionRequest {
         identity,
         kind: PaymentAttemptKind::SubscriptionInitial,
         request: original.request(),
@@ -228,9 +234,6 @@ fn resolution_command_keeps_boundaries_and_replacement_review_typed() {
         Some(RateLimitCooldown::Account),
         OutcomeResolutionBoundary::Prepared,
     );
-    assert!(prepared.may_resolve(PaymentAttemptStatus::Pending, None));
-    assert!(!prepared.may_resolve(PaymentAttemptStatus::Pending, Some(DateTime::UNIX_EPOCH)));
-    assert!(!prepared.may_resolve(PaymentAttemptStatus::Declined, None));
     assert!(!prepared.clears_submitted_at());
 
     let admitted = OutcomeResolutionCommand::non_approved(
@@ -239,8 +242,6 @@ fn resolution_command_keeps_boundaries_and_replacement_review_typed() {
         None,
         OutcomeResolutionBoundary::AdmittedNotSubmitted,
     );
-    assert!(!admitted.may_resolve(PaymentAttemptStatus::Pending, None));
-    assert!(admitted.may_resolve(PaymentAttemptStatus::Pending, Some(DateTime::UNIX_EPOCH)));
     assert!(admitted.clears_submitted_at());
 
     let unknown = OutcomeResolutionCommand::unknown(Some(RateLimitCooldown::Provider));
