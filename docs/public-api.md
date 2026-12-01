@@ -147,8 +147,9 @@ A prepared automatic renewal belongs to its reserving worker.
 Its replay disposition is `AwaitPreparedRenewal` until admission or local expiry. On replay of an applied host charge,
 a recorded full refund, void, or chargeback yields `Reversed(kind)`.
 An applied enrollment acknowledges the original payment. Use the entitlement
-projection for current access. For a late renewal or recovery approval sent to
-reversal review, `decision().outcome` preserves the terminal attempt outcome.
+projection for current access. A late renewal or recovery approval preserves the
+terminal attempt outcome in `decision().outcome`, including when the charge
+still needs a transaction ID before it can enter reversal review.
 The foreground `status()`, `processor_evidence()`, and parts accessors retain
 the separate approved observation. Use `processor_charge_review_page` for the
 durable charge identity when routing reversal work.

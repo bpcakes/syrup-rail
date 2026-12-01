@@ -683,13 +683,17 @@ async fn transaction_observation_preserves_exact_replay_and_rejects_drift()
             attempt_id,
             &order,
             &evidence,
-            ProcessorChargeProgression::ReconciliationRequired,
+            ProcessorChargeProgression::Pending,
         )
         .await?;
         assert!(matches!(
             observed,
             ProcessorChargeObservationOutcome::Observed(_)
         ));
+        let promoted = observe_processor_charge_in_transaction(&mut transaction, attempt_id, &order, &evidence,
+            ProcessorChargeProgression::ReconciliationRequired).await?;
+        assert!(matches!(promoted, ProcessorChargeObservationOutcome::ExactReplay(charge)
+            if charge.state_code() == Some(ProcessorChargeStateCode::ApprovedChargeWaitingForApplication)));
         sqlx::query("UPDATE billing_payment_attempts SET status = 'declined', resolved_at = now() WHERE id = $1")
             .bind(attempt_id.as_uuid()).execute(&mut *transaction).await?;
         let replay = observe_processor_charge_in_transaction(

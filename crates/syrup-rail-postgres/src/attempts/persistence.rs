@@ -280,7 +280,8 @@ pub(crate) fn payment_attempt_from_row(
             .map(PaymentResolutionCode::try_from)
             .transpose()
             .map_err(|_| invalid_state())?,
-        processor_evidence_from_row(row)?.with_avs_response(attempt_avs_response(row)?),
+        processor_evidence_from_row(row)?
+            .with_recorded_avs_response(row.try_get("gateway_avs_response")?),
         lifecycle_from_row(row)?,
         PaymentAttemptTimestamps::new(
             row.try_get("submitted_at")?,
@@ -686,18 +687,6 @@ pub(crate) fn processor_evidence_from_row(
         diagnostic(row, "gateway_condition")?,
         descriptor,
     ))
-}
-
-/// An attempt row's AVS result. Processor charges share the evidence columns
-/// above but have no AVS column, so only attempt reads call this.
-///
-/// A stored value that is not an AVS code was not written by this runtime;
-/// it is a diagnostic, so it reads as absent rather than failing the attempt.
-fn attempt_avs_response(row: &PgRow) -> Result<Option<GatewayAvsResponse>, sqlx::Error> {
-    Ok(row
-        .try_get::<Option<String>, _>("gateway_avs_response")?
-        .as_deref()
-        .and_then(GatewayAvsResponse::parse))
 }
 
 fn diagnostic(row: &PgRow, column: &'static str) -> Result<Option<GatewayDiagnostic>, sqlx::Error> {

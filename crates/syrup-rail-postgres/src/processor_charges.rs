@@ -313,10 +313,11 @@ pub(crate) async fn observe_charge_for_review(
         ) {
             return Ok(observed);
         }
+        let transaction_id = evidence.transaction_id().map(GatewayTransactionId::expose);
         let required = storage::initial_charge_progression(
             charge.role,
             attempt.request().amount().cents(),
-            evidence.transaction_id().map(GatewayTransactionId::expose),
+            transaction_id,
             progression,
         );
         match required {
@@ -329,7 +330,14 @@ pub(crate) async fn observe_charge_for_review(
                     Some((ProcessorChargeProgression::Pending, _))
                 ) =>
             {
-                transition_charge(connection, charge.id, required, None).await?;
+                transition_processor_charge(
+                    connection,
+                    ProcessorChargeId::new(charge.id),
+                    &[ProcessorChargeProgression::Pending],
+                    required,
+                    storage::initial_charge_state_code(charge.role, required, transaction_id),
+                )
+                .await?;
             }
             _ => {}
         }

@@ -484,3 +484,49 @@ async fn attempt_locked_renewal_compensation_routes_a_conflicting_sale_to_revers
     harness.cleanup().await?;
     result
 }
+
+#[tokio::test]
+async fn unidentified_approval_keeps_the_recorded_renewal_decline() -> Result<(), Box<dyn Error>> {
+    let harness = Harness::start("sparse_decline").await?;
+    let result = async {
+        let (_, subscription) = harness.trial(suspend_policy()?, "sparse-decline").await?;
+        let start = harness
+            .due_period_ending_in(subscription, ChronoDuration::hours(3))
+            .await?;
+        let renewal = reserve_and_admit_renewal(
+            harness.pool(),
+            &harness.gateway,
+            harness.renewal(subscription, start),
+        )
+        .await?;
+        let decline = apply_subscription_renewal_gateway_outcome(
+            harness.pool(),
+            &harness.permissive,
+            &renewal,
+            &declined_outcome("declined-renewal"),
+        )
+        .await?;
+        let sparse = GatewayPaymentOutcome::new(
+            GatewayPaymentStatus::Approved,
+            ProcessorEvidence::default(),
+        );
+        let late = apply_subscription_renewal_gateway_outcome(
+            harness.pool(),
+            &harness.permissive,
+            &renewal,
+            &sparse,
+        )
+        .await?;
+        assert_eq!(late.decision(), decline.decision());
+        assert_eq!(
+            late.attempt().charge_disposition(),
+            syrup_rail::AttemptChargeDisposition::Unresolved
+        );
+        assert!(late.has_unattached_approved_evidence());
+        assert_eq!(late.processor_evidence(), sparse.evidence());
+        Ok::<_, Box<dyn Error>>(())
+    }
+    .await;
+    harness.cleanup().await?;
+    result
+}

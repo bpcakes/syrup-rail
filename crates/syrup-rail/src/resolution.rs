@@ -14,8 +14,19 @@ impl ApprovalObservation {
     /// coexist with a terminal product outcome or an already parked primary.
     pub(crate) const fn requires_confirmation(
         observation: Option<&Self>,
-        phase: crate::PaymentAttemptPhase,
+        attempt: &crate::PaymentAttempt,
     ) -> bool {
+        let phase = attempt.phase();
+        // Closed recurring payments remain the authority for dunning and entitlement.
+        if phase.is_terminal()
+            && matches!(
+                attempt.kind(),
+                crate::PaymentAttemptKind::SubscriptionRenewal
+                    | crate::PaymentAttemptKind::SubscriptionRecovery
+            )
+        {
+            return false;
+        }
         match (observation, phase) {
             (None, _) | (_, crate::PaymentAttemptPhase::ParkedApproval(_)) => false,
             (Some(Self::AwaitingConfirmation(_)), _)

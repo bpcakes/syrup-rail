@@ -455,10 +455,7 @@ impl HostChargePaymentResult {
     }
 
     const fn outcome(&self) -> HostChargePaymentOutcome {
-        if ApprovalObservation::requires_confirmation(
-            self.observation.as_ref(),
-            self.attempt.phase(),
-        ) {
+        if ApprovalObservation::requires_confirmation(self.observation.as_ref(), &self.attempt) {
             return HostChargePaymentOutcome::ConfirmationPending;
         }
         match self.attempt.phase() {

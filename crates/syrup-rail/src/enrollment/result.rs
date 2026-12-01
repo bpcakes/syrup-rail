@@ -276,7 +276,7 @@ impl SubscriptionEnrollmentPaymentResult {
             SubscriptionEnrollmentPaymentResultState::NotApplied(observation)
                 if ApprovalObservation::requires_confirmation(
                     observation.as_ref(),
-                    self.attempt.phase(),
+                    &self.attempt,
                 ) =>
             {
                 SubscriptionPaymentOutcome::ConfirmationPending
@@ -319,7 +319,8 @@ impl SubscriptionEnrollmentPaymentResult {
     /// `Unknown`, or non-parked `ReviewRequired` attempts.
     ///
     /// Prepared reservations (`Pending` without `submitted_at`) and parked
-    /// approvals awaiting external reversal return `false`.
+    /// approvals awaiting external reversal return `false`. Terminal renewal and
+    /// recovery attempts also return `false` when a separate approval is retained.
     pub const fn is_confirmation_pending(&self) -> bool {
         matches!(
             self.outcome(),

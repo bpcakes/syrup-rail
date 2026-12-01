@@ -309,32 +309,40 @@ async fn assert_submit_rejects_avs_evidence(pool: &PgPool) -> Result<(), Box<dyn
     )
     .await?;
 
-    sqlx::query("UPDATE billing_payment_attempts SET gateway_avs_response = 'Y' WHERE id = $1")
-        .bind(attempt_id)
-        .execute(pool)
+    for stored in ["Y", "?"] {
+        sqlx::query("UPDATE billing_payment_attempts SET gateway_avs_response = $2 WHERE id = $1")
+            .bind(attempt_id)
+            .bind(stored)
+            .execute(pool)
+            .await?;
+        let mut transaction = pool.begin().await?;
+        let attempt = crate::find_payment_attempt_by_id_in_transaction(
+            &mut transaction,
+            syrup_rail::BillingScopeId::new(gateway.billing_scope_id),
+            syrup_rail::PaymentAttemptId::new(attempt_id),
+        )
+        .await?
+        .expect("host charge");
+        assert_eq!(
+            attempt.state().processor_evidence().avs_response(),
+            syrup_rail::GatewayAvsResponse::parse(stored)
+        );
+        assert!(!attempt.replay_disposition().may_reach_provider());
+        assert_eq!(
+            attempt.phase(),
+            syrup_rail::PaymentAttemptPhase::OutcomeUnknown
+        );
+        transaction.commit().await?;
+        assert_admission(
+            pool,
+            gateway,
+            subscriber_id,
+            target_id,
+            ("submit", None, Some(attempt_id), "unsafe"),
+        )
         .await?;
-    let mut transaction = pool.begin().await?;
-    let attempt = crate::find_payment_attempt_by_id_in_transaction(
-        &mut transaction,
-        syrup_rail::BillingScopeId::new(gateway.billing_scope_id),
-        syrup_rail::PaymentAttemptId::new(attempt_id),
-    )
-    .await?
-    .expect("host charge");
-    assert!(!attempt.replay_disposition().may_reach_provider());
-    assert_eq!(
-        attempt.phase(),
-        syrup_rail::PaymentAttemptPhase::OutcomeUnknown
-    );
-    transaction.commit().await?;
-    assert_admission(
-        pool,
-        gateway,
-        subscriber_id,
-        target_id,
-        ("submit", None, Some(attempt_id), "unsafe"),
-    )
-    .await
+    }
+    Ok(())
 }
 
 #[tokio::test]
