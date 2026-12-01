@@ -284,7 +284,7 @@ pub(crate) async fn observe_compensating_charge(
     attempt: &PaymentAttempt,
     evidence: &ProcessorEvidence,
 ) -> Result<ObservedCharge, ProcessorChargeStoreError> {
-    let progression = compensating_progression(attempt);
+    let progression = compensating_progression(attempt, evidence);
     observe_charge_for_review(connection, attempt, evidence, progression).await
 }
 
@@ -303,6 +303,16 @@ pub(crate) async fn observe_charge_for_review(
     };
     let observed = observe_processor_charge(connection, attempt, evidence, progression).await?;
     if let ObservedCharge::Owned(charge) = observed {
+        if matches!(
+            charge.replay,
+            Some((
+                ProcessorChargeProgression::Applied
+                    | ProcessorChargeProgression::ExternallyReversed,
+                _
+            ))
+        ) {
+            return Ok(observed);
+        }
         let required = storage::initial_charge_progression(
             charge.role,
             attempt.request().amount().cents(),
@@ -334,7 +344,9 @@ pub async fn observe_processor_charge_in_transaction(
     evidence: &ProcessorEvidence,
     initial_progression: ProcessorChargeProgression,
 ) -> Result<ProcessorChargeObservationOutcome, ProcessorChargeStoreError> {
-    let query = format!("{PAYMENT_ATTEMPT_SELECT} WHERE id = $1");
+    let query = format!(
+        "{PAYMENT_ATTEMPT_SELECT} WHERE id = $1 FOR NO KEY UPDATE OF billing_payment_attempts"
+    );
     let row = sqlx::query(sqlx::AssertSqlSafe(query))
         .bind(attempt_id.as_uuid())
         .fetch_optional(&mut *connection)
@@ -351,7 +363,7 @@ pub async fn observe_processor_charge_in_transaction(
             "processor charge order does not match its attempt",
         ));
     }
-    match observe_processor_charge(connection, &attempt, evidence, initial_progression).await? {
+    match observe_charge_for_review(connection, &attempt, evidence, initial_progression).await? {
         ObservedCharge::OwnedByOtherAttempt => {
             Ok(ProcessorChargeObservationOutcome::OwnedByOtherAttempt)
         }

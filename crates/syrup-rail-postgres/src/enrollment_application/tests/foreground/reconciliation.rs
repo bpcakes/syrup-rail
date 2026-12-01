@@ -215,6 +215,51 @@ async fn reconciled_unknown_payment_method_replacement_rejects_conflicting_ident
 }
 
 #[tokio::test]
+async fn late_validation_returns_only_the_owned_charge_on_the_declined_attempt()
+-> Result<(), Box<dyn Error>> {
+    let (fixture, reservation) =
+        reconciled_payment_method_replacement_fixture("late_validation").await?;
+    let pool = &fixture.database.pool;
+    let identity = reservation.identity();
+    sqlx::query("UPDATE billing_payment_attempts SET status = 'declined', resolved_at = now() WHERE id = $1")
+        .bind(identity.attempt_id().as_uuid()).execute(pool).await?;
+    let own =
+        approved_outcome_with_reference(Some("late-validation-sale"), "late-validation-method");
+    let paid = apply_reconciled_subscription_payment_method_replacement_gateway_outcome(
+        pool,
+        &fixture.coordinator,
+        identity.billing_scope_id(),
+        identity.attempt_id(),
+        &own,
+    )
+    .await?;
+    assert_eq!(
+        paid.attempt().charge_disposition(),
+        syrup_rail::AttemptChargeDisposition::Unresolved
+    );
+    assert!(paid.is_confirmation_pending());
+    let foreign = approved_outcome_with_reference(
+        Some("txn_late_validation_initial"),
+        "vault_late_validation_initial",
+    );
+    let result = apply_reconciled_subscription_payment_method_replacement_gateway_outcome(
+        pool,
+        &fixture.coordinator,
+        identity.billing_scope_id(),
+        identity.attempt_id(),
+        &foreign,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(SubscriptionEnrollmentApplicationError::InvalidState(
+            crate::processor_charges::FOREIGN_APPROVAL
+        ))
+    ));
+    fixture.cleanup().await
+}
+
+#[tokio::test]
 async fn reconciled_incomplete_replacement_approval_records_charge_before_parking()
 -> Result<(), Box<dyn Error>> {
     let (fixture, reservation) =

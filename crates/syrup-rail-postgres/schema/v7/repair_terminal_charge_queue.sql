@@ -1,4 +1,5 @@
 -- Run as a standalone statement after the upgraded writers are serving.
+-- Use a dedicated maintenance session with statement_timeout = 0 for the full scan.
 -- Requeue historical approvals for the ordinary, account-scoped classifier.
 -- The primary-key cursor bounds both the range inspected and each transaction.
 DO $repair$

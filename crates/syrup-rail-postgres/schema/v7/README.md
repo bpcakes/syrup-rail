@@ -88,7 +88,9 @@ scans the table. Writers do not stop.
 ## Repairing historical charge disposition
 
 After every writer runs the payment-decision update, run
-`repair_terminal_charge_queue.sql` once with autocommit enabled. It requeues
+`repair_terminal_charge_queue.sql` once with autocommit enabled. Use a dedicated maintenance session and run
+`SET statement_timeout = 0` before the script so its full scan can finish. Each
+batch sets its own 250 ms lock timeout. The script requeues
 identified, positive charges still awaiting reconciliation after a decline or failure,
 after a grant conflict, or when the sale is additional or its transaction ID differs from the attempt’s. The ordinary account classifier verifies their disposition and routes
 them to reversal review. The script walks the charge primary key and commits

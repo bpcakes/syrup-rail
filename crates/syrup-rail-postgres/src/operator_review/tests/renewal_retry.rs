@@ -18,7 +18,7 @@ async fn conflicting_approval_keeps_a_text_only_renewal_open() -> Result<(), Box
     let account = create_gateway_account(&database.pool, "nmi").await?;
     let (_, id) =
         insert_review_renewal(&database, &account, Uuid::now_v7(), "foreign-sale").await?;
-    sqlx::query("UPDATE billing_payment_attempts SET status = 'unknown', gateway_response_text = 'Timeout' WHERE id = $1")
+    sqlx::query("UPDATE billing_payment_attempts SET status = 'unknown', gateway_response_text = repeat('é', 250) WHERE id = $1")
         .bind(id).execute(&database.pool).await?;
     let attempt = payment_attempt_by_id_for_test(&database, account.billing_scope_id, id).await?;
     let mut tx = database.pool.begin().await?;

@@ -37,7 +37,8 @@ unchanged.
   remains a valid rollback target: it reads only v6 columns and neither reads
   nor updates `gateway_avs_response`.
 - Once all billing writers run this payment-decision update, run
-  `schema/v7/repair_terminal_charge_queue.sql` as a standalone statement.
+  `schema/v7/repair_terminal_charge_queue.sql` as a standalone statement in a maintenance
+  session with `statement_timeout = 0`.
   It requeues identified sales left in reconciliation after a decline, failure,
   grant conflict, additional sale, or transaction-ID conflict. Repeat it after retiring a rollback to older writers.
 - Replace the startup call to `assert_runtime_schema_v6_or_v7_compatible`

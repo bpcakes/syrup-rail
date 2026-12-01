@@ -313,6 +313,20 @@ async fn assert_submit_rejects_avs_evidence(pool: &PgPool) -> Result<(), Box<dyn
         .bind(attempt_id)
         .execute(pool)
         .await?;
+    let mut transaction = pool.begin().await?;
+    let attempt = crate::find_payment_attempt_by_id_in_transaction(
+        &mut transaction,
+        syrup_rail::BillingScopeId::new(gateway.billing_scope_id),
+        syrup_rail::PaymentAttemptId::new(attempt_id),
+    )
+    .await?
+    .expect("host charge");
+    assert!(!attempt.replay_disposition().may_reach_provider());
+    assert_eq!(
+        attempt.phase(),
+        syrup_rail::PaymentAttemptPhase::OutcomeUnknown
+    );
+    transaction.commit().await?;
     assert_admission(
         pool,
         gateway,

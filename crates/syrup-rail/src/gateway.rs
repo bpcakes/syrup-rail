@@ -631,6 +631,28 @@ impl ProcessorEvidence {
         self.transaction_id.is_some() || self.payment_method_reference.is_some()
     }
 
+    pub(crate) const fn is_empty(&self) -> bool {
+        matches!(
+            self,
+            Self {
+                transaction_id: None,
+                payment_method_reference: None,
+                response: None,
+                response_code: None,
+                response_text: None,
+                condition: None,
+                avs_response: None,
+                descriptor: GatewayPaymentDescriptor {
+                    payment_type: None,
+                    card_brand: None,
+                    card_last_four: None,
+                    card_exp_month: None,
+                    card_exp_year: None
+                },
+            }
+        )
+    }
+
     /// Returns whether the evidence conservatively identifies an approved
     /// payment at the processor.
     ///

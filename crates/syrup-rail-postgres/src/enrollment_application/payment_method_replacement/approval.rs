@@ -84,22 +84,10 @@ pub(super) async fn apply_locked_payment_method_replacement_approved_outcome(
         return Ok((payment, None));
     }
     if attempt.status() == PaymentAttemptStatus::Approved {
-        let subscription = load_applied_subscription(connection, &attempt)
-            .await?
-            .ok_or(SubscriptionEnrollmentApplicationError::InvalidState(
-                INVALID_APPLICATION_STATE,
-            ))?;
-        let progression =
-            if attempt.state().processor_evidence().transaction_id() == evidence.transaction_id() {
-                ProcessorChargeProgression::Applied
-            } else {
-                ProcessorChargeProgression::ReconciliationRequired
-            };
-        observe_processor_charge(connection, &attempt, evidence, progression).await?;
-        return Ok((
-            SubscriptionEnrollmentPaymentResult::applied(attempt, subscription)?,
-            None,
-        ));
+        let applied =
+            crate::processor_charges::observe_applied_charge(connection, &attempt, evidence)
+                .await?;
+        return Ok((payment_result_for_attempt(connection, applied).await?, None));
     }
     if subject_state != BillingTransactionSubjectState::LiveRecipient {
         return Err(SubscriptionEnrollmentApplicationError::InvalidState(
@@ -107,18 +95,10 @@ pub(super) async fn apply_locked_payment_method_replacement_approved_outcome(
         ));
     }
     if attempt.status().is_terminal() {
-        observe_processor_charge(
-            connection,
-            &attempt,
-            evidence,
-            ProcessorChargeProgression::ReconciliationRequired,
-        )
-        .await?;
-        let payment = SubscriptionEnrollmentPaymentResult::confirmation_pending(
-            attempt,
-            approved_evidence.clone(),
-        )?
-        .with_observation_diagnostics(conflict_diagnostics);
+        let payment =
+            observe_terminal_subscription_charge(connection, attempt, approved_evidence, None)
+                .await?
+                .with_observation_diagnostics(conflict_diagnostics);
         return Ok((payment, None));
     }
     let observation = crate::processor_charges::observe_processor_charge(

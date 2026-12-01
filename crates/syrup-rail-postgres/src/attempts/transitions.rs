@@ -92,6 +92,13 @@ pub(crate) async fn persist_attempt_transition(
         message,
     } = transition
     {
+        let response_text = match (message, evidence.response_text()) {
+            (Some(note), Some(text)) => {
+                Some(GatewayDiagnostic::new(&format!("{note} {}", text.expose())))
+            }
+            (Some(note), None) => Some(GatewayDiagnostic::new(note)),
+            (None, text) => text.cloned(),
+        };
         let result = sqlx::query(
             r#"
             UPDATE billing_payment_attempts
@@ -99,16 +106,12 @@ pub(crate) async fn persist_attempt_transition(
                 gateway_transaction_id = $2,
                 gateway_payment_method_reference = $3,
                 gateway_response = $4, gateway_response_code = $5,
-                gateway_response_text = CASE
-                    WHEN $14::text IS NULL THEN $6
-                    WHEN $6 IS NULL THEN $14
-                    ELSE left($14 || ' ' || $6, 512)
-                END,
+                gateway_response_text = $6,
                 gateway_condition = $7,
                 payment_type = $8, card_brand = $9, card_last4 = $10,
                 card_exp_month = $11, card_exp_year = $12,
                 resolution_code = $13,
-                gateway_avs_response = $15,
+                gateway_avs_response = $14,
                 review_required_at = COALESCE(review_required_at, clock_timestamp()),
                 updated_at = clock_timestamp()
             WHERE id = $1
@@ -124,7 +127,7 @@ pub(crate) async fn persist_attempt_transition(
         )
         .bind(evidence.response().map(GatewayDiagnostic::expose))
         .bind(evidence.response_code().map(GatewayDiagnostic::expose))
-        .bind(evidence.response_text().map(GatewayDiagnostic::expose))
+        .bind(response_text.as_ref().map(GatewayDiagnostic::expose))
         .bind(evidence.condition().map(GatewayDiagnostic::expose))
         .bind(descriptor.payment_type().map(GatewayDiagnostic::expose))
         .bind(descriptor.card_brand().map(GatewayDiagnostic::expose))
@@ -132,7 +135,6 @@ pub(crate) async fn persist_attempt_transition(
         .bind(descriptor.card_exp_month())
         .bind(descriptor.card_exp_year())
         .bind(resolution_code.map(PaymentResolutionCode::as_str))
-        .bind(message)
         .bind(avs_response)
         .execute(&mut *connection)
         .await?;

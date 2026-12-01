@@ -669,9 +669,16 @@ pub(super) async fn charge_by_id(
     processor_charge_from_row(&row).map_err(map_operator_error)
 }
 
-pub(super) fn compensating_progression(attempt: &PaymentAttempt) -> ProcessorChargeProgression {
+pub(super) fn compensating_progression(
+    attempt: &PaymentAttempt,
+    evidence: &ProcessorEvidence,
+) -> ProcessorChargeProgression {
     if attempt.status() == PaymentAttemptStatus::Approved {
-        ProcessorChargeProgression::Applied
+        if crate::enrollment_application::same_processor_transaction(attempt, evidence) {
+            ProcessorChargeProgression::Applied
+        } else {
+            ProcessorChargeProgression::ReconciliationRequired
+        }
     } else if attempt.request().amount().cents() == 0
         && matches!(
             attempt.status(),

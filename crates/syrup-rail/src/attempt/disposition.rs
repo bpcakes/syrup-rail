@@ -121,6 +121,23 @@ impl PaymentAttemptPhase {
                 {
                     Self::SubmittedPending
                 }
+                crate::AttemptChargeDisposition::Unobserved
+                    if matches!(attempt.kind(), crate::PaymentAttemptKind::HostCharge)
+                        && (!state.processor_evidence().is_empty()
+                            || state.resolution_code().is_some()
+                            || state.timestamps().resolved_at().is_some()
+                            || !matches!(
+                                state.lifecycle(),
+                                super::PaymentAttemptLifecycle {
+                                    state: crate::GatewayLifecycleState::Unknown,
+                                    action: None,
+                                    effective_at: None,
+                                    reconciled_at: None
+                                }
+                            )) =>
+                {
+                    Self::OutcomeUnknown
+                }
                 crate::AttemptChargeDisposition::Unobserved => Self::Prepared,
                 _ => Self::OutcomeUnknown,
             },
