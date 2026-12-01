@@ -18,7 +18,7 @@ mod unknown;
 #[cfg(test)]
 use compensation::park_host_charge_approved;
 use compensation::{durably_park_host_charge_approved, host_charge_result_after_observation};
-use unknown::resolve_host_charge_unknown;
+use unknown::{resolve_host_charge_unknown, settle_identified_host_reversal};
 
 use crate::host_charges::host_charge_attempt_matches_reservation;
 use crate::{
@@ -377,6 +377,7 @@ async fn apply_host_charge_gateway_decision(
             }
             for attempt_index in 0..APPROVED_APPLICATION_ATTEMPTS {
                 match apply_host_charge_approved(
+                    pool,
                     coordinator,
                     targets,
                     reservation,
@@ -487,6 +488,7 @@ pub(crate) async fn resolve_host_charge_before_submission(
 }
 
 async fn apply_host_charge_approved(
+    pool: &PgPool,
     coordinator: &dyn BillingTransactionCoordinator,
     targets: &dyn HostChargeTargetStore,
     reservation: &HostChargeReservation,
@@ -568,6 +570,15 @@ async fn apply_host_charge_approved(
     };
     if charge.is_externally_reversed() {
         transaction.rollback().await?;
+        if same_processor_transaction(&attempt, evidence) {
+            return settle_identified_host_reversal(
+                pool,
+                targets,
+                reservation,
+                attempt.state().processor_evidence(),
+            )
+            .await;
+        }
         return Ok(HostChargePaymentResult::new(attempt)?);
     }
     if charge.role == ProcessorChargeRole::Additional {
@@ -764,6 +775,16 @@ async fn resolve_host_charge_non_approved(
     }
     let mut transaction = pool.begin().await?;
     set_application_timeouts(&mut transaction).await?;
+    if resolution.boundary == OutcomeResolutionBoundary::Submitted
+        && let Some(id) = evidence.transaction_id()
+        && unknown::has_attested_sale_for_resolution(&mut transaction, identity, id).await?
+    {
+        transaction.rollback().await?;
+        return Ok(HostChargeResolutionApplication {
+            payment: settle_identified_host_reversal(pool, targets, reservation, evidence).await?,
+            applied: true,
+        });
+    }
     let effective_at = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *transaction)
         .await?;
@@ -830,16 +851,7 @@ async fn resolve_host_charge_non_approved(
         return Ok(canonical);
     }
     let evidence = &reconciled.evidence;
-    if evidence.indicates_approved_payment() {
-        observe_processor_charge(
-            &mut transaction,
-            &attempt,
-            evidence,
-            ProcessorChargeProgression::Pending,
-        )
-        .await?;
-    }
-    persist_attempt_transition(
+    let reversal = persist_attempt_transition(
         &mut transaction,
         &attempt,
         evidence,
@@ -850,6 +862,23 @@ async fn resolve_host_charge_non_approved(
     )
     .await
     .map_err(map_attempt_transition_error)?;
+    if reversal.is_some() {
+        transaction.rollback().await?;
+        return Ok(HostChargeResolutionApplication {
+            payment: settle_identified_host_reversal(pool, targets, reservation, evidence).await?,
+            applied: true,
+        });
+    }
+    if evidence.indicates_approved_payment() {
+        let closed = reload_payment_attempt(&mut transaction, &attempt).await?;
+        observe_charge_for_review(
+            &mut transaction,
+            &closed,
+            evidence,
+            ProcessorChargeProgression::Pending,
+        )
+        .await?;
+    }
     if resolution.boundary == OutcomeResolutionBoundary::AdmittedNotSubmitted {
         let cleared = sqlx::query(
             "UPDATE billing_payment_attempts SET submitted_at = NULL, updated_at = clock_timestamp() WHERE id = $1 AND status = $2",

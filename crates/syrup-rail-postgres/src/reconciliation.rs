@@ -139,84 +139,81 @@ pub async fn claim_exact_reconciliation_attempts(
     sqlx::query("SELECT set_config('lock_timeout', '250ms', true)")
         .execute(&mut *transaction)
         .await?;
-    let claimed = sqlx::query_scalar::<_, Uuid>(
+    let claimed = sqlx::query_scalar::<_, Uuid>(concat!(
         r#"
         WITH candidate_attempts AS MATERIALIZED (
-            SELECT attempts.id AS attempt_id
-            FROM billing_payment_attempts AS attempts
-            WHERE attempts.gateway_account_id = $1
-                AND attempts.submitted_at IS NOT NULL
+            SELECT a.id AS attempt_id
+            FROM billing_payment_attempts AS a
+            WHERE a.gateway_account_id = $1
+                AND a.submitted_at IS NOT NULL
                 AND (
                     (
-                        attempts.status IN ('unknown', 'review_required')
-                        AND attempts.updated_at <= clock_timestamp()
+                        a.status IN ('unknown', 'review_required')
+                        AND a.updated_at <= clock_timestamp()
                             - ($2::bigint * interval '1 second')
                     )
                     OR (
-                        attempts.status = 'pending'
-                        AND attempts.submitted_at
+                        a.status = 'pending'
+                        AND a.submitted_at
                             <= clock_timestamp() - ($3::bigint * interval '1 second')
-                        AND attempts.updated_at <= clock_timestamp()
+                        AND a.updated_at <= clock_timestamp()
                             - ($2::bigint * interval '1 second')
                     )
                     OR (
-                        attempts.status IN ('declined', 'failed')
+                        a.status IN ('declined', 'failed')
                         AND public.billing_canonical_gateway_transaction_id(
-                            attempts.gateway_transaction_id
+                            a.gateway_transaction_id
                         ) IS NOT NULL
-                        AND attempts.resolved_at IS NOT NULL
-                        AND attempts.resolved_at >= clock_timestamp()
+                        AND a.resolved_at IS NOT NULL
+                        AND a.resolved_at >= clock_timestamp()
                             - ($4::bigint * interval '1 second')
-                        AND attempts.updated_at <= clock_timestamp()
+                        AND a.updated_at <= clock_timestamp()
                             - ($2::bigint * interval '1 second')
                     )
                 )
                 AND NOT (
-                    attempts.attempt_kind = 'subscription_initial'
-                    AND attempts.status = 'review_required'
+                    a.attempt_kind = 'subscription_initial'
+                    AND a.status = 'review_required'
                     AND (
-                        attempts.resolution_code IS NOT DISTINCT FROM
+                        a.resolution_code IS NOT DISTINCT FROM
                             'subscription_initial_current_subscription_conflict'
-                        OR attempts.resolution_code IS NOT DISTINCT FROM
+                        OR a.resolution_code IS NOT DISTINCT FROM
                             'subscription_initial_current_grant_conflict'
                     )
                 )
-                AND attempts.resolution_code IS DISTINCT FROM
+                AND a.resolution_code IS DISTINCT FROM
                     'subscription_initial_externally_refunded'
-                AND attempts.resolution_code IS DISTINCT FROM
+                AND a.resolution_code IS DISTINCT FROM
                     'subscription_initial_externally_voided'
-                -- An approval parked because its billing period expired awaits
-                -- operator reversal; re-querying cannot change that disposition.
-                AND NOT (
-                    attempts.status = 'review_required'
-                    AND attempts.resolution_code IS NOT DISTINCT FROM
-                        'subscription_approved_period_expired'
-                )
+                -- A permanent park can reach the charge before the attempt.
+                AND (a.status IN ('declined', 'failed') OR ("#,
+        include_str!("attempts/stale_attempt_eligible.sql"),
+        r#"))
                 -- A verified external reversal is terminal financial history.
                 AND NOT (
-                    attempts.attempt_kind IN (
+                    a.attempt_kind IN (
                         'subscription_renewal',
                         'subscription_recovery'
                     )
                     AND COALESCE(
-                        attempts.resolution_code IN (
+                        a.resolution_code IN (
                             'processor_charge_externally_refunded',
                             'processor_charge_externally_voided'
                         ),
                         false
                     )
                 )
-            ORDER BY attempts.created_at, attempts.id
+            ORDER BY a.created_at, a.id
             LIMIT $5
-            FOR NO KEY UPDATE OF attempts SKIP LOCKED
+            FOR NO KEY UPDATE OF a SKIP LOCKED
         )
-        UPDATE billing_payment_attempts AS attempts
+        UPDATE billing_payment_attempts AS a
         SET updated_at = clock_timestamp()
         FROM candidate_attempts
-        WHERE attempts.id = candidate_attempts.attempt_id
-        RETURNING attempts.id
-        "#,
-    )
+        WHERE a.id = candidate_attempts.attempt_id
+        RETURNING a.id
+        "#
+    ))
     .bind(gateway_account_id.as_uuid())
     .bind(RECONCILIATION_CLAIM_RETRY_AFTER_SECONDS)
     .bind(EXACT_STALE_AFTER_SECONDS)

@@ -376,34 +376,6 @@ fn reopened_initial_review(attempt: &PaymentAttempt, charge: &ProcessorCharge) -
         )
 }
 
-async fn close_attested_attempt(
-    transaction: &mut Transaction<'_, Postgres>,
-    attempt: &PaymentAttempt,
-    final_code: PaymentResolutionCode,
-    attested_at: DateTime<Utc>,
-) -> Result<(), OperatorReviewError> {
-    let updated = sqlx::query(
-        r#"
-            UPDATE billing_payment_attempts
-            SET status = 'failed', resolution_code = $2,
-                resolved_at = $3, updated_at = clock_timestamp()
-            WHERE id = $1 AND status = $4
-            "#,
-    )
-    .bind(attempt.identity().attempt_id().as_uuid())
-    .bind(final_code.as_str())
-    .bind(attested_at)
-    .bind(attempt.status().as_str())
-    .execute(&mut **transaction)
-    .await?;
-    if updated.rows_affected() != 1 {
-        return Err(OperatorReviewError::InvalidState(
-            "eligible attempt did not accept external reversal",
-        ));
-    }
-    Ok(())
-}
-
 /// A verified reversal settles the same transaction on first write and on replay,
 /// including attestations written before additional charges were matched by identity.
 async fn settle_attestation(
@@ -416,13 +388,7 @@ async fn settle_attestation(
     let reverses_open_sale = !attempt.status().is_terminal()
         && crate::processor_charges::is_attempt_sale(attempt, charge.role(), charge.evidence());
     if reverses_open_sale || reopened_initial_review(attempt, charge) {
-        close_attested_attempt(
-            transaction,
-            attempt,
-            attestation.final_resolution_code(),
-            attestation.attested_at(),
-        )
-        .await?;
+        crate::attempts::close_attested_attempt(transaction, attempt, attestation).await?;
     }
     let current = crate::attempts::reload_payment_attempt(transaction, attempt).await?;
     if current.kind() == PaymentAttemptKind::HostCharge

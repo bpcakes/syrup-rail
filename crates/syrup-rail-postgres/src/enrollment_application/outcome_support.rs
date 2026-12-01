@@ -73,8 +73,46 @@ async fn record_subscription_approval(
         crate::processor_charges::observe_compensating_charge(connection, attempt, evidence)
             .await?;
     let id = observation.owned_id()?;
-    if matches!(observation, ObservedCharge::Owned(charge) if charge.parked_for_expired_period()) {
-        // This path only owes durable evidence. The application owns the attempt update.
+    if let ObservedCharge::Owned(charge) = observation
+        && charge.parked_for_expired_period()
+    {
+        if attempt.status().is_resolvable()
+            && !attempt_row_records_expiry(attempt)
+            && crate::processor_charges::is_attempt_sale(attempt, charge.role, evidence)
+        {
+            // The charge already proves the permanent park. Keep that evidence available
+            // if the attempt writer is still unavailable during this compensation replay.
+            sqlx::query("SAVEPOINT syrup_expiry_review")
+                .execute(&mut *connection)
+                .await?;
+            match park_locked_attempt(
+                connection,
+                attempt,
+                charge,
+                evidence,
+                Some(PaymentResolutionCode::SubscriptionApprovedPeriodExpired),
+                PERIOD_EXPIRED_APPROVAL_TEXT,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(
+                    SubscriptionEnrollmentApplicationError::Sql(sqlx::Error::Database(_))
+                    | SubscriptionEnrollmentApplicationError::Attempt(PaymentAttemptStoreError::Sql(
+                        sqlx::Error::Database(_),
+                    )),
+                ) => {
+                    sqlx::query("ROLLBACK TO SAVEPOINT syrup_expiry_review")
+                        .execute(&mut *connection)
+                        .await?;
+                    tracing::warn!(attempt_id = %attempt.identity().attempt_id().as_uuid(), "expiry retained on charge while attempt update is unavailable");
+                }
+                Err(error) => return Err(error),
+            }
+            sqlx::query("RELEASE SAVEPOINT syrup_expiry_review")
+                .execute(&mut *connection)
+                .await?;
+        }
         return Ok(id);
     }
     park_observed_approval_if_period_expired(

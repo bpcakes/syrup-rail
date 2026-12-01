@@ -258,6 +258,15 @@ async fn lock_expected_reservation_attempt(
             INVALID_APPLICATION_STATE,
         ));
     }
+    if attempt.status().is_resolvable()
+        && attempt.charge_disposition() != syrup_rail::AttemptChargeDisposition::Unobserved
+        && let Some(id) = attempt.state().processor_evidence().transaction_id()
+        && let Some(reversal) =
+            crate::processor_charges::attestation_for_transaction(connection, &attempt, id).await?
+    {
+        crate::attempts::close_attested_attempt(connection, &attempt, &reversal).await?;
+        return Ok(crate::attempts::reload_payment_attempt(connection, &attempt).await?);
+    }
     Ok(attempt)
 }
 
@@ -986,7 +995,7 @@ async fn resolve_locked_outcome(
         )
         .await
         .map_err(map_attempt_transition_error)?;
-        if resolution.clears_submitted_at() {
+        if reversal.is_none() && resolution.clears_submitted_at() {
             clear_resolved_attempt_submission(connection, &attempt).await?;
         }
         if reversal.is_none()

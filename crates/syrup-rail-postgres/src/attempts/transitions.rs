@@ -74,11 +74,7 @@ pub(crate) async fn persist_attempt_transition(
 ) -> Result<Option<syrup_rail::ExternalReversalAttestation>, PaymentAttemptStoreError> {
     let attestation = match (transition, evidence.transaction_id()) {
         (
-            AttemptTransition::Resolved {
-                status: AttemptResolutionStatus::Unknown | AttemptResolutionStatus::ReviewRequired,
-                ..
-            }
-            | AttemptTransition::LateApprovalReview { .. },
+            AttemptTransition::Resolved { .. } | AttemptTransition::LateApprovalReview { .. },
             Some(id),
         ) if !attempt.status().is_terminal()
             && attempt.charge_disposition() != syrup_rail::AttemptChargeDisposition::Unobserved =>
@@ -263,6 +259,35 @@ pub(crate) async fn persist_attempt_transition(
         .await?;
     }
     Ok(attestation)
+}
+
+/// Close the locked attempt from an attestation whose sale has been verified.
+pub(crate) async fn close_attested_attempt(
+    connection: &mut PgConnection,
+    attempt: &PaymentAttempt,
+    attestation: &syrup_rail::ExternalReversalAttestation,
+) -> Result<(), PaymentAttemptStoreError> {
+    let id = attempt.identity().attempt_id();
+    let result = sqlx::query(
+        "UPDATE billing_payment_attempts SET status = 'failed',
+        resolution_code = $2, resolved_at = $3, updated_at = clock_timestamp()
+        WHERE id = $1 AND status = $4",
+    )
+    .bind(id.as_uuid())
+    .bind(attestation.final_resolution_code().as_str())
+    .bind(attestation.attested_at())
+    .bind(attempt.status().as_str())
+    .execute(&mut *connection)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(invalid_state());
+    }
+    crate::processor_charges::promote_reversal_charges(
+        connection,
+        std::slice::from_ref(id.as_uuid()),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Marks one still-pending prepared attempt as submitted and reloads its

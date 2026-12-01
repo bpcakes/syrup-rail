@@ -473,7 +473,7 @@ pub(crate) async fn resolve_renewal_non_approved_outcome(
         // resumable flows, renewal preserves its established terminal result.
         if may_resolve {
             let status = resolution.resolved_status(reservation.operation(), attempt.status());
-            persist_attempt_transition(
+            let reversal = persist_attempt_transition(
                 connection,
                 &attempt,
                 evidence,
@@ -484,9 +484,10 @@ pub(crate) async fn resolve_renewal_non_approved_outcome(
             )
             .await
             .map_err(map_attempt_transition_error)?;
-            if resolution.clears_submitted_at() {
+            if reversal.is_none() && resolution.clears_submitted_at() {
                 clear_resolved_attempt_submission(connection, &attempt).await?;
-            } else if resolution.marks_renewal_past_due(status)
+            } else if reversal.is_none()
+                && resolution.marks_renewal_past_due(status)
                 && resolution.resolution_code.is_none()
             {
                 let resolved_attempt = find_payment_attempt_by_id_on_connection(

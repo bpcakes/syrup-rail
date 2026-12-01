@@ -103,7 +103,7 @@ pub(crate) use shared::{
 use transitions::reject_prepared_attempt;
 pub(crate) use transitions::{
     AttemptApproval, AttemptResolutionStatus, AttemptTransition, admit_prepared_attempt,
-    persist_attempt_transition,
+    close_attested_attempt, persist_attempt_transition,
 };
 
 const INVALID_ATTEMPT_STATE: &str = "canonical payment attempt state is invalid";

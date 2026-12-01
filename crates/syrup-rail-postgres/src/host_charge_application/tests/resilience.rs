@@ -457,6 +457,15 @@ async fn identifying_an_attested_additional_sale_settles_only_that_sale()
         assert_eq!(resolved.decision().outcome, syrup_rail::HostChargePaymentOutcome::ExternallyReversed { code: attestation.final_resolution_code() });
         assert_eq!(resolved.attempt().state().timestamps().resolved_at(), Some(attestation.attested_at()));
         assert!(resolved.decision().has_charge_awaiting_reversal);
+        for outcome in [approved_outcome("later-identified"), GatewayPaymentOutcome::new(GatewayPaymentStatus::Declined, identified.evidence().clone())] {
+            // Recreate the open state left by a writer that only settled physical primaries.
+            sqlx::query("UPDATE billing_payment_attempts SET status = 'review_required',
+                resolution_code = NULL, resolved_at = NULL, review_required_at = now() WHERE id = $1")
+                .bind(id.as_uuid()).execute(pool).await?;
+            let replay = apply_reconciled_host_charge_gateway_outcome(pool, coordinator.as_ref(), &TestTargets, scope, id, &outcome).await?;
+            assert_eq!(replay.decision(), resolved.decision());
+            assert_eq!(replay.attempt().state().timestamps().resolved_at(), Some(attestation.attested_at()));
+        }
         assert_eq!(service.charge_host_target(command).await?.decision(), resolved.decision());
         assert_eq!(gateway.sale_calls.load(Ordering::SeqCst), 1);
         Ok::<_, Box<dyn Error>>(())

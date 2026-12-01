@@ -275,6 +275,8 @@ and transaction orchestration.
   revalidation, immutable evidence, replay/conflict semantics, and
   same-transaction host release. A reversal settles the attempt identified by its
   recorded transaction ID, falling back to the primary charge when that ID is absent.
+  When a later observation identifies an attested sale on an open attempt, use
+  the attestation’s final code and time before deciding target release or dunning.
   Earlier initial-enrollment writers could reopen an already resolved attempt for
   its first approved charge. Attestation closes that historical review using
   the retained resolution timestamp. Keep the prior reason on the reversed charge
@@ -441,7 +443,8 @@ and transaction orchestration.
   charge to external-reversal review with the expiry code instead, as do the
   terminal-attempt branches of renewal and recovery application. An attempt parked with that code is never applied,
   resolved by a later non-approved observation, or re-parked generically,
-  regardless of the current policy, and exact reconciliation never claims it.
+  regardless of the current policy. Exact reconciliation checks both ledgers for
+  the permanent park, including while the attempt row still awaits its update.
   Negative subscription outcomes lock the attempt against charge inserts and lock
   its primary charge before re-reading the expiry disposition and deciding dunning.
   Foreground compensation follows the durable charge ID even if reconciliation
