@@ -72,24 +72,23 @@ pub(crate) async fn persist_attempt_transition(
     evidence: &ProcessorEvidence,
     transition: AttemptTransition,
 ) -> Result<Option<syrup_rail::ExternalReversalAttestation>, PaymentAttemptStoreError> {
-    let attestation = match (transition, evidence.transaction_id()) {
-        (
-            AttemptTransition::Resolved { .. } | AttemptTransition::LateApprovalReview { .. },
-            Some(id),
-        ) if !attempt.status().is_terminal()
-            && attempt.charge_disposition() != syrup_rail::AttemptChargeDisposition::Unobserved =>
-        {
-            crate::processor_charges::attestation_for_transaction(connection, attempt, id)
-                .await
-                .map_err(|error| match error {
-                    crate::ProcessorChargeStoreError::Sql(error) => {
-                        PaymentAttemptStoreError::Sql(error)
-                    }
-                    crate::ProcessorChargeStoreError::Attempt(error) => error,
-                    crate::ProcessorChargeStoreError::InvalidState(_) => invalid_state(),
-                })?
+    let attestation = match transition {
+        AttemptTransition::Resolved { .. } | AttemptTransition::LateApprovalReview { .. } => {
+            crate::processor_charges::attestation_for_sale(
+                connection,
+                attempt,
+                evidence.transaction_id(),
+            )
+            .await
+            .map_err(|error| match error {
+                crate::ProcessorChargeStoreError::Sql(error) => {
+                    PaymentAttemptStoreError::Sql(error)
+                }
+                crate::ProcessorChargeStoreError::Attempt(error) => error,
+                crate::ProcessorChargeStoreError::InvalidState(_) => invalid_state(),
+            })?
         }
-        _ => None,
+        AttemptTransition::Approved(_) => None,
     };
     let transition = match &attestation {
         Some(reversal) => AttemptTransition::Resolved {

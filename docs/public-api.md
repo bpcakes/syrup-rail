@@ -539,8 +539,9 @@ attempt. Return the same admitted snapshot while the target and expected charge
 remain unchanged, and apply one-shot paid/failed effects only in
 `apply_transition`.
 For a provider approval or submitted failure, Syrup Rail locks the target
-through `preflight_target` and reconciles the attempt and charge before choosing
-a host transition. It invokes `Paid` for a new approval and returns the recorded
+through `preflight_target`, then locks the attempt `FOR UPDATE`. This waits for
+in-flight charge inserts. Reversal settlement also locks earlier attempts on the
+same target before the release callback inspects the ledger. It invokes `Paid` for a new approval and returns the recorded
 outcome on replay. A verified reversal of the identified sale invokes
 `ReleasedAfterExternalReversal` in the same transaction, including when a new
 observation omits the transaction ID. Other approvals remain on the charge

@@ -712,6 +712,27 @@ pub enum HostChargeLedgerAdmissionError {
     InvalidResult,
 }
 
+/// Independent charge writers can attach evidence to any earlier attempt for
+/// this target. Fence their foreign-key checks before the host evaluates release.
+pub(crate) async fn lock_host_attempts_for_release(
+    connection: &mut PgConnection,
+    scope: BillingScopeId,
+    subscriber: SubscriberId,
+    target: HostChargeTargetId,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT id FROM billing_payment_attempts
+        WHERE billing_scope_id = $1 AND subscriber_id = $2 AND host_charge_target_id = $3
+            AND attempt_kind = 'host_charge' ORDER BY id FOR UPDATE",
+    )
+    .bind(scope.as_uuid())
+    .bind(subscriber.as_uuid())
+    .bind(target.as_uuid())
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
 pub async fn host_charge_ledger_admission(
     connection: &mut PgConnection,
     query: &HostChargeLedgerAdmissionQuery,

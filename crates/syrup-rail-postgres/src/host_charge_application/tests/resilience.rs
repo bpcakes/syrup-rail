@@ -454,6 +454,40 @@ async fn identifying_an_attested_additional_sale_settles_only_that_sale()
         assert_eq!(attempt.status(), PaymentAttemptStatus::Unknown);
         let identified = GatewayPaymentOutcome::new(GatewayPaymentStatus::Unknown,
             ProcessorEvidence::new(Some(txn), None, None, None, None, None, Default::default()));
+        sqlx::query("UPDATE billing_processor_charges SET progression_state = 'external_reversal_required',
+            external_reversal_required_at = now(), externally_reversed_at = NULL WHERE id = $1")
+            .bind(charge).execute(pool).await?;
+        let restored = apply_reconciled_host_charge_gateway_outcome(pool, coordinator.as_ref(),
+            &TestTargets, scope, id, &approved_outcome("later-identified")).await?;
+        assert_eq!(restored.attempt().status(), PaymentAttemptStatus::Unknown);
+        assert!(!restored.decision().has_charge_awaiting_reversal);
+        assert_eq!(restored.decision(), service.charge_host_target(command.clone()).await?.decision());
+
+        let sibling = Uuid::now_v7();
+        sqlx::query("INSERT INTO billing_payment_attempts (
+            id, required_gateway_account_mode, billing_scope_id, subscriber_id, host_charge_target_id,
+            attempt_kind, status, idempotency_key, request_fingerprint, amount_cents, currency,
+            gateway_account_id, gateway_configuration_id, gateway_order_id, resolved_at)
+            SELECT $2, required_gateway_account_mode, billing_scope_id, subscriber_id, host_charge_target_id,
+                attempt_kind, 'failed', 'earlier-key', request_fingerprint, amount_cents, currency,
+                gateway_account_id, gateway_configuration_id, 'earlier-host-order', now()
+            FROM billing_payment_attempts WHERE id = $1")
+            .bind(id.as_uuid()).bind(sibling).execute(pool).await?;
+        for owner in [id.into_uuid(), sibling] {
+            let mut inserting = pool.begin().await?;
+            sqlx::query("INSERT INTO billing_processor_charges
+                (id, attempt_id, billing_scope_id, gateway_account_id, gateway_order_id, gateway_transaction_id,
+                 charge_role, progression_state, observed_at, attempt_kind, host_charge_target_id, amount_cents, currency)
+                SELECT $2, id, billing_scope_id, gateway_account_id, gateway_order_id, 'in-flight-extra',
+                    'additional', 'pending', now(), attempt_kind, host_charge_target_id, amount_cents, currency
+                FROM billing_payment_attempts WHERE id = $1")
+                .bind(owner).bind(Uuid::now_v7()).execute(&mut *inserting).await?;
+            let blocked = apply_reconciled_host_charge_gateway_outcome(pool, coordinator.as_ref(),
+                &TestTargets, scope, id, &identified).await.expect_err("the uncommitted sale must fence reversal settlement");
+            assert!(matches!(blocked, HostChargeApplicationError::Attempt(PaymentAttemptStoreError::Sql(ref error))
+                | HostChargeApplicationError::Sql(ref error) if crate::reconciliation::is_lock_not_available(error)));
+            inserting.rollback().await?;
+        }
         let resolved = apply_reconciled_host_charge_gateway_outcome(pool, coordinator.as_ref(), &TestTargets, scope, id, &identified).await?;
         assert_eq!(resolved.decision().outcome, syrup_rail::HostChargePaymentOutcome::ExternallyReversed { code: attestation.final_resolution_code() });
         assert_eq!(resolved.attempt().state().timestamps().resolved_at(), Some(attestation.attested_at()));

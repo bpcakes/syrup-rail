@@ -32,8 +32,7 @@ pub(super) async fn settle_identified_host_reversal(
 ) -> Result<HostChargePaymentResult, HostChargeApplicationError> {
     let mut transaction = pool.begin().await?;
     set_application_timeouts(&mut transaction).await?;
-    lock_resolution_target(&mut transaction, targets, reservation).await?;
-    let attempt = lock_expected_host_charge(&mut transaction, reservation).await?;
+    let attempt = lock_target_and_attempt(&mut transaction, targets, reservation).await?;
     let reconciled = reconcile_non_approved_evidence(&attempt, evidence);
     let diagnostics = reconciled.identity_conflict_diagnostics();
     if attempt.status().is_terminal() {
@@ -71,11 +70,12 @@ pub(super) async fn settle_identified_host_reversal(
     ))
 }
 
-pub(super) async fn lock_resolution_target(
+/// FOR UPDATE fences independent charge inserts before a host release can inspect the ledger.
+pub(super) async fn lock_target_and_attempt(
     connection: &mut PgConnection,
     targets: &dyn HostChargeTargetStore,
     reservation: &HostChargeReservation,
-) -> Result<(), HostChargeApplicationError> {
+) -> Result<PaymentAttempt, HostChargeApplicationError> {
     let identity = reservation.identity();
     targets
         .preflight_target(
@@ -88,7 +88,7 @@ pub(super) async fn lock_resolution_target(
             ),
         )
         .await?;
-    Ok(())
+    lock_host_charge_for_resolution(connection, reservation).await
 }
 
 pub(super) async fn release_attested_sale(
@@ -99,6 +99,13 @@ pub(super) async fn release_attested_sale(
 ) -> Result<(), HostChargeApplicationError> {
     let identity = reservation.identity();
     let target = reservation.snapshot().target_id();
+    crate::host_charges::lock_host_attempts_for_release(
+        connection,
+        identity.billing_scope_id(),
+        identity.subscriber_id(),
+        target,
+    )
+    .await?;
     let kind = match reversal.kind() {
         ExternalReversalKind::Refund => PaymentReversalKind::Refunded,
         ExternalReversalKind::Void => PaymentReversalKind::Voided,

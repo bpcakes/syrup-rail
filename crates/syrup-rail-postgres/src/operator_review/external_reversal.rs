@@ -369,6 +369,13 @@ async fn release_host_target(
         OperatorReviewError::InvalidState("host charge is missing exact target"),
     )?;
     let identity = attempt.identity();
+    crate::host_charges::lock_host_attempts_for_release(
+        transaction,
+        identity.billing_scope_id(),
+        identity.subscriber_id(),
+        target_id,
+    )
+    .await?;
     let _ = host
         .release(
             &mut *transaction,

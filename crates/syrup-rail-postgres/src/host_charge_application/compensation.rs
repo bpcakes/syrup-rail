@@ -9,8 +9,7 @@ pub(super) async fn park_host_charge_approved(
     let evidence = approved.evidence();
     let mut transaction = pool.begin().await?;
     set_application_timeouts(&mut transaction).await?;
-    unknown::lock_resolution_target(&mut transaction, targets, reservation).await?;
-    let attempt = lock_expected_host_charge(&mut transaction, reservation).await?;
+    let attempt = unknown::lock_target_and_attempt(&mut transaction, targets, reservation).await?;
     if let Some(payment) =
         retain_existing_host_approval(&mut transaction, targets, reservation, &attempt, approved)
             .await?

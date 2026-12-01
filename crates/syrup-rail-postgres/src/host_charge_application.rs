@@ -513,8 +513,7 @@ async fn apply_host_charge_approved(
     }
     let connection = transaction.connection();
     set_application_timeouts(connection).await?;
-    unknown::lock_resolution_target(connection, targets, reservation).await?;
-    let attempt = lock_expected_host_charge(connection, reservation).await?;
+    let attempt = unknown::lock_target_and_attempt(connection, targets, reservation).await?;
     if let Some(payment) = retain_existing_host_approval(
         connection,
         targets,
@@ -541,8 +540,15 @@ async fn apply_host_charge_approved(
         ));
     };
     if charge.is_externally_reversed() {
+        let payment = host_charge_result_after_observation(
+            connection,
+            identity,
+            charge.id,
+            approved_evidence,
+        )
+        .await?;
         transaction.commit().await?;
-        return Ok(HostChargePaymentResult::new(attempt)?);
+        return Ok(payment);
     }
     if charge.role == ProcessorChargeRole::Additional {
         let _ = transaction.rollback().await;
@@ -751,20 +757,23 @@ async fn resolve_host_charge_non_approved(
     };
     // Lock the host target first. The durable sale then determines which
     // submitted transition the host receives, even for an empty response.
-    let before_submission = if submitted {
-        unknown::lock_resolution_target(&mut transaction, targets, reservation).await?;
-        None
+    let (attempt, before_submission) = if submitted {
+        (
+            unknown::lock_target_and_attempt(&mut transaction, targets, reservation).await?,
+            None,
+        )
     } else {
-        Some(
-            targets
-                .apply_transition(
-                    &mut transaction,
-                    transition(HostChargeTargetTransitionKind::ReleasedBeforeSubmission),
-                )
-                .await?,
+        let released = targets
+            .apply_transition(
+                &mut transaction,
+                transition(HostChargeTargetTransitionKind::ReleasedBeforeSubmission),
+            )
+            .await?;
+        (
+            lock_host_charge_for_resolution(&mut transaction, reservation).await?,
+            Some(released),
         )
     };
-    let attempt = lock_host_charge_for_resolution(&mut transaction, reservation).await?;
     let reconciled = reconcile_non_approved_evidence(&attempt, evidence);
     let diagnostics = reconciled.identity_conflict_diagnostics();
     if !resolution.boundary.permits(&attempt) {

@@ -228,30 +228,37 @@ pub(crate) async fn settle_recorded_reversal(
     connection: &mut PgConnection,
     attempt: &PaymentAttempt,
 ) -> Result<Option<syrup_rail::ExternalReversalAttestation>, ProcessorChargeStoreError> {
-    if attempt.status().is_resolvable()
-        && attempt.charge_disposition() != syrup_rail::AttemptChargeDisposition::Unobserved
-        && let Some(id) = attempt.state().processor_evidence().transaction_id()
-        && let Some(reversal) = attestation_for_transaction(connection, attempt, id).await?
-    {
+    if let Some(reversal) = attestation_for_sale(connection, attempt, None).await? {
         crate::attempts::close_attested_attempt(connection, attempt, &reversal).await?;
         return Ok(Some(reversal));
     }
     Ok(None)
 }
 
-/// The attempt lock serializes adoption of a transaction ID with operator attestation.
-/// An ID on an independent charge becomes authoritative only once the attempt names it.
-pub(crate) async fn attestation_for_transaction(
+/// The locked attempt owns its recorded transaction. A newly identified transaction
+/// can settle it when none is recorded. With neither ID, only the primary sale can.
+pub(crate) async fn attestation_for_sale(
     connection: &mut PgConnection,
     attempt: &PaymentAttempt,
-    transaction_id: &GatewayTransactionId,
+    observed_id: Option<&GatewayTransactionId>,
 ) -> Result<Option<syrup_rail::ExternalReversalAttestation>, ProcessorChargeStoreError> {
+    if !attempt.status().is_resolvable()
+        || attempt.charge_disposition() == syrup_rail::AttemptChargeDisposition::Unobserved
+    {
+        return Ok(None);
+    }
+    let id = attempt
+        .state()
+        .processor_evidence()
+        .transaction_id()
+        .or(observed_id);
     let charge_id = sqlx::query_scalar::<_, Uuid>(
-        "SELECT processor_charge_id FROM billing_external_reversal_attestations
-         WHERE attempt_id = $1 AND gateway_transaction_id = $2",
+        "SELECT r.processor_charge_id FROM billing_external_reversal_attestations r
+         JOIN billing_processor_charges c ON c.id = r.processor_charge_id
+         WHERE r.attempt_id = $1 AND coalesce(r.gateway_transaction_id = $2, c.charge_role = 'primary')",
     )
     .bind(attempt.identity().attempt_id().as_uuid())
-    .bind(transaction_id.expose())
+    .bind(id.map(GatewayTransactionId::expose))
     .fetch_optional(&mut *connection)
     .await?;
     let Some(id) = charge_id else {

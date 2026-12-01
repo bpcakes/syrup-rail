@@ -697,6 +697,25 @@ async fn identifying_a_refunded_renewal_cannot_consume_dunning() -> Result<(), B
             assert!(payment.decision().has_charge_awaiting_reversal);
             assert_eq!(subscription_projection(pool, sub).await?, before);
             assert_eq!(harness.events.lock().await.len(), event_count);
+
+            let primary = sqlx::query_scalar("SELECT id FROM billing_processor_charges WHERE attempt_id = $1 AND charge_role = 'primary'")
+                .bind(id.as_uuid()).fetch_one(pool).await?;
+            let ExternalReversalAttestationOutcome::Attested { attestation: original, .. } =
+                attest_refund(&harness, primary, &format!("{key}-unrelated")).await? else {
+                return Err("expected primary sale attestation".into());
+            };
+            // Both sales were refunded. Only an unidentified attempt falls back to the primary.
+            for (recorded, expected) in [(None, &original), (Some(txn.as_str()), &attestation)] {
+                sqlx::query("UPDATE billing_payment_attempts SET status = 'pending', resolution_code = NULL,
+                    gateway_transaction_id = $2, resolved_at = NULL WHERE id = $1")
+                    .bind(id.as_uuid()).bind(recorded).execute(pool).await?;
+                let sparse = GatewayPaymentOutcome::new(status, ProcessorEvidence::default());
+                let settled = apply_subscription_renewal_gateway_outcome(pool, &harness.permissive, &renewal, &sparse).await?;
+                assert_eq!(settled.decision().outcome, syrup_rail::SubscriptionPaymentOutcome::ExternallyReversed { code: expected.final_resolution_code() });
+                assert_eq!(settled.attempt().state().timestamps().resolved_at(), Some(expected.attested_at()));
+                assert_eq!(subscription_projection(pool, sub).await?, before);
+                assert_eq!(harness.events.lock().await.len(), event_count);
+            }
         }
         Ok::<_, Box<dyn Error>>(())
     }.await;
