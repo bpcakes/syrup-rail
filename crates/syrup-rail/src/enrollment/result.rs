@@ -319,8 +319,8 @@ impl SubscriptionEnrollmentPaymentResult {
     /// `Unknown`, or non-parked `ReviewRequired` attempts.
     ///
     /// Prepared reservations (`Pending` without `submitted_at`) and parked
-    /// approvals awaiting external reversal return `false`. Terminal renewal and
-    /// recovery attempts also return `false` when a separate approval is retained.
+    /// approvals awaiting external reversal return `false`. Closed renewals, recoveries,
+    /// and card validations also return `false` when a separate approval is retained.
     pub const fn is_confirmation_pending(&self) -> bool {
         matches!(
             self.outcome(),

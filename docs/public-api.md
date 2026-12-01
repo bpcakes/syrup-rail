@@ -156,7 +156,8 @@ The foreground `status()`, `processor_evidence()`, and parts accessors retain
 the separate approved observation. Use `processor_charge_review_page` for the
 durable charge identity when routing reversal work.
 A payment-method validation held for review is
-`ConfirmationPending`. A charge in reversal review carries an `ApprovalPark`.
+`ConfirmationPending`. Once the validation closes, replay returns the recorded
+replacement outcome even if the charge ledger retains validation evidence. A charge in reversal review carries an `ApprovalPark`.
 An uncoded attempt in review carries `ChargeReversalRequired` when its primary
 charge awaits reversal. An additional charge sets the independent review flag. Keep tracking a `StateConflict` enrollment because a reconciled approval can
 activate it once the conflict clears. An `ExpiredPeriod` approval stays parked

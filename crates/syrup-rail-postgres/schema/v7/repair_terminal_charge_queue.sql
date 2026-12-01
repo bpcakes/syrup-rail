@@ -7,6 +7,7 @@ DECLARE
     after_id uuid;
     last_id uuid;
     page uuid[];
+    parked_attempt uuid;
 BEGIN
     SELECT id INTO last_id FROM public.billing_processor_charges ORDER BY id DESC LIMIT 1;
     LOOP
@@ -19,6 +20,33 @@ BEGIN
         ) batch;
         EXIT WHEN page IS NULL;
         PERFORM set_config('lock_timeout', '250ms', true);
+        -- Older initial-enrollment compensation could copy the first charge's
+        -- expiry reason to an open attempt carrying a different transaction.
+        -- Lock that attempt, then check its own sale in a fresh statement.
+        FOR parked_attempt IN
+            SELECT a.id
+            FROM public.billing_processor_charges c
+            JOIN public.billing_payment_attempts a ON a.id = c.attempt_id
+            LEFT JOIN public.billing_external_reversal_attestations r ON r.processor_charge_id = c.id
+            WHERE c.id = ANY(page) AND c.charge_role = 'primary'
+                AND a.attempt_kind = 'subscription_initial' AND a.status = 'review_required'
+                AND a.resolved_at IS NULL AND a.resolution_code = 'subscription_approved_period_expired'
+                AND public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id)
+                    <> public.billing_canonical_gateway_transaction_id(c.gateway_transaction_id)
+                AND c.progression_state IN ('external_reversal_required', 'externally_reversed')
+                AND (c.state_code = 'subscription_approved_period_expired'
+                     OR r.prior_resolution_code = 'subscription_approved_period_expired')
+            ORDER BY a.id FOR UPDATE OF a
+        LOOP
+            UPDATE public.billing_payment_attempts a
+            SET resolution_code = NULL, updated_at = clock_timestamp()
+            WHERE a.id = parked_attempt AND NOT EXISTS (
+                SELECT 1 FROM public.billing_processor_charges own
+                WHERE own.gateway_account_id = a.gateway_account_id AND own.attempt_id = a.id
+                    AND public.billing_canonical_gateway_transaction_id(own.gateway_transaction_id)
+                        = public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id)
+            );
+        END LOOP;
         UPDATE public.billing_processor_charges c
         SET progression_state = 'pending', state_code = NULL,
             reconciliation_required_at = NULL, updated_at = clock_timestamp()

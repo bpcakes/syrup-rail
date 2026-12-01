@@ -17,12 +17,14 @@ impl ApprovalObservation {
         attempt: &crate::PaymentAttempt,
     ) -> bool {
         let phase = attempt.phase();
-        // Closed recurring payments remain the authority for dunning and entitlement.
+        // Closed renewals and recoveries determine dunning. A closed validation
+        // determines whether the replacement took effect, even with retained evidence.
         if phase.is_terminal()
             && matches!(
                 attempt.kind(),
                 crate::PaymentAttemptKind::SubscriptionRenewal
                     | crate::PaymentAttemptKind::SubscriptionRecovery
+                    | crate::PaymentAttemptKind::SubscriptionPaymentMethodUpdate
             )
         {
             return false;

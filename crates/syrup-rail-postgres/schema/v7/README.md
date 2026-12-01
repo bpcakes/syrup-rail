@@ -93,7 +93,10 @@ After every writer runs the payment-decision update, run
 batch sets its own 250 ms lock timeout. The script requeues
 identified, positive charges still awaiting reconciliation after a decline or failure,
 after a grant conflict, or when the sale is additional or its transaction ID differs from the attempt’s. The ordinary account classifier verifies their disposition and routes
-them to reversal review. The script walks the charge primary key and commits
+them to reversal review. For legacy initial enrollments, it also clears an expiry
+reason copied from a different transaction onto an open attempt. That restores
+exact reconciliation for the attempt’s transaction while retaining the other
+sale’s reversal requirement or completed attestation. The script walks the charge primary key and commits
 every 250 rows inspected. A lock timeout or interrupted run can be retried from
 the beginning. Run it again after retiring an older writer used for rollback.
 

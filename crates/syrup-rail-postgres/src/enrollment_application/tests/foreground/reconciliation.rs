@@ -211,6 +211,26 @@ async fn reconciled_unknown_payment_method_replacement_rejects_conflicting_ident
     .fetch_one(&fixture.database.pool)
     .await?;
     assert_eq!(unchanged_method_reference, "vault_method_unknown_initial");
+    let closed = fail_review_required_attempt(
+        &fixture.database.pool,
+        &fixture.coordinator,
+        &NeverManualFailureHost,
+        reservation.identity().attempt_id(),
+    )
+    .await?;
+    assert!(matches!(closed, ManualAttemptFailureOutcome::Failed(_)));
+    let replay = service.replace_payment_method(command).await?;
+    assert_eq!(
+        replay.decision().outcome,
+        syrup_rail::SubscriptionPaymentOutcome::Failed {
+            submission_recorded: true
+        }
+    );
+    assert!(matches!(
+        replay.attempt().charge_disposition(),
+        syrup_rail::AttemptChargeDisposition::Unresolved { .. }
+    ));
+    assert_eq!(replacement_gateway.store_calls.load(Ordering::SeqCst), 0);
     fixture.cleanup().await
 }
 
@@ -239,7 +259,11 @@ async fn late_validation_returns_only_the_owned_charge_on_the_declined_attempt()
             reversal_review: None
         }
     );
-    assert!(paid.is_confirmation_pending());
+    assert_eq!(
+        paid.decision().outcome,
+        syrup_rail::SubscriptionPaymentOutcome::Declined
+    );
+    assert!(paid.has_unattached_approved_evidence());
     let foreign = approved_outcome_with_reference(
         Some("txn_late_validation_initial"),
         "vault_late_validation_initial",
