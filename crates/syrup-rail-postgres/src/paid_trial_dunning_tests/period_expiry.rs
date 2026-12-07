@@ -77,6 +77,14 @@ struct SubscriptionReversalHost;
 
 #[async_trait]
 impl ExternalReversalHostStore for SubscriptionReversalHost {
+    async fn lock_target(
+        &self,
+        _connection: &mut PgConnection,
+        _target: syrup_rail::ExternalReversalHostChargeRelease,
+    ) -> Result<(), ExternalReversalHostStoreError> {
+        Ok(())
+    }
+
     async fn release(
         &self,
         _connection: &mut PgConnection,

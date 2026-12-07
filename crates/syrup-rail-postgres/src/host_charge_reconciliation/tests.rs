@@ -291,6 +291,14 @@ async fn stale_host_charge_cleanup_preserves_open_attested_reversal_for_settleme
 
     #[async_trait]
     impl crate::ExternalReversalHostStore for NoopReversalHost {
+        async fn lock_target(
+            &self,
+            _connection: &mut PgConnection,
+            _target: syrup_rail::ExternalReversalHostChargeRelease,
+        ) -> Result<(), crate::ExternalReversalHostStoreError> {
+            Ok(())
+        }
+
         async fn release(
             &self,
             _connection: &mut PgConnection,

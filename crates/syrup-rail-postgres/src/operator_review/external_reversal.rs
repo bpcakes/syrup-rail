@@ -38,16 +38,17 @@ pub enum ExternalReversalHostTransitionOutcome {
 #[async_trait]
 pub trait ExternalReversalHostStore: Send + Sync {
     /// Acquire the host-owned target row on this connection before Syrup Rail
-    /// locks its attempts. Hosts whose release locks a business row should
-    /// implement this hook using the same scoped row lock as their other writers.
-    /// Existing implementations retain ordered serialization on the target's attempt rows.
+    /// locks the target's attempts in ID order. Use the same scoped row lock as
+    /// the host's other target writers, including `release` and
+    /// `HostChargeTargetStore::preflight_target`, so operator attestation and
+    /// host-charge application take the target and its attempts in one order.
+    /// Return `Ok(())` without locking only when no host writer locks a row
+    /// for this target.
     async fn lock_target(
         &self,
-        _connection: &mut PgConnection,
-        _target: ExternalReversalHostChargeRelease,
-    ) -> Result<(), ExternalReversalHostStoreError> {
-        Ok(())
-    }
+        connection: &mut PgConnection,
+        target: ExternalReversalHostChargeRelease,
+    ) -> Result<(), ExternalReversalHostStoreError>;
 
     async fn release(
         &self,

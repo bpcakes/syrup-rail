@@ -549,8 +549,8 @@ For a provider approval or submitted failure, Syrup Rail locks the target
 through `preflight_target`, then locks the attempt `FOR UPDATE`. This waits for
 in-flight charge inserts. Reversal settlement also locks earlier attempts on the
 same target before the release callback inspects the ledger. Operator adapters
-implement `ExternalReversalHostStore::lock_target` to acquire their host row
-before Syrup Rail locks the target’s attempts in ID order. It invokes `Paid` for a new approval and returns the recorded
+must implement the required `ExternalReversalHostStore::lock_target` to acquire
+that same host row before Syrup Rail locks the target’s attempts in ID order. It invokes `Paid` for a new approval and returns the recorded
 outcome on replay. A verified reversal of the identified sale invokes
 `ReleasedAfterExternalReversal` in the same transaction, including when a new
 observation omits the transaction ID. Other approvals remain on the charge

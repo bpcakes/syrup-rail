@@ -403,6 +403,14 @@ async fn manual_failure_settles_a_verified_primary_reversal_without_consuming_du
 
     #[async_trait]
     impl ExternalReversalHostStore for NoopReversalHost {
+        async fn lock_target(
+            &self,
+            _connection: &mut PgConnection,
+            _target: ExternalReversalHostChargeRelease,
+        ) -> Result<(), ExternalReversalHostStoreError> {
+            Ok(())
+        }
+
         async fn release(
             &self,
             _connection: &mut PgConnection,

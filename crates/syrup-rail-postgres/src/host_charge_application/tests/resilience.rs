@@ -205,6 +205,14 @@ async fn terminal_approval_race_does_not_mark_host_target_paid() -> Result<(), B
 
         #[async_trait]
         impl crate::ExternalReversalHostStore for NoopReversalRelease {
+            async fn lock_target(
+                &self,
+                _connection: &mut PgConnection,
+                _target: syrup_rail::ExternalReversalHostChargeRelease,
+            ) -> Result<(), crate::ExternalReversalHostStoreError> {
+                Ok(())
+            }
+
             async fn release(
                 &self,
                 _: &mut PgConnection,
@@ -408,6 +416,14 @@ struct NoIndependentReversalRelease;
 
 #[async_trait]
 impl crate::ExternalReversalHostStore for NoIndependentReversalRelease {
+    async fn lock_target(
+        &self,
+        _connection: &mut PgConnection,
+        _target: syrup_rail::ExternalReversalHostChargeRelease,
+    ) -> Result<(), crate::ExternalReversalHostStoreError> {
+        Ok(())
+    }
+
     async fn release(
         &self,
         _: &mut PgConnection,

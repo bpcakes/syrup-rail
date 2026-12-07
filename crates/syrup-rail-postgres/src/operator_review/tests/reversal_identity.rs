@@ -5,6 +5,24 @@ struct ReversalTargetHost;
 
 #[async_trait]
 impl ExternalReversalHostStore for ReversalTargetHost {
+    async fn lock_target(
+        &self,
+        connection: &mut PgConnection,
+        target: ExternalReversalHostChargeRelease,
+    ) -> Result<(), ExternalReversalHostStoreError> {
+        sqlx::query(
+            "SELECT id FROM host_targets
+             WHERE id = $1 AND billing_scope_id = $2 AND subscriber_id = $3 FOR UPDATE",
+        )
+        .bind(target.target_id().as_uuid())
+        .bind(target.billing_scope_id().as_uuid())
+        .bind(target.subscriber_id().as_uuid())
+        .execute(connection)
+        .await
+        .map_err(ExternalReversalHostStoreError::new)?;
+        Ok(())
+    }
+
     async fn release(
         &self,
         connection: &mut PgConnection,

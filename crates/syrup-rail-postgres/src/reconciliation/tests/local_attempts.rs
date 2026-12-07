@@ -371,6 +371,14 @@ async fn stale_cleanup_preserves_open_attempts_with_a_matching_attested_reversal
 
     #[async_trait::async_trait]
     impl crate::ExternalReversalHostStore for NoopReversalHost {
+        async fn lock_target(
+            &self,
+            _connection: &mut sqlx::PgConnection,
+            _target: syrup_rail::ExternalReversalHostChargeRelease,
+        ) -> Result<(), crate::ExternalReversalHostStoreError> {
+            Ok(())
+        }
+
         async fn release(
             &self,
             _connection: &mut sqlx::PgConnection,

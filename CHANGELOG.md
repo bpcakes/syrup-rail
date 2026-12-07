@@ -11,9 +11,11 @@ and any separate charge awaiting reversal.
 
 ### Action required for hosts
 
-- Hosts that lock a business row when releasing an externally reversed charge should implement
-  `ExternalReversalHostStore::lock_target` with that same row lock. Operator attestation calls
-  it before locking the target’s attempts in ID order.
+- Implement the required `ExternalReversalHostStore::lock_target`. Acquire the host target
+  row with the same scoped row lock that `release` and `HostChargeTargetStore::preflight_target`
+  use. Operator attestation calls it before locking the target’s attempts in ID order, so it
+  takes the target and its attempts in the same order as host-charge application. Return
+  `Ok(())` without locking only when no host writer locks a row for the target.
 - Use `READ COMMITTED` for caller-owned admission transactions and host billing coordinator transactions. Admission and outcome resolution need fresh statement snapshots to revalidate independently retained charges.
 
 - Audit any caller of `SubscriptionEnrollmentPaymentResult::is_confirmation_pending`

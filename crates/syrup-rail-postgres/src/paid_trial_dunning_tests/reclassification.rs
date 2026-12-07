@@ -13,6 +13,14 @@ struct NoHostTarget;
 
 #[async_trait]
 impl ExternalReversalHostStore for NoHostTarget {
+    async fn lock_target(
+        &self,
+        _connection: &mut PgConnection,
+        _target: ExternalReversalHostChargeRelease,
+    ) -> Result<(), ExternalReversalHostStoreError> {
+        Ok(())
+    }
+
     async fn release(
         &self,
         _connection: &mut PgConnection,
