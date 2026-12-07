@@ -139,10 +139,14 @@ admission timestamp. A pending reservation with retained processor-charge eviden
 Replay and final admission both consult the attempt and its charge ledger.
 Use `review_required_attempt_can_be_manually_failed()` on the loaded attempt for
 operator eligibility. An unresolved sale keeps the attempt open even when its
-provider response has no transaction ID or approval text.
+provider response has no transaction ID or approval text. For a subscription
+attempt whose own sale already has a verified external-reversal attestation,
+`fail_review_required_attempt` settles the attempt from that attestation instead
+of recording a manual no-transaction failure or consuming renewal dunning.
 Use `PaymentAttempt::is_locally_expirable()` for stale cleanup eligibility.
 An ordinary retained charge prevents another submission while leaving its
-unsubmitted reservation eligible for cleanup once the stale window elapses.
+unsubmitted reservation eligible for cleanup once the stale window elapses; a
+matching external-reversal attestation preserves the open attempt for settlement.
 A prepared automatic renewal belongs to its reserving worker.
 Its replay disposition is `AwaitPreparedRenewal` until admission or local expiry. On replay of an applied host charge,
 a recorded full refund, void, or chargeback yields `Reversed(kind)`.
@@ -151,8 +155,11 @@ projection for current access. A late renewal or recovery approval preserves the
 terminal attempt outcome in `decision().outcome`, including when the charge
 still needs a transaction ID before it can enter reversal review.
 A declined initial enrollment with an unresolved approval returns `ConfirmationPending`
-on same-key replay. Once the original sale has a verified refund or void, both host
-charges and enrollments report `ExternallyReversed`. A separate approval can
+on same-key replay. Once the original sale has a verified refund or void
+(`PaymentAttempt::sale_attestation() == AttemptSaleAttestation::Verified`), both host
+charges and enrollments report `ExternallyReversed`; historical closures whose
+reversal code came from a different transaction report `ConfirmationPending`
+until the recorded sale is verified. A separate approval can
 still await identification or reversal in the charge ledger.
 The foreground `status()`, `processor_evidence()`, and parts accessors retain
 the separate approved observation. Use `processor_charge_review_page` for the
@@ -541,7 +548,9 @@ remain unchanged, and apply one-shot paid/failed effects only in
 For a provider approval or submitted failure, Syrup Rail locks the target
 through `preflight_target`, then locks the attempt `FOR UPDATE`. This waits for
 in-flight charge inserts. Reversal settlement also locks earlier attempts on the
-same target before the release callback inspects the ledger. It invokes `Paid` for a new approval and returns the recorded
+same target before the release callback inspects the ledger. Operator adapters
+implement `ExternalReversalHostStore::lock_target` to acquire their host row
+before Syrup Rail locks the target’s attempts in ID order. It invokes `Paid` for a new approval and returns the recorded
 outcome on replay. A verified reversal of the identified sale invokes
 `ReleasedAfterExternalReversal` in the same transaction, including when a new
 observation omits the transaction ID. Other approvals remain on the charge

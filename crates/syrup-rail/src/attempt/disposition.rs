@@ -74,7 +74,8 @@ pub enum PaymentAttemptPhase {
         code: PaymentResolutionCode,
     },
     /// Terminally attested or reconciled as externally refunded or voided
-    /// (`Failed` with a [`PaymentResolutionCategory::ExternallyReversed`] code).
+    /// for this attempt's sale identity (`Failed` with a verified
+    /// [`PaymentResolutionCategory::ExternallyReversed`] code).
     ExternallyReversed {
         /// Exact canonical external-reversal code.
         code: PaymentResolutionCode,
@@ -154,6 +155,20 @@ impl PaymentAttemptPhase {
                 PaymentAttemptStatus::Failed,
                 Some((PaymentResolutionCategory::StoppedBeforeSubmission, code)),
             ) => Self::StoppedBeforeSubmission { code },
+            (
+                PaymentAttemptStatus::Failed,
+                Some((PaymentResolutionCategory::ExternallyReversed, _)),
+            ) if matches!(
+                attempt.sale_attestation,
+                crate::AttemptSaleAttestation::Unverified
+            ) =>
+            {
+                if state.timestamps().submitted_at().is_some() {
+                    Self::SubmittedReviewRequired
+                } else {
+                    Self::UnsubmittedReview
+                }
+            }
             (
                 PaymentAttemptStatus::Failed,
                 Some((PaymentResolutionCategory::ExternallyReversed, code)),

@@ -411,7 +411,8 @@ pub fn review_required_attempt_can_be_manually_failed(attempt: &PaymentAttempt) 
             .is_some();
     }
     if attempt.kind() == PaymentAttemptKind::HostCharge
-        && attempt.state().timestamps().submitted_at().is_some()
+        && (attempt.state().timestamps().submitted_at().is_some()
+            || attempt.sale_attestation() == crate::AttemptSaleAttestation::Verified)
     {
         return false;
     }

@@ -501,12 +501,25 @@ pub enum AttemptChargeDisposition {
     ReversalRequired(ChargeReversalReview),
 }
 
+/// Verification of an external-reversal attestation for this attempt's sale identity.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AttemptSaleAttestation {
+    /// No matching external-reversal attestation or reversal-identity mismatch was projected.
+    #[default]
+    Unobserved,
+    /// An external-reversal attestation matches this attempt's settlement identity.
+    Verified,
+    /// The attempt carries an external-reversal code without a matching sale attestation.
+    Unverified,
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub struct PaymentAttempt {
     identity: PaymentAttemptIdentity,
     request: PaymentAttemptRequest,
     state: PaymentAttemptState,
     charge_disposition: AttemptChargeDisposition,
+    sale_attestation: AttemptSaleAttestation,
 }
 
 impl PaymentAttempt {
@@ -559,6 +572,7 @@ impl PaymentAttempt {
             request,
             state,
             charge_disposition: AttemptChargeDisposition::Unobserved,
+            sale_attestation: AttemptSaleAttestation::Unobserved,
         })
     }
 
@@ -571,6 +585,17 @@ impl PaymentAttempt {
     /// The disposition of the processor charges retained for this attempt.
     pub const fn charge_disposition(&self) -> AttemptChargeDisposition {
         self.charge_disposition
+    }
+
+    /// Includes the sale-attestation verification read in the same ledger snapshot.
+    pub const fn with_sale_attestation(mut self, attestation: AttemptSaleAttestation) -> Self {
+        self.sale_attestation = attestation;
+        self
+    }
+
+    /// Verification of an external-reversal attestation for this attempt's sale identity.
+    pub const fn sale_attestation(&self) -> AttemptSaleAttestation {
+        self.sale_attestation
     }
 
     /// The outstanding charge disposition from the same ledger snapshot.
@@ -594,6 +619,7 @@ impl PaymentAttempt {
             self.status(),
             PaymentAttemptStatus::Pending | PaymentAttemptStatus::ReviewRequired
         ) && self.state.timestamps().submitted_at().is_none()
+            && !matches!(self.sale_attestation, AttemptSaleAttestation::Verified)
             && !matches!(
                 self.state.resolution_code(),
                 Some(crate::PaymentResolutionCode::SubscriptionApprovedPeriodExpired)

@@ -71,9 +71,12 @@ pub(crate) async fn attempt_with_observed_charge(
     charge_id: Uuid,
 ) -> Result<ObservedApprovalSnapshot, ProcessorChargeStoreError> {
     let query = format!(
-        "SELECT attempt.*, charge.charge_role, charge.progression_state
+        "SELECT attempt.*, charge.charge_role,
+            CASE WHEN r.processor_charge_id IS NULL THEN charge.progression_state ELSE 'externally_reversed' END AS progression_state
          FROM ({PAYMENT_ATTEMPT_SELECT} WHERE billing_scope_id = $1 AND id = $2) AS attempt
-         JOIN billing_processor_charges AS charge ON charge.attempt_id = attempt.id AND charge.id = $3"
+         JOIN billing_processor_charges AS charge ON charge.attempt_id = attempt.id AND charge.id = $3
+         LEFT JOIN billing_external_reversal_attestations r ON {}",
+        crate::processor_charge_persistence::verified_attestation_sql!("attempt", "charge", "r")
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(query))
         .bind(identity.billing_scope_id().as_uuid())

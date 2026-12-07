@@ -4,10 +4,42 @@ use syrup_rail::ProcessorChargeRole;
 #[derive(Default)]
 struct ExactHostRelease {
     calls: AtomicU64,
+    probe: Option<sqlx::PgPool>,
 }
 
 #[async_trait]
 impl ExternalReversalHostStore for ExactHostRelease {
+    async fn lock_target(
+        &self,
+        connection: &mut PgConnection,
+        target: ExternalReversalHostChargeRelease,
+    ) -> Result<(), ExternalReversalHostStoreError> {
+        sqlx::query(
+            "SELECT id FROM host_targets WHERE id = $1 AND billing_scope_id = $2
+            AND subscriber_id = $3 FOR UPDATE",
+        )
+        .bind(target.target_id().as_uuid())
+        .bind(target.billing_scope_id().as_uuid())
+        .bind(target.subscriber_id().as_uuid())
+        .execute(connection)
+        .await
+        .map_err(ExternalReversalHostStoreError::new)?;
+        if let Some(pool) = &self.probe {
+            // A second transaction can still lock the attempt at the instant
+            // the operator acquires the host row. NO KEY UPDATE permits the
+            // in-flight charge insert in this fixture.
+            sqlx::query(
+                "SELECT id FROM billing_payment_attempts WHERE host_charge_target_id = $1
+                FOR NO KEY UPDATE NOWAIT",
+            )
+            .bind(target.target_id().as_uuid())
+            .fetch_one(pool)
+            .await
+            .map_err(ExternalReversalHostStoreError::new)?;
+        }
+        Ok(())
+    }
+
     async fn release(
         &self,
         connection: &mut PgConnection,
@@ -161,7 +193,10 @@ async fn check_host_attestation(
     .execute(&mut *writer)
     .await?;
 
-    let host = ExactHostRelease::default();
+    let host = ExactHostRelease {
+        probe: Some(database.pool.clone()),
+        ..Default::default()
+    };
     let actor = ActorId::new(Uuid::now_v7());
     let reason = ExternalReversalReason::new("processor refund verified")?;
     let transaction_id = GatewayTransactionId::new("txn-operator")?;
@@ -656,13 +691,45 @@ async fn check_grant_conflict_attestation(
         replay().await?,
         ExternalReversalAttestationOutcome::Replayed { .. }
     ));
-    // A previous classifier restored the attestation's final code to the charge.
-    sqlx::query("UPDATE billing_processor_charges SET state_code = 'subscription_initial_externally_refunded' WHERE id = $1")
-        .bind(charge_id).execute(&database.pool).await?;
-    assert!(matches!(
-        replay().await?,
-        ExternalReversalAttestationOutcome::Replayed { .. }
-    ));
+    // A previous classifier wrote clock_timestamp() and the final code to the charge.
+    let stale_classifier_at = attestation.attested_at() + chrono::Duration::hours(2);
+    sqlx::query(
+        "UPDATE billing_processor_charges
+         SET state_code = 'subscription_initial_externally_refunded',
+             externally_reversed_at = $2
+         WHERE id = $1",
+    )
+    .bind(charge_id)
+    .bind(stale_classifier_at)
+    .execute(&database.pool)
+    .await?;
+    sqlx::raw_sql(include_str!(
+        "../../../schema/v7/repair_terminal_charge_queue.sql"
+    ))
+    .execute(&database.pool)
+    .await?;
+    assert_eq!(read_charge().await?, expected);
+
+    for code in [
+        "subscription_initial_externally_refunded",
+        prior_code.as_str(),
+    ] {
+        sqlx::query(
+            "UPDATE billing_processor_charges
+             SET state_code = $2, externally_reversed_at = $3
+             WHERE id = $1",
+        )
+        .bind(charge_id)
+        .bind(code)
+        .bind(stale_classifier_at)
+        .execute(&database.pool)
+        .await?;
+        assert!(matches!(
+            replay().await?,
+            ExternalReversalAttestationOutcome::Replayed { .. }
+        ));
+        assert_eq!(read_charge().await?, expected);
+    }
 
     database.cleanup().await?;
     Ok(())

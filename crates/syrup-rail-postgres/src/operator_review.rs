@@ -95,5 +95,17 @@ impl From<RenewalFailureStoreError> for OperatorReviewError {
     }
 }
 
+impl From<crate::ProcessorChargeStoreError> for OperatorReviewError {
+    fn from(error: crate::ProcessorChargeStoreError) -> Self {
+        match error {
+            crate::ProcessorChargeStoreError::Sql(error) => Self::Sql(error),
+            crate::ProcessorChargeStoreError::Attempt(error) => error.into(),
+            crate::ProcessorChargeStoreError::InvalidState(_) => {
+                Self::InvalidState(INVALID_OPERATOR_STATE)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

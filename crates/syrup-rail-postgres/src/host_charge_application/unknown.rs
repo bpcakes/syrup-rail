@@ -106,6 +106,19 @@ pub(super) async fn release_attested_sale(
         target,
     )
     .await?;
+    if crate::host_charges::target_has_unverified_host_charge_reversal(
+        connection,
+        &crate::HostChargeLedgerAdmissionQuery::new(
+            identity.billing_scope_id(),
+            identity.subscriber_id(),
+            target,
+            crate::HostChargeLedgerAdmissionMode::Release,
+        ),
+    )
+    .await?
+    {
+        return Ok(());
+    }
     let kind = match reversal.kind() {
         ExternalReversalKind::Refund => PaymentReversalKind::Refunded,
         ExternalReversalKind::Void => PaymentReversalKind::Voided,

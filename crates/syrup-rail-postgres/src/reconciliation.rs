@@ -10,8 +10,8 @@ use uuid::Uuid;
 use crate::PaymentAttemptStoreError;
 use crate::attempts::{
     LocalAttemptPolicy, expire_stale_initial_attempts, lock_initial_attempt_rows,
-    lock_initial_charge_rows, lock_payment_attempt_by_id_on_connection, payment_attempt_from_row,
-    set_enrollment_timeouts, try_lock_subscription_aggregate,
+    lock_initial_charge_rows, payment_attempt_from_row, set_enrollment_timeouts,
+    try_lock_subscription_aggregate,
 };
 
 use classification::{
@@ -238,16 +238,17 @@ pub async fn claim_exact_reconciliation_attempts(
         .iter()
         .map(payment_attempt_from_row)
         .collect::<Result<Vec<_>, _>>()?;
-    attempts.retain(|attempt| !parked_for_period_expiry(attempt));
+    attempts.retain(|attempt| !excluded_by_charge_ledger(attempt));
     transaction.commit().await?;
     Ok(attempts)
 }
 
-fn parked_for_period_expiry(attempt: &PaymentAttempt) -> bool {
+fn excluded_by_charge_ledger(attempt: &PaymentAttempt) -> bool {
     matches!(
         attempt.phase(),
         syrup_rail::PaymentAttemptPhase::ParkedApproval(syrup_rail::ApprovalPark::ExpiredPeriod)
-    )
+    ) || (attempt.status().is_resolvable()
+        && attempt.sale_attestation() == syrup_rail::AttemptSaleAttestation::Verified)
 }
 
 /// Applies one authoritative negative exact-query observation.
@@ -264,7 +265,7 @@ pub async fn apply_exact_query_observation(
     sqlx::query("SELECT set_config('lock_timeout', '250ms', true)")
         .execute(&mut *transaction)
         .await?;
-    let current = lock_payment_attempt_by_id_on_connection(
+    let current = crate::attempts::lock_attempt_for_negative_observation(
         &mut transaction,
         claimed.identity().billing_scope_id(),
         claimed.identity().attempt_id(),
@@ -278,7 +279,7 @@ pub async fn apply_exact_query_observation(
             "claimed exact-query attempt identity changed",
         ));
     }
-    if parked_for_period_expiry(&current) {
+    if excluded_by_charge_ledger(&current) {
         transaction.commit().await?;
         return Ok(false);
     }

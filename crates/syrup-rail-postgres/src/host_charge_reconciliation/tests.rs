@@ -283,3 +283,148 @@ async fn target_status(pool: &sqlx::PgPool, target_id: Uuid) -> Result<String, s
         .fetch_one(pool)
         .await
 }
+
+#[tokio::test]
+async fn stale_host_charge_cleanup_preserves_open_attested_reversal_for_settlement_replay()
+-> Result<(), Box<dyn Error>> {
+    struct NoopReversalHost;
+
+    #[async_trait]
+    impl crate::ExternalReversalHostStore for NoopReversalHost {
+        async fn release(
+            &self,
+            _connection: &mut PgConnection,
+            _release: syrup_rail::ExternalReversalHostChargeRelease,
+        ) -> Result<
+            crate::ExternalReversalHostTransitionOutcome,
+            crate::ExternalReversalHostStoreError,
+        > {
+            Ok(crate::ExternalReversalHostTransitionOutcome::Unchanged)
+        }
+    }
+
+    let database = TestDatabase::start("host_stale_rev").await?;
+    let result = async {
+        install_reconciliation_targets(&database.pool).await?;
+        let account = create_gateway_account(&database.pool, "nmi").await?;
+        let stale_at = Utc::now() - Duration::minutes(31);
+        let (attempt_id, target_id, _) =
+            insert_host_charge(&database.pool, account, stale_at).await?;
+        let own_txn = "host-own-attested";
+        sqlx::query(
+            "UPDATE billing_payment_attempts
+             SET status = 'review_required', gateway_transaction_id = $2,
+                 review_required_at = $3
+             WHERE id = $1",
+        )
+        .bind(attempt_id)
+        .bind(own_txn)
+        .bind(stale_at)
+        .execute(&database.pool)
+        .await?;
+        let order_id = format!("order_{}", attempt_id.simple());
+        for sale in ["host-other-sale", own_txn] {
+            crate::store_compensating_processor_charge(
+                &database.pool,
+                syrup_rail::PaymentAttemptId::new(attempt_id),
+                &syrup_rail::GatewayOrderId::from_correlation(&order_id)?,
+                &syrup_rail::ProcessorEvidence::new(
+                    Some(syrup_rail::GatewayTransactionId::new(sale)?),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Default::default(),
+                ),
+            )
+            .await?;
+        }
+        let own_charge: Uuid = sqlx::query_scalar(
+            "SELECT id FROM billing_processor_charges
+             WHERE attempt_id = $1 AND charge_role = 'additional'",
+        )
+        .bind(attempt_id)
+        .fetch_one(&database.pool)
+        .await?;
+        sqlx::query(
+            "UPDATE billing_processor_charges
+             SET progression_state = 'external_reversal_required',
+                 reconciliation_required_at = NULL,
+                 external_reversal_required_at = clock_timestamp()
+             WHERE id = $1",
+        )
+        .bind(own_charge)
+        .execute(&database.pool)
+        .await?;
+        let actor = syrup_rail::ActorId::new(Uuid::now_v7());
+        let reason = syrup_rail::ExternalReversalReason::new("verified host refund")?;
+        let crate::ExternalReversalAttestationOutcome::Attested { attestation, .. } =
+            crate::attest_external_reversal(
+                &database.pool,
+                &NoopReversalHost,
+                syrup_rail::ProcessorChargeId::new(own_charge),
+                actor,
+                syrup_rail::ExternalReversalKind::Refund,
+                &syrup_rail::GatewayTransactionId::new(own_txn)?,
+                &reason,
+            )
+            .await?
+        else {
+            return Err("expected matching host charge attestation".into());
+        };
+        sqlx::query(
+            "UPDATE billing_payment_attempts
+             SET status = 'review_required', resolution_code = NULL,
+                 resolved_at = NULL, submitted_at = NULL,
+                 created_at = $2, updated_at = $2
+             WHERE id = $1",
+        )
+        .bind(attempt_id)
+        .bind(stale_at)
+        .execute(&database.pool)
+        .await?;
+
+        let summary = fail_stale_unsubmitted_host_charges(
+            &database.pool,
+            &ReconciliationTargets,
+            GatewayAccountId::new(account.gateway_account_id),
+        )
+        .await?;
+        assert_eq!(summary.failed(), 0);
+        assert_eq!(
+            attempt_status(&database.pool, attempt_id).await?,
+            "review_required"
+        );
+        assert_eq!(target_status(&database.pool, target_id).await?, "reserved");
+
+        let crate::ExternalReversalAttestationOutcome::Replayed { attempt, .. } =
+            crate::attest_external_reversal(
+                &database.pool,
+                &NoopReversalHost,
+                syrup_rail::ProcessorChargeId::new(own_charge),
+                actor,
+                syrup_rail::ExternalReversalKind::Refund,
+                &syrup_rail::GatewayTransactionId::new(own_txn)?,
+                &reason,
+            )
+            .await?
+        else {
+            return Err("expected host charge settlement replay".into());
+        };
+        assert_eq!(attempt.status(), syrup_rail::PaymentAttemptStatus::Failed);
+        assert_eq!(
+            attempt.state().resolution_code(),
+            Some(attestation.final_resolution_code())
+        );
+        assert_eq!(
+            attempt.state().timestamps().resolved_at(),
+            Some(attestation.attested_at())
+        );
+        Ok::<_, Box<dyn Error>>(())
+    }
+    .await;
+    let cleanup = database.cleanup().await;
+    result?;
+    cleanup
+}

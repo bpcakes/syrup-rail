@@ -36,8 +36,8 @@ pub use admission::{
     EndUserMutationOperation, EndUserMutationRetryAfter, EndUserMutationRetryAfterError,
 };
 pub use attempt::{
-    AttemptChargeDisposition, BillingContactSnapshot, ChargeReversalReview, PaymentAttempt,
-    PaymentAttemptError, PaymentAttemptFingerprint, PaymentAttemptFingerprintError,
+    AttemptChargeDisposition, AttemptSaleAttestation, BillingContactSnapshot, ChargeReversalReview,
+    PaymentAttempt, PaymentAttemptError, PaymentAttemptFingerprint, PaymentAttemptFingerprintError,
     PaymentAttemptIdentity, PaymentAttemptLifecycle, PaymentAttemptPhase,
     PaymentAttemptReplayDisposition, PaymentAttemptRequest, PaymentAttemptSnapshotError,
     PaymentAttemptState, PaymentAttemptTarget, PaymentAttemptTimestamps,

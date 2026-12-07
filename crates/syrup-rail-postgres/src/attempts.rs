@@ -69,9 +69,9 @@ pub(crate) use persistence::find_payment_attempt_by_idempotency_in_transaction;
 use persistence::map_subscription_persistence_error;
 pub(crate) use persistence::{
     BindBillingAddress, PAYMENT_ATTEMPT_SELECT, billing_address_from_row,
-    find_payment_attempt_by_id_on_connection, lock_payment_attempt_by_id_on_connection,
-    lock_payment_attempt_for_outcome, payment_attempt_from_row, processor_evidence_from_row,
-    reload_payment_attempt,
+    find_payment_attempt_by_id_on_connection, lock_attempt_for_negative_observation,
+    lock_payment_attempt_by_id_on_connection, lock_payment_attempt_for_outcome,
+    payment_attempt_from_row, processor_evidence_from_row, reload_payment_attempt,
 };
 pub use persistence::{
     find_payment_attempt_by_id_in_transaction, lock_payment_attempt_by_idempotency_in_transaction,

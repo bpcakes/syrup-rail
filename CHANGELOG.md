@@ -11,6 +11,9 @@ and any separate charge awaiting reversal.
 
 ### Action required for hosts
 
+- Hosts that lock a business row when releasing an externally reversed charge should implement
+  `ExternalReversalHostStore::lock_target` with that same row lock. Operator attestation calls
+  it before locking the target’s attempts in ID order.
 - Use `READ COMMITTED` for caller-owned admission transactions and host billing coordinator transactions. Admission and outcome resolution need fresh statement snapshots to revalidate independently retained charges.
 
 - Audit any caller of `SubscriptionEnrollmentPaymentResult::is_confirmation_pending`
@@ -68,7 +71,9 @@ and any separate charge awaiting reversal.
 - Explicit payment-outcome and attempt-lifecycle state enums in `syrup-rail`:
   `PaymentResolutionCategory` (`PaymentResolutionCode::category`),
   `PaymentAttemptPhase` (`PaymentAttempt::phase`),
-  `PaymentAttemptReplayDisposition` (`PaymentAttempt::replay_disposition`), `SubscriptionPaymentOutcome`
+  `PaymentAttemptReplayDisposition` (`PaymentAttempt::replay_disposition`),
+  `AttemptSaleAttestation` (`PaymentAttempt::sale_attestation`),
+  `SubscriptionPaymentOutcome`
   (`SubscriptionEnrollmentPaymentResult::decision`),
   `HostChargePaymentOutcome` (`HostChargePaymentResult::decision`), and
   `has_unattached_approved_evidence` on both payment-result types.

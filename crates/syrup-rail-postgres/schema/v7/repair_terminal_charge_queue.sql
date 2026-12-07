@@ -62,11 +62,13 @@ BEGIN
         -- Restore the disposition, prior reason and recorded time of already attested sales.
         UPDATE public.billing_processor_charges c
         SET progression_state = 'externally_reversed', state_code = r.prior_resolution_code,
-            externally_reversed_at = coalesce(c.externally_reversed_at, r.attested_at), updated_at = clock_timestamp()
+            externally_reversed_at = r.attested_at, updated_at = clock_timestamp()
         FROM public.billing_external_reversal_attestations r
         JOIN public.billing_payment_attempts a ON a.id = r.attempt_id
         WHERE c.id = ANY(page) AND c.id = r.processor_charge_id AND c.attempt_id = a.id
-            AND (c.progression_state <> 'externally_reversed' OR c.state_code IS DISTINCT FROM r.prior_resolution_code)
+            AND (c.progression_state <> 'externally_reversed'
+                 OR c.state_code IS DISTINCT FROM r.prior_resolution_code
+                 OR c.externally_reversed_at IS DISTINCT FROM r.attested_at)
             AND c.attempt_kind = a.attempt_kind AND c.billing_scope_id = a.billing_scope_id
             AND c.attempt_kind IN ('host_charge', 'subscription_initial', 'subscription_renewal', 'subscription_recovery')
             AND r.final_resolution_code = CASE WHEN a.attempt_kind = 'subscription_initial'

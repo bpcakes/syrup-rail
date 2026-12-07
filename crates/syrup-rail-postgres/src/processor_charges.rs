@@ -222,13 +222,18 @@ async fn store_once(
     Ok(observation)
 }
 
-/// Close an open attempt whose own retained transaction has a verified reversal.
+/// Close an open or historically misattributed attempt whose own retained transaction has a verified reversal.
 /// The caller holds the attempt lock and owns any product-specific effects.
 pub(crate) async fn settle_recorded_reversal(
     connection: &mut PgConnection,
     attempt: &PaymentAttempt,
 ) -> Result<Option<syrup_rail::ExternalReversalAttestation>, ProcessorChargeStoreError> {
-    if let Some(reversal) = attestation_for_sale(connection, attempt, None).await? {
+    if let Some(reversal) = attestation_for_sale(connection, attempt, None).await?
+        && (!attempt.status().is_terminal()
+            || attempt.sale_attestation() == syrup_rail::AttemptSaleAttestation::Unverified
+            || attempt.state().resolution_code() != Some(reversal.final_resolution_code())
+            || attempt.state().timestamps().resolved_at() != Some(reversal.attested_at()))
+    {
         crate::attempts::close_attested_attempt(connection, attempt, &reversal).await?;
         return Ok(Some(reversal));
     }
@@ -242,7 +247,11 @@ pub(crate) async fn attestation_for_sale(
     attempt: &PaymentAttempt,
     observed_id: Option<&GatewayTransactionId>,
 ) -> Result<Option<syrup_rail::ExternalReversalAttestation>, ProcessorChargeStoreError> {
-    if !attempt.status().is_resolvable()
+    let historical_reversal_closure = attempt.status() == PaymentAttemptStatus::Failed
+        && attempt.state().resolution_code().is_some_and(|code| {
+            code.category() == syrup_rail::PaymentResolutionCategory::ExternallyReversed
+        });
+    if (!attempt.status().is_resolvable() && !historical_reversal_closure)
         || attempt.charge_disposition() == syrup_rail::AttemptChargeDisposition::Unobserved
     {
         return Ok(None);

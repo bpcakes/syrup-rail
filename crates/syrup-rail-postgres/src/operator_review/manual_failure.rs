@@ -172,6 +172,14 @@ async fn fail_review_required(
             return Ok((ManualAttemptFailureOutcome::KeptOpen(current), Vec::new()));
         }
 
+        if crate::processor_charges::settle_recorded_reversal(connection, &current)
+            .await?
+            .is_some()
+        {
+            let attempt = crate::attempts::reload_payment_attempt(connection, &current).await?;
+            return Ok((ManualAttemptFailureOutcome::Failed(attempt), Vec::new()));
+        }
+
         if matches!(mode, ManualFailureMode::RetryRenewal)
             && !lock_retryable_subscription(connection, &current).await?
         {

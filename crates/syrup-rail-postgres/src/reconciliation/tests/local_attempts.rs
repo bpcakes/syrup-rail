@@ -342,10 +342,199 @@ async fn exact_reconciliation_revalidates_a_charge_only_expiry_after_claim()
         let code: String = sqlx::query_scalar("SELECT state_code FROM billing_processor_charges WHERE attempt_id = $1")
             .bind(id).fetch_one(pool).await?;
         assert_eq!(code, "subscription_approved_period_expired");
-        assert!(!apply_exact_query_observation(pool, attempt, ExactQueryObservation::NoTransaction).await?);
+        sqlx::query("DROP TRIGGER park_on_claim ON billing_payment_attempts").execute(pool).await?;
+        sqlx::query("UPDATE billing_processor_charges SET progression_state = 'pending',
+            state_code = NULL, external_reversal_required_at = NULL WHERE attempt_id = $1")
+            .bind(id).execute(pool).await?;
+        let mut writer = pool.begin().await?;
+        sqlx::query("UPDATE billing_processor_charges SET progression_state = 'external_reversal_required',
+            state_code = 'subscription_approved_period_expired', external_reversal_required_at = clock_timestamp()
+            WHERE attempt_id = $1").bind(id).execute(&mut *writer).await?;
+        let blocked = apply_exact_query_observation(pool, attempt, ExactQueryObservation::NoTransaction)
+            .await.expect_err("an in-flight park fences a negative exact observation");
+        assert!(matches!(blocked, crate::PaymentAttemptStoreError::Sql(ref e) if crate::reconciliation::is_lock_not_available(e)));
+        writer.commit().await?;
+        for observation in [ExactQueryObservation::NoTransaction, ExactQueryObservation::MalformedResponse] {
+            assert!(!apply_exact_query_observation(pool, attempt, observation).await?);
+        }
         assert_eq!(attempt_status(pool, id).await?, "pending");
         Ok::<_, Box<dyn Error>>(())
     }.await;
+    database.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+async fn stale_cleanup_preserves_open_attempts_with_a_matching_attested_reversal()
+-> Result<(), Box<dyn Error>> {
+    struct NoopReversalHost;
+
+    #[async_trait::async_trait]
+    impl crate::ExternalReversalHostStore for NoopReversalHost {
+        async fn release(
+            &self,
+            _connection: &mut sqlx::PgConnection,
+            _release: syrup_rail::ExternalReversalHostChargeRelease,
+        ) -> Result<
+            crate::ExternalReversalHostTransitionOutcome,
+            crate::ExternalReversalHostStoreError,
+        > {
+            Ok(crate::ExternalReversalHostTransitionOutcome::Unchanged)
+        }
+    }
+
+    let database = TestDatabase::start("recon_stale_rev").await?;
+    let result = async {
+        let pool = &database.pool;
+        let account = create_gateway_account(pool, "test_gateway").await?;
+        let gateway = GatewayAccountId::new(account.gateway_account_id);
+        let stale_at = Utc::now() - Duration::minutes(31);
+        let initial =
+            insert_stale_enrollment(pool, account, Uuid::now_v7(), "attested_initial").await?;
+        let renewal = insert_subscription_charge_attempt(
+            pool,
+            account,
+            "subscription_renewal",
+            "review_required",
+            stale_at,
+        )
+        .await?;
+        let recovery = insert_subscription_charge_attempt(
+            pool,
+            account,
+            "subscription_recovery",
+            "review_required",
+            stale_at,
+        )
+        .await?;
+
+        let actor = syrup_rail::ActorId::new(Uuid::now_v7());
+        let reason = syrup_rail::ExternalReversalReason::new("refunded matching sale")?;
+        let mut replay_targets = Vec::new();
+        for id in [initial, renewal, recovery] {
+            let own_txn = format!("own_sale_{}", id.simple());
+            let other_txn = format!("other_sale_{}", id.simple());
+            sqlx::query(
+                "UPDATE billing_payment_attempts
+                 SET status = 'review_required', gateway_transaction_id = $2,
+                     review_required_at = created_at
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(&own_txn)
+            .execute(pool)
+            .await?;
+            let order_id: String = sqlx::query_scalar(
+                "SELECT gateway_order_id FROM billing_payment_attempts WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+            for sale in [&other_txn, &own_txn] {
+                crate::store_compensating_processor_charge(
+                    pool,
+                    syrup_rail::PaymentAttemptId::new(id),
+                    &syrup_rail::GatewayOrderId::from_generated_attempt(
+                        &order_id,
+                        syrup_rail::PaymentAttemptId::new(id),
+                    )
+                    .or_else(|_| syrup_rail::GatewayOrderId::from_correlation(&order_id))?,
+                    &syrup_rail::ProcessorEvidence::new(
+                        Some(syrup_rail::GatewayTransactionId::new(sale)?),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Default::default(),
+                    ),
+                )
+                .await?;
+            }
+            let own_charge: Uuid = sqlx::query_scalar(
+                "SELECT id FROM billing_processor_charges
+                 WHERE attempt_id = $1 AND charge_role = 'additional'",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+            sqlx::query(
+                "UPDATE billing_processor_charges
+                 SET progression_state = 'external_reversal_required',
+                     reconciliation_required_at = NULL,
+                     external_reversal_required_at = clock_timestamp()
+                 WHERE id = $1",
+            )
+            .bind(own_charge)
+            .execute(pool)
+            .await?;
+            let crate::ExternalReversalAttestationOutcome::Attested { attestation, .. } =
+                crate::attest_external_reversal(
+                    pool,
+                    &NoopReversalHost,
+                    syrup_rail::ProcessorChargeId::new(own_charge),
+                    actor,
+                    syrup_rail::ExternalReversalKind::Refund,
+                    &syrup_rail::GatewayTransactionId::new(&own_txn)?,
+                    &reason,
+                )
+                .await?
+            else {
+                return Err("expected matching additional charge attestation".into());
+            };
+            // Recreate the open unsubmitted review state left by an older writer.
+            sqlx::query(
+                "UPDATE billing_payment_attempts
+                 SET status = 'review_required', resolution_code = NULL,
+                     resolved_at = NULL, submitted_at = NULL,
+                     created_at = $2, updated_at = $2
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(stale_at)
+            .execute(pool)
+            .await?;
+            replay_targets.push((id, own_charge, own_txn, attestation));
+        }
+
+        assert_eq!(
+            fail_stale_unsubmitted_subscription_enrollments(pool, gateway).await?,
+            0
+        );
+        assert_eq!(
+            fail_stale_unsubmitted_subscription_charges(pool, gateway).await?,
+            0
+        );
+
+        for (id, own_charge, own_txn, attestation) in replay_targets {
+            assert_eq!(attempt_status(pool, id).await?, "review_required");
+            let crate::ExternalReversalAttestationOutcome::Replayed { attempt, .. } =
+                crate::attest_external_reversal(
+                    pool,
+                    &NoopReversalHost,
+                    syrup_rail::ProcessorChargeId::new(own_charge),
+                    actor,
+                    syrup_rail::ExternalReversalKind::Refund,
+                    &syrup_rail::GatewayTransactionId::new(own_txn)?,
+                    &reason,
+                )
+                .await?
+            else {
+                return Err("expected settlement replay after stale scan".into());
+            };
+            assert_eq!(attempt.status(), syrup_rail::PaymentAttemptStatus::Failed);
+            assert_eq!(
+                attempt.state().resolution_code(),
+                Some(attestation.final_resolution_code())
+            );
+            assert_eq!(
+                attempt.state().timestamps().resolved_at(),
+                Some(attestation.attested_at())
+            );
+        }
+        Ok::<_, Box<dyn Error>>(())
+    }
+    .await;
     database.cleanup().await?;
     result
 }

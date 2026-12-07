@@ -37,6 +37,18 @@ pub enum ExternalReversalHostTransitionOutcome {
 
 #[async_trait]
 pub trait ExternalReversalHostStore: Send + Sync {
+    /// Acquire the host-owned target row on this connection before Syrup Rail
+    /// locks its attempts. Hosts whose release locks a business row should
+    /// implement this hook using the same scoped row lock as their other writers.
+    /// Existing implementations retain ordered serialization on the target's attempt rows.
+    async fn lock_target(
+        &self,
+        _connection: &mut PgConnection,
+        _target: ExternalReversalHostChargeRelease,
+    ) -> Result<(), ExternalReversalHostStoreError> {
+        Ok(())
+    }
+
     async fn release(
         &self,
         connection: &mut PgConnection,
@@ -85,7 +97,21 @@ pub async fn attest_external_reversal(
         transaction.commit().await?;
         return Ok(ExternalReversalAttestationOutcome::NotFound);
     };
-    if let Some(plan_key) = &locator.plan_key {
+    if let Some(target_id) = locator.host_target_id {
+        let target = ExternalReversalHostChargeRelease::new(
+            locator.billing_scope_id,
+            locator.subscriber_id,
+            target_id,
+        );
+        host.lock_target(&mut transaction, target).await?;
+        crate::host_charges::lock_host_attempts_for_release(
+            &mut transaction,
+            target.billing_scope_id(),
+            target.subscriber_id(),
+            target.target_id(),
+        )
+        .await?;
+    } else if let Some(plan_key) = &locator.plan_key {
         lock_subscription_aggregate(&mut transaction, locator.subscriber_id, plan_key).await?;
     }
     let Some(attempt) = lock_payment_attempt_by_id_on_connection(
@@ -335,7 +361,8 @@ fn reopened_initial_review(attempt: &PaymentAttempt, charge: &ProcessorCharge) -
 }
 
 /// A verified reversal settles the same transaction on first write and on replay,
-/// including attestations written before additional charges were matched by identity.
+/// including attestations written before additional charges were matched by identity
+/// and historical reversal closures whose recorded transaction differed from the attested sale.
 async fn settle_attestation(
     transaction: &mut Transaction<'_, Postgres>,
     host: &dyn ExternalReversalHostStore,
@@ -343,9 +370,20 @@ async fn settle_attestation(
     charge: &ProcessorCharge,
     attestation: &ExternalReversalAttestation,
 ) -> Result<PaymentAttempt, OperatorReviewError> {
-    let reverses_open_sale = !attempt.status().is_terminal()
-        && crate::processor_charges::is_attempt_sale(attempt, charge.role(), charge.evidence());
-    if reverses_open_sale || reopened_initial_review(attempt, charge) {
+    let settles_attempt_sale =
+        crate::processor_charges::is_attempt_sale(attempt, charge.role(), charge.evidence())
+            && (!attempt.status().is_terminal()
+                || (attempt.status() == PaymentAttemptStatus::Failed
+                    && attempt.state().resolution_code().is_some_and(|code| {
+                        code.category() == syrup_rail::PaymentResolutionCategory::ExternallyReversed
+                    })
+                    && (attempt.sale_attestation()
+                        == syrup_rail::AttemptSaleAttestation::Unverified
+                        || attempt.state().resolution_code()
+                            != Some(attestation.final_resolution_code())
+                        || attempt.state().timestamps().resolved_at()
+                            != Some(attestation.attested_at()))));
+    if settles_attempt_sale || reopened_initial_review(attempt, charge) {
         crate::attempts::close_attested_attempt(transaction, attempt, attestation).await?;
     }
     let current = crate::attempts::reload_payment_attempt(transaction, attempt).await?;
@@ -354,6 +392,7 @@ async fn settle_attestation(
             current.status(),
             PaymentAttemptStatus::Declined | PaymentAttemptStatus::Failed
         )
+        && current.sale_attestation() != syrup_rail::AttemptSaleAttestation::Unverified
     {
         release_host_target(host, transaction, &current).await?;
     }
@@ -369,13 +408,19 @@ async fn release_host_target(
         OperatorReviewError::InvalidState("host charge is missing exact target"),
     )?;
     let identity = attempt.identity();
-    crate::host_charges::lock_host_attempts_for_release(
+    if crate::host_charges::target_has_unverified_host_charge_reversal(
         transaction,
-        identity.billing_scope_id(),
-        identity.subscriber_id(),
-        target_id,
+        &crate::HostChargeLedgerAdmissionQuery::new(
+            identity.billing_scope_id(),
+            identity.subscriber_id(),
+            target_id,
+            crate::HostChargeLedgerAdmissionMode::Release,
+        ),
     )
-    .await?;
+    .await?
+    {
+        return Ok(());
+    }
     let _ = host
         .release(
             &mut *transaction,

@@ -13,6 +13,43 @@ use crate::{
     operator_review::{INVALID_OPERATOR_STATE, OperatorReviewError},
 };
 
+/// SQL predicate matching `attestation_matches_source` for read projections and queue filters.
+macro_rules! verified_attestation_sql {
+    ($attempt:literal, $charge:literal, $attestation:literal) => {
+        concat!(
+            $attestation, ".processor_charge_id = ", $charge, ".id",
+            " AND ", $attestation, ".attempt_id = ", $attempt, ".id",
+            " AND ", $charge, ".attempt_id = ", $attempt, ".id",
+            " AND ", $charge, ".billing_scope_id = ", $attempt, ".billing_scope_id",
+            " AND ", $charge, ".attempt_kind = ", $attempt, ".attempt_kind",
+            " AND ", $charge, ".attempt_kind IN ('host_charge', 'subscription_initial', 'subscription_renewal', 'subscription_recovery')",
+            " AND ", $attestation, ".final_resolution_code = CASE WHEN ", $attempt, ".attempt_kind = 'subscription_initial'",
+            " THEN CASE ", $attestation, ".reversal_kind WHEN 'refund' THEN 'subscription_initial_externally_refunded'",
+            " WHEN 'void' THEN 'subscription_initial_externally_voided' END",
+            " ELSE CASE ", $attestation, ".reversal_kind WHEN 'refund' THEN 'processor_charge_externally_refunded'",
+            " WHEN 'void' THEN 'processor_charge_externally_voided' END END",
+            " AND (", $attempt, ".gateway_account_id, ", $attempt, ".gateway_configuration_id, ",
+            $attempt, ".gateway_order_id, ", $attempt, ".amount_cents, ", $attempt, ".currency) = (",
+            $attestation, ".gateway_account_id, ", $attestation, ".gateway_configuration_id, ",
+            $attestation, ".gateway_order_id, ", $attestation, ".amount_cents, ", $attestation, ".currency)",
+            " AND (", $charge, ".gateway_account_id, ", $charge, ".gateway_order_id, ",
+            $charge, ".amount_cents, ", $charge, ".currency, ", $charge, ".gateway_transaction_id, ",
+            $charge, ".gateway_payment_method_reference, ", $charge, ".gateway_response, ",
+            $charge, ".gateway_response_code, ", $charge, ".gateway_response_text, ",
+            $charge, ".gateway_condition, ", $charge, ".payment_type, ", $charge, ".card_brand, ",
+            $charge, ".card_last4, ", $charge, ".card_exp_month, ", $charge, ".card_exp_year)",
+            " IS NOT DISTINCT FROM (",
+            $attestation, ".gateway_account_id, ", $attestation, ".gateway_order_id, ",
+            $attestation, ".amount_cents, ", $attestation, ".currency, ", $attestation, ".gateway_transaction_id, ",
+            $attestation, ".gateway_payment_method_reference, ", $attestation, ".gateway_response, ",
+            $attestation, ".gateway_response_code, ", $attestation, ".gateway_response_text, ",
+            $attestation, ".gateway_condition, ", $attestation, ".payment_type, ", $attestation, ".card_brand, ",
+            $attestation, ".card_last4, ", $attestation, ".card_exp_month, ", $attestation, ".card_exp_year)"
+        )
+    };
+}
+pub(crate) use verified_attestation_sql;
+
 pub(crate) async fn lock_processor_charge(
     connection: &mut PgConnection,
     charge_id: ProcessorChargeId,
@@ -182,21 +219,20 @@ pub(crate) async fn verify_attested_charge(
     if !attestation_matches_source(attestation, attempt, charge) {
         return Ok(false);
     }
-    if charge.progression() != ProcessorChargeProgression::ExternallyReversed
-        || charge.state_code().map(|code| code.as_str())
-            != Some(attestation.prior_resolution_code())
-    {
-        sqlx::query(
-            "UPDATE billing_processor_charges SET progression_state = 'externally_reversed',
-                state_code = $2, externally_reversed_at = coalesce(externally_reversed_at, $3),
-                updated_at = clock_timestamp() WHERE id = $1",
-        )
-        .bind(charge.id().as_uuid())
-        .bind(attestation.prior_resolution_code())
-        .bind(attestation.attested_at())
-        .execute(connection)
-        .await?;
-    }
+    sqlx::query(
+        "UPDATE billing_processor_charges SET progression_state = 'externally_reversed',
+            state_code = $2, externally_reversed_at = $3,
+            updated_at = clock_timestamp()
+        WHERE id = $1
+            AND (progression_state <> 'externally_reversed'
+                OR state_code IS DISTINCT FROM $2
+                OR externally_reversed_at IS DISTINCT FROM $3)",
+    )
+    .bind(charge.id().as_uuid())
+    .bind(attestation.prior_resolution_code())
+    .bind(attestation.attested_at())
+    .execute(connection)
+    .await?;
     Ok(true)
 }
 
@@ -294,20 +330,43 @@ pub(crate) fn parse_role(value: &str) -> Result<ProcessorChargeRole, OperatorRev
     }
 }
 
-/// Projects the highest-priority charge returned by the attempt snapshot.
-pub(crate) fn attempt_charge_disposition(
+/// Projects the highest-priority charge and sale attestation match returned by the attempt snapshot.
+pub(crate) fn attempt_charge_snapshot(
     charge: Option<&[Option<String>]>,
-) -> Result<syrup_rail::AttemptChargeDisposition, OperatorReviewError> {
+    status: syrup_rail::PaymentAttemptStatus,
+    resolution_code: Option<PaymentResolutionCode>,
+) -> Result<
+    (
+        syrup_rail::AttemptChargeDisposition,
+        syrup_rail::AttemptSaleAttestation,
+    ),
+    OperatorReviewError,
+> {
     use syrup_rail::{
-        ApprovalPark, AttemptChargeDisposition, ChargeReversalReview, PaymentResolutionCategory,
+        ApprovalPark, AttemptChargeDisposition, AttemptSaleAttestation, ChargeReversalReview,
+        PaymentAttemptStatus, PaymentResolutionCategory,
     };
+    let requires_verified_reversal = status == PaymentAttemptStatus::Failed
+        && resolution_code
+            .is_some_and(|code| code.category() == PaymentResolutionCategory::ExternallyReversed);
     let Some(charge) = charge else {
-        return Ok(AttemptChargeDisposition::Unobserved);
+        let attestation = if requires_verified_reversal {
+            AttemptSaleAttestation::Unverified
+        } else {
+            AttemptSaleAttestation::Unobserved
+        };
+        return Ok((AttemptChargeDisposition::Unobserved, attestation));
     };
-    let [Some(state), Some(role), code, unresolved] = charge else {
+    let [Some(state), Some(role), code, unresolved, attested_sale] = charge else {
         return Err(OperatorReviewError::InvalidState(INVALID_OPERATOR_STATE));
     };
-    Ok(match parse_progression(state)? {
+    let attestation = match attested_sale.as_deref() {
+        Some("verified") => AttemptSaleAttestation::Verified,
+        None if requires_verified_reversal => AttemptSaleAttestation::Unverified,
+        None => AttemptSaleAttestation::Unobserved,
+        Some(_) => return Err(OperatorReviewError::InvalidState(INVALID_OPERATOR_STATE)),
+    };
+    let disposition = match parse_progression(state)? {
         ProcessorChargeProgression::Pending
         | ProcessorChargeProgression::ReconciliationRequired => {
             AttemptChargeDisposition::Unresolved {
@@ -341,7 +400,8 @@ pub(crate) fn attempt_charge_disposition(
                 AttemptChargeDisposition::ReversalRequired(review)
             }
         }
-    })
+    };
+    Ok((disposition, attestation))
 }
 
 pub(crate) fn parse_progression(

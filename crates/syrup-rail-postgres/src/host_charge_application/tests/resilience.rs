@@ -201,21 +201,48 @@ async fn terminal_approval_race_does_not_mark_host_target_paid() -> Result<(), B
         assert!(additional.decision().has_charge_awaiting_reversal);
         assert!(additional.has_unattached_approved_evidence());
         // Replay the ledger snapshot left by a primary refund attestation.
-        let mut tx = database.pool.begin().await?;
-        sqlx::query(
-            "UPDATE billing_processor_charges SET progression_state = 'externally_reversed',
-            externally_reversed_at = clock_timestamp() WHERE attempt_id = $1 AND charge_role = 'primary'",
+        struct NoopReversalRelease;
+
+        #[async_trait]
+        impl crate::ExternalReversalHostStore for NoopReversalRelease {
+            async fn release(
+                &self,
+                _: &mut PgConnection,
+                _: syrup_rail::ExternalReversalHostChargeRelease,
+            ) -> Result<
+                crate::ExternalReversalHostTransitionOutcome,
+                crate::ExternalReversalHostStoreError,
+            > {
+                Ok(crate::ExternalReversalHostTransitionOutcome::Unchanged)
+            }
+        }
+
+        let primary_charge: Uuid = sqlx::query_scalar(
+            "SELECT id FROM billing_processor_charges WHERE attempt_id = $1 AND charge_role = 'primary'",
         )
         .bind(identity.attempt_id().as_uuid())
-        .execute(&mut *tx)
+        .fetch_one(&database.pool)
         .await?;
-        let code = PaymentResolutionCode::ProcessorChargeExternallyRefunded;
+        let crate::ExternalReversalAttestationOutcome::Attested { attestation, .. } =
+            crate::attest_external_reversal(
+                &database.pool,
+                &NoopReversalRelease,
+                syrup_rail::ProcessorChargeId::new(primary_charge),
+                syrup_rail::ActorId::new(Uuid::now_v7()),
+                syrup_rail::ExternalReversalKind::Refund,
+                &GatewayTransactionId::new("host_txn_terminal_race")?,
+                &syrup_rail::ExternalReversalReason::new("verified primary refund")?,
+            )
+            .await?
+        else {
+            return Err("expected primary refund attestation".into());
+        };
+        let code = attestation.final_resolution_code();
         sqlx::query("UPDATE billing_payment_attempts SET resolution_code = $2 WHERE id = $1")
             .bind(identity.attempt_id().as_uuid())
             .bind(code.as_str())
-            .execute(&mut *tx)
+            .execute(&database.pool)
             .await?;
-        tx.commit().await?;
         let replay = service
             .apply_reconciled_host_charge_outcome(
                 identity.billing_scope_id(),
@@ -457,6 +484,11 @@ async fn identifying_an_attested_additional_sale_settles_only_that_sale()
         sqlx::query("UPDATE billing_processor_charges SET progression_state = 'external_reversal_required',
             external_reversal_required_at = now(), externally_reversed_at = NULL WHERE id = $1")
             .bind(charge).execute(pool).await?;
+        let readonly = service.charge_host_target(command.clone()).await?;
+        assert!(!readonly.decision().has_charge_awaiting_reversal);
+        let raw: String = sqlx::query_scalar("SELECT progression_state FROM billing_processor_charges WHERE id = $1")
+            .bind(charge).fetch_one(pool).await?;
+        assert_eq!(raw, "external_reversal_required");
         let restored = apply_reconciled_host_charge_gateway_outcome(pool, coordinator.as_ref(),
             &TestTargets, scope, id, &approved_outcome("later-identified")).await?;
         assert_eq!(restored.attempt().status(), PaymentAttemptStatus::Unknown);

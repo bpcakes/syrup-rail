@@ -1,57 +1,62 @@
 use super::*;
 
+fn build_attempt(
+    target: PaymentAttemptTarget,
+    status: PaymentAttemptStatus,
+    submitted_at: Option<DateTime<Utc>>,
+    resolution_code: Option<crate::PaymentResolutionCode>,
+) -> PaymentAttempt {
+    let cents = if target.kind() == crate::PaymentAttemptKind::SubscriptionPaymentMethodUpdate {
+        0
+    } else {
+        1_000
+    };
+    PaymentAttempt::new(
+        PaymentAttemptIdentity::new(
+            PaymentAttemptId::new(Uuid::from_u128(1)),
+            BillingScopeId::new(Uuid::from_u128(2)),
+            SubscriberId::new(Uuid::from_u128(3)),
+            GatewayAccountId::new(Uuid::from_u128(4)),
+            GatewayConfigurationId::new(Uuid::from_u128(5)),
+            GatewayAccountMode::Live,
+        ),
+        PaymentAttemptRequest::new(
+            target,
+            IdempotencyKey::new("decision-idempotency").unwrap(),
+            PaymentAttemptFingerprint::new("decision-fingerprint").unwrap(),
+            Money::new(cents, CurrencyCode::new("USD").unwrap()).unwrap(),
+            GatewayOrderId::from_correlation("decision-order").unwrap(),
+            BillingContactSnapshot::new(None, None),
+        ),
+        PaymentAttemptState::new(
+            status,
+            resolution_code,
+            if status == PaymentAttemptStatus::Approved {
+                approved_result_evidence("decision-approved")
+            } else {
+                ProcessorEvidence::default()
+            },
+            PaymentAttemptLifecycle::default(),
+            PaymentAttemptTimestamps::new(
+                submitted_at,
+                status.is_terminal().then(|| result_test_instant(3)),
+                (status == PaymentAttemptStatus::ReviewRequired).then(|| result_test_instant(2)),
+                result_test_instant(0),
+                result_test_instant(3),
+            ),
+        ),
+    )
+    .unwrap()
+}
+
+fn host_target() -> PaymentAttemptTarget {
+    PaymentAttemptTarget::HostCharge {
+        target_id: HostChargeTargetId::new(Uuid::from_u128(8)),
+    }
+}
+
 #[test]
 fn payment_decisions_distinguish_confirmation_pending_parked_and_terminal_outcomes() {
-    let build_attempt =
-        |target: PaymentAttemptTarget,
-         status: PaymentAttemptStatus,
-         submitted_at: Option<DateTime<Utc>>,
-         resolution_code: Option<crate::PaymentResolutionCode>| {
-            let cents =
-                if target.kind() == crate::PaymentAttemptKind::SubscriptionPaymentMethodUpdate {
-                    0
-                } else {
-                    1_000
-                };
-            PaymentAttempt::new(
-                PaymentAttemptIdentity::new(
-                    PaymentAttemptId::new(Uuid::from_u128(1)),
-                    BillingScopeId::new(Uuid::from_u128(2)),
-                    SubscriberId::new(Uuid::from_u128(3)),
-                    GatewayAccountId::new(Uuid::from_u128(4)),
-                    GatewayConfigurationId::new(Uuid::from_u128(5)),
-                    GatewayAccountMode::Live,
-                ),
-                PaymentAttemptRequest::new(
-                    target,
-                    IdempotencyKey::new("decision-idempotency").unwrap(),
-                    PaymentAttemptFingerprint::new("decision-fingerprint").unwrap(),
-                    Money::new(cents, CurrencyCode::new("USD").unwrap()).unwrap(),
-                    GatewayOrderId::from_correlation("decision-order").unwrap(),
-                    BillingContactSnapshot::new(None, None),
-                ),
-                PaymentAttemptState::new(
-                    status,
-                    resolution_code,
-                    if status == PaymentAttemptStatus::Approved {
-                        approved_result_evidence("decision-approved")
-                    } else {
-                        ProcessorEvidence::default()
-                    },
-                    PaymentAttemptLifecycle::default(),
-                    PaymentAttemptTimestamps::new(
-                        submitted_at,
-                        status.is_terminal().then(|| result_test_instant(3)),
-                        (status == PaymentAttemptStatus::ReviewRequired)
-                            .then(|| result_test_instant(2)),
-                        result_test_instant(0),
-                        result_test_instant(3),
-                    ),
-                ),
-            )
-            .unwrap()
-        };
-
     let renewal_target = || {
         let period = BillingPeriod::new(result_test_instant(0), result_test_instant(10)).unwrap();
         let payment_method_id = PaymentMethodId::new(Uuid::from_u128(7));
@@ -67,9 +72,6 @@ fn payment_decisions_distinguish_confirmation_pending_parked_and_terminal_outcom
             )
             .unwrap(),
         }
-    };
-    let host_target = || PaymentAttemptTarget::HostCharge {
-        target_id: HostChargeTargetId::new(Uuid::from_u128(8)),
     };
 
     let renewal = build_attempt(renewal_target(), PaymentAttemptStatus::Pending, None, None);
@@ -305,4 +307,75 @@ fn late_approval_preserves_observation_and_terminal_product_outcome() {
         result.into_parts_with_observation_diagnostics().2,
         Some(observation.into_evidence())
     );
+}
+
+#[test]
+fn unverified_external_reversal_requires_confirmation_and_verified_sale_blocks_local_expiry() {
+    let refund = crate::PaymentResolutionCode::ProcessorChargeExternallyRefunded;
+    for (submitted_at, expected_phase) in [
+        (
+            Some(result_test_instant(1)),
+            crate::PaymentAttemptPhase::SubmittedReviewRequired,
+        ),
+        (None, crate::PaymentAttemptPhase::UnsubmittedReview),
+    ] {
+        let subscription_attempt = build_attempt(
+            PaymentAttemptTarget::SubscriptionInitial {
+                terms_version: crate::SubscriptionEnrollmentTermsVersion::V2,
+                offer: offer(plan("mismatched-reversal"), 1000),
+                discount: None,
+                application: None,
+            },
+            PaymentAttemptStatus::Failed,
+            submitted_at,
+            Some(crate::PaymentResolutionCode::SubscriptionInitialExternallyRefunded),
+        )
+        .with_charge_disposition(crate::AttemptChargeDisposition::Settled)
+        .with_sale_attestation(crate::AttemptSaleAttestation::Unverified);
+        assert_eq!(subscription_attempt.phase(), expected_phase);
+        assert_eq!(
+            subscription_attempt.replay_disposition(),
+            crate::PaymentAttemptReplayDisposition::ReturnCanonical
+        );
+        let sub_result =
+            SubscriptionEnrollmentPaymentResult::not_applied(subscription_attempt).unwrap();
+        assert_eq!(
+            sub_result.decision().outcome,
+            SubscriptionPaymentOutcome::ConfirmationPending
+        );
+        assert!(sub_result.is_confirmation_pending());
+
+        let host_attempt = build_attempt(
+            host_target(),
+            PaymentAttemptStatus::Failed,
+            submitted_at,
+            Some(refund),
+        )
+        .with_charge_disposition(crate::AttemptChargeDisposition::Settled)
+        .with_sale_attestation(crate::AttemptSaleAttestation::Unverified);
+        assert_eq!(host_attempt.phase(), expected_phase);
+        let host_result = HostChargePaymentResult::new(host_attempt).unwrap();
+        assert_eq!(
+            host_result.decision().outcome,
+            crate::HostChargePaymentOutcome::ConfirmationPending
+        );
+        assert!(host_result.is_confirmation_pending());
+    }
+
+    let attested_unsubmitted_host = build_attempt(
+        host_target(),
+        PaymentAttemptStatus::ReviewRequired,
+        None,
+        None,
+    )
+    .with_charge_disposition(crate::AttemptChargeDisposition::Settled)
+    .with_sale_attestation(crate::AttemptSaleAttestation::Verified);
+    assert!(!attested_unsubmitted_host.is_locally_expirable());
+    assert_eq!(
+        attested_unsubmitted_host.replay_disposition(),
+        crate::PaymentAttemptReplayDisposition::ReturnCanonical
+    );
+    assert!(!crate::review_required_attempt_can_be_manually_failed(
+        &attested_unsubmitted_host
+    ));
 }

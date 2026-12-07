@@ -6,37 +6,14 @@ pub(super) async fn lock_reservation_for_resolution(
     connection: &mut PgConnection,
     reservation: OutcomeReservation<'_>,
 ) -> Result<PaymentAttempt, SubscriptionEnrollmentApplicationError> {
-    crate::attempts::require_statement_snapshots(connection).await?;
     let identity = reservation.identity();
-    let status = sqlx::query_scalar::<_, String>(
-        "SELECT status FROM billing_payment_attempts
-         WHERE billing_scope_id = $1 AND id = $2 FOR UPDATE",
-    )
-    .bind(identity.billing_scope_id().as_uuid())
-    .bind(identity.attempt_id().as_uuid())
-    .fetch_optional(&mut *connection)
-    .await?
-    .ok_or(SubscriptionEnrollmentApplicationError::InvalidState(
-        INVALID_APPLICATION_STATE,
-    ))?;
-    let status = status.parse::<PaymentAttemptStatus>().map_err(|_| {
-        SubscriptionEnrollmentApplicationError::InvalidState(INVALID_APPLICATION_STATE)
-    })?;
-    if status.is_resolvable() {
-        sqlx::query(
-            "SELECT id FROM billing_processor_charges
-             WHERE attempt_id = $1 AND charge_role = 'primary' FOR UPDATE",
-        )
-        .bind(identity.attempt_id().as_uuid())
-        .execute(&mut *connection)
-        .await?;
-    }
-    find_payment_attempt_by_id_on_connection(
+    crate::attempts::lock_attempt_for_negative_observation(
         connection,
         identity.billing_scope_id(),
         identity.attempt_id(),
     )
-    .await?
+    .await
+    .map_err(map_attempt_transition_error)?
     .filter(|attempt| reservation.matches_attempt(attempt))
     .ok_or(SubscriptionEnrollmentApplicationError::InvalidState(
         INVALID_APPLICATION_STATE,

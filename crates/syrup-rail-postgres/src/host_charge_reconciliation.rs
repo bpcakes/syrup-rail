@@ -104,23 +104,26 @@ pub async fn fail_stale_unsubmitted_host_charges(
             continue;
         }
 
-        let result = sqlx::query(
+        let result = sqlx::query(concat!(
             r#"
-            UPDATE billing_payment_attempts
+            UPDATE billing_payment_attempts AS a
             SET status = 'failed',
                 gateway_response_text = $6,
                 gateway_condition = COALESCE(gateway_condition, 'failed'),
                 resolved_at = COALESCE(resolved_at, clock_timestamp()),
                 updated_at = clock_timestamp()
-            WHERE id = $1 AND billing_scope_id = $2 AND subscriber_id = $3
-                AND host_charge_target_id = $4 AND gateway_account_id = $5
-                AND attempt_kind = 'host_charge'
-                AND status = ANY($7::text[])
-                AND submitted_at IS NULL
-                AND created_at <= clock_timestamp()
+            WHERE a.id = $1 AND a.billing_scope_id = $2 AND a.subscriber_id = $3
+                AND a.host_charge_target_id = $4 AND a.gateway_account_id = $5
+                AND a.attempt_kind = 'host_charge'
+                AND a.status = ANY($7::text[])
+                AND a.submitted_at IS NULL
+                AND "#,
+            include_str!("attempts/stale_attempt_eligible.sql"),
+            r#"
+                AND a.created_at <= clock_timestamp()
                     - ($8::bigint * interval '1 second')
-            "#,
-        )
+            "#
+        ))
         .bind(candidate.attempt_id)
         .bind(candidate.billing_scope_id)
         .bind(candidate.subscriber_id)
@@ -165,27 +168,30 @@ async fn claim_stale_host_charge_candidates(
     let policy = LocalAttemptPolicy::for_kind(PaymentAttemptKind::HostCharge);
     let mut transaction = pool.begin().await?;
     set_application_timeouts(&mut transaction).await?;
-    let candidates = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid)>(
+    let candidates = sqlx::query_as::<_, (Uuid, Uuid, Uuid, Uuid)>(concat!(
         r#"
         WITH candidate_attempts AS MATERIALIZED (
-            SELECT attempts.id AS attempt_id,
-                attempts.billing_scope_id,
-                attempts.subscriber_id,
-                attempts.host_charge_target_id AS target_id,
-                attempts.created_at,
-                attempts.updated_at AS claimed_order_at
-            FROM billing_payment_attempts AS attempts
-            WHERE attempts.gateway_account_id = $1
-                AND attempts.attempt_kind = 'host_charge'
-                AND attempts.status = ANY($2::text[])
-                AND attempts.submitted_at IS NULL
-                AND attempts.created_at <= clock_timestamp()
+            SELECT a.id AS attempt_id,
+                a.billing_scope_id,
+                a.subscriber_id,
+                a.host_charge_target_id AS target_id,
+                a.created_at,
+                a.updated_at AS claimed_order_at
+            FROM billing_payment_attempts AS a
+            WHERE a.gateway_account_id = $1
+                AND a.attempt_kind = 'host_charge'
+                AND a.status = ANY($2::text[])
+                AND a.submitted_at IS NULL
+                AND "#,
+        include_str!("attempts/stale_attempt_eligible.sql"),
+        r#"
+                AND a.created_at <= clock_timestamp()
                     - ($3::bigint * interval '1 second')
-                AND attempts.updated_at <= clock_timestamp()
+                AND a.updated_at <= clock_timestamp()
                     - ($4::bigint * interval '1 second')
-            ORDER BY attempts.updated_at, attempts.created_at, attempts.id
+            ORDER BY a.updated_at, a.created_at, a.id
             LIMIT $5
-            FOR NO KEY UPDATE OF attempts SKIP LOCKED
+            FOR NO KEY UPDATE OF a SKIP LOCKED
         ), claimed_attempts AS (
             UPDATE billing_payment_attempts AS attempts
             SET updated_at = clock_timestamp()
@@ -203,8 +209,8 @@ async fn claim_stale_host_charge_candidates(
         ORDER BY candidate_attempts.claimed_order_at,
             candidate_attempts.created_at,
             candidate_attempts.attempt_id
-        "#,
-    )
+        "#
+    ))
     .bind(gateway_account_id.as_uuid())
     .bind(LocalAttemptPolicy::expirable_status_values())
     .bind(policy.stale_after_seconds())

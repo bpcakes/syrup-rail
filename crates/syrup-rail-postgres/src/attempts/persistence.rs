@@ -157,6 +157,35 @@ pub(crate) async fn lock_payment_attempt_by_id_on_connection(
     lock_and_read_attempt(connection, billing_scope_id, attempt_id, query).await
 }
 
+/// A negative observation must fence new charge inserts and independent changes
+/// to the primary sale before reading its disposition from a fresh statement.
+pub(crate) async fn lock_attempt_for_negative_observation(
+    connection: &mut PgConnection,
+    scope: BillingScopeId,
+    id: PaymentAttemptId,
+) -> Result<Option<PaymentAttempt>, PaymentAttemptStoreError> {
+    require_statement_snapshots(connection).await?;
+    let status = sqlx::query_scalar::<_, String>(
+        "SELECT status FROM billing_payment_attempts WHERE billing_scope_id = $1 AND id = $2 FOR UPDATE",
+    ).bind(scope.as_uuid()).bind(id.as_uuid()).fetch_optional(&mut *connection).await?;
+    let Some(status) = status else {
+        return Ok(None);
+    };
+    let status = status
+        .parse::<PaymentAttemptStatus>()
+        .map_err(|_| invalid_state())?;
+    if status.is_resolvable() {
+        sqlx::query(
+            "SELECT id FROM billing_processor_charges WHERE attempt_id = $1
+            AND charge_role = 'primary' FOR UPDATE",
+        )
+        .bind(id.as_uuid())
+        .execute(&mut *connection)
+        .await?;
+    }
+    find_payment_attempt_by_id_on_connection(connection, scope, id).await
+}
+
 /// Outcome writers exclude other attempt writers while allowing a charge's foreign-key check.
 pub(crate) async fn lock_payment_attempt_for_outcome(
     connection: &mut PgConnection,
@@ -292,11 +321,19 @@ pub(crate) fn payment_attempt_from_row(
         ),
     );
     let charge = row.try_get::<Option<Vec<Option<String>>>, _>("charge_disposition")?;
-    let disposition =
-        crate::processor_charge_persistence::attempt_charge_disposition(charge.as_deref())
-            .map_err(|_| invalid_state())?;
+    let (disposition, sale_attestation) =
+        crate::processor_charge_persistence::attempt_charge_snapshot(
+            charge.as_deref(),
+            state.status(),
+            state.resolution_code(),
+        )
+        .map_err(|_| invalid_state())?;
     PaymentAttempt::new(identity, request, state)
-        .map(|attempt| attempt.with_charge_disposition(disposition))
+        .map(|attempt| {
+            attempt
+                .with_charge_disposition(disposition)
+                .with_sale_attestation(sale_attestation)
+        })
         .map_err(|_| invalid_state())
 }
 
