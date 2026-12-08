@@ -365,7 +365,7 @@ async fn unresolved_payment_exists(
     subscription_id: &Uuid,
     period_start_at: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(concat!(
         r#"
         SELECT EXISTS (
             SELECT 1
@@ -376,6 +376,11 @@ async fn unresolved_payment_exists(
                     status IN ('unknown', 'review_required')
                     OR (status = 'pending' AND submitted_at IS NOT NULL)
                     OR (status = 'approved' AND billing_period_start_at = $2)
+                    OR "#,
+        crate::processor_charge_persistence::unverified_failed_reversal_sql!(
+            "billing_payment_attempts"
+        ),
+        r#"
                 )
         )
         OR EXISTS (
@@ -396,7 +401,7 @@ async fn unresolved_payment_exists(
                 )
         )
         "#,
-    )
+    ))
     .bind(subscription_id)
     .bind(period_start_at)
     .fetch_one(connection)

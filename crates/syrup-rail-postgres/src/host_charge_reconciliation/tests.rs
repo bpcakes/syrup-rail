@@ -436,3 +436,140 @@ async fn stale_host_charge_cleanup_preserves_open_attested_reversal_for_settleme
     result?;
     cleanup
 }
+
+#[tokio::test]
+async fn stale_host_charge_cleanup_skips_release_when_sibling_reversal_is_unverified()
+-> Result<(), Box<dyn Error>> {
+    struct NoopReversalHost;
+
+    #[async_trait]
+    impl crate::ExternalReversalHostStore for NoopReversalHost {
+        async fn lock_target(
+            &self,
+            _connection: &mut PgConnection,
+            _target: syrup_rail::ExternalReversalHostChargeRelease,
+        ) -> Result<(), crate::ExternalReversalHostStoreError> {
+            Ok(())
+        }
+
+        async fn release(
+            &self,
+            _connection: &mut PgConnection,
+            _release: syrup_rail::ExternalReversalHostChargeRelease,
+        ) -> Result<
+            crate::ExternalReversalHostTransitionOutcome,
+            crate::ExternalReversalHostStoreError,
+        > {
+            Ok(crate::ExternalReversalHostTransitionOutcome::Unchanged)
+        }
+    }
+
+    let database = TestDatabase::start("host_stale_sib").await?;
+    let result = async {
+        install_reconciliation_targets(&database.pool).await?;
+        let account = create_gateway_account(&database.pool, "nmi").await?;
+        let stale_at = Utc::now() - Duration::minutes(31);
+        let (stale_attempt_id, target_id, subscriber_id) =
+            insert_host_charge(&database.pool, account, stale_at).await?;
+
+        // Seed an older failed sibling attempt on the same target with an unverified reversal.
+        let sibling_attempt_id = Uuid::now_v7();
+        let sibling_order = format!("order_sib_{}", sibling_attempt_id.simple());
+        let own_charge_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO billing_payment_attempts (
+                required_gateway_account_mode, id, billing_scope_id, subscriber_id,
+                host_charge_target_id, attempt_kind, status, idempotency_key,
+                request_fingerprint, amount_cents, currency, gateway_account_id,
+                gateway_configuration_id, gateway_order_id, gateway_transaction_id,
+                submitted_at, resolved_at, resolution_code, created_at, updated_at
+            ) VALUES (
+                'live', $1, $2, $3, $4, 'host_charge', 'failed', 'idem-sib-unverified',
+                $5, 100, 'USD', $6, $7, $8, 'txn-sib-own',
+                $9, $9, 'processor_charge_externally_refunded', $9, $9
+            )",
+        )
+        .bind(sibling_attempt_id)
+        .bind(account.billing_scope_id)
+        .bind(subscriber_id)
+        .bind(target_id)
+        .bind(format!("host_charge:{target_id}:100:USD"))
+        .bind(account.gateway_account_id)
+        .bind(account.gateway_configuration_id)
+        .bind(&sibling_order)
+        .bind(stale_at - Duration::minutes(10))
+        .execute(&database.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO billing_processor_charges (
+                id, attempt_id, billing_scope_id, gateway_account_id, gateway_order_id,
+                gateway_transaction_id, charge_role, progression_state, state_code,
+                external_reversal_required_at, observed_at, attempt_kind,
+                host_charge_target_id, amount_cents, currency
+            ) VALUES (
+                $1, $2, $3, $4, $5, 'txn-sib-own', 'primary', 'external_reversal_required',
+                'processor_charge_external_reversal_required', clock_timestamp(),
+                clock_timestamp(), 'host_charge', $6, 100, 'USD'
+            )",
+        )
+        .bind(own_charge_id)
+        .bind(sibling_attempt_id)
+        .bind(account.billing_scope_id)
+        .bind(account.gateway_account_id)
+        .bind(&sibling_order)
+        .bind(target_id)
+        .execute(&database.pool)
+        .await?;
+
+        let summary = fail_stale_unsubmitted_host_charges(
+            &database.pool,
+            &ReconciliationTargets,
+            GatewayAccountId::new(account.gateway_account_id),
+        )
+        .await?;
+        assert_eq!(summary.failed(), 0);
+        assert_eq!(summary.skipped(), 1);
+        assert_eq!(
+            attempt_status(&database.pool, stale_attempt_id).await?,
+            "pending"
+        );
+        assert_eq!(target_status(&database.pool, target_id).await?, "reserved");
+
+        // Once the sibling's own sale is attested, stale cleanup may release the target.
+        let reason = syrup_rail::ExternalReversalReason::new("sibling own sale refunded")?;
+        crate::attest_external_reversal(
+            &database.pool,
+            &NoopReversalHost,
+            syrup_rail::ProcessorChargeId::new(own_charge_id),
+            syrup_rail::ActorId::new(Uuid::now_v7()),
+            syrup_rail::ExternalReversalKind::Refund,
+            &syrup_rail::GatewayTransactionId::new("txn-sib-own")?,
+            &reason,
+        )
+        .await?;
+        sqlx::query("UPDATE billing_payment_attempts SET updated_at = $2 WHERE id = $1")
+            .bind(stale_attempt_id)
+            .bind(stale_at)
+            .execute(&database.pool)
+            .await?;
+
+        let summary_after = fail_stale_unsubmitted_host_charges(
+            &database.pool,
+            &ReconciliationTargets,
+            GatewayAccountId::new(account.gateway_account_id),
+        )
+        .await?;
+        assert_eq!(summary_after.failed(), 1);
+        assert_eq!(summary_after.skipped(), 0);
+        assert_eq!(
+            attempt_status(&database.pool, stale_attempt_id).await?,
+            "failed"
+        );
+        assert_eq!(target_status(&database.pool, target_id).await?, "released");
+        Ok::<_, Box<dyn Error>>(())
+    }
+    .await;
+    let cleanup = database.cleanup().await;
+    result?;
+    cleanup
+}

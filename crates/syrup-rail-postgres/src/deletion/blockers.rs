@@ -38,32 +38,37 @@ pub async fn billing_deletion_blockers(
                 FROM attempts_with_local_expiry
                 WHERE billing_scope_id = $1
                     AND subscriber_id = $2
-                    AND status IN ('pending', 'unknown', 'review_required')
-                    AND NOT (
-                        locally_expirable
-                        AND (
-                            (
-                                attempt_kind = 'subscription_payment_method_update'
-                                AND created_at <= clock_timestamp()
-                                    - ($3::bigint * interval '1 second')
-                            )
-                            OR (
-                                attempt_kind = 'subscription_initial'
-                                AND created_at <= clock_timestamp()
-                                    - ($4::bigint * interval '1 second')
-                            )
-                            OR (
-                                attempt_kind IN (
-                                    'subscription_renewal',
-                                    'subscription_recovery'
+                    AND (
+                        unverified_reversal
+                        OR (
+                            status IN ('pending', 'unknown', 'review_required')
+                            AND NOT (
+                                locally_expirable
+                                AND (
+                                    (
+                                        attempt_kind = 'subscription_payment_method_update'
+                                        AND created_at <= clock_timestamp()
+                                            - ($3::bigint * interval '1 second')
+                                    )
+                                    OR (
+                                        attempt_kind = 'subscription_initial'
+                                        AND created_at <= clock_timestamp()
+                                            - ($4::bigint * interval '1 second')
+                                    )
+                                    OR (
+                                        attempt_kind IN (
+                                            'subscription_renewal',
+                                            'subscription_recovery'
+                                        )
+                                        AND created_at <= clock_timestamp()
+                                            - ($5::bigint * interval '1 second')
+                                    )
+                                    OR (
+                                        attempt_kind = 'host_charge'
+                                        AND created_at <= clock_timestamp()
+                                            - ($6::bigint * interval '1 second')
+                                    )
                                 )
-                                AND created_at <= clock_timestamp()
-                                    - ($5::bigint * interval '1 second')
-                            )
-                            OR (
-                                attempt_kind = 'host_charge'
-                                AND created_at <= clock_timestamp()
-                                    - ($6::bigint * interval '1 second')
                             )
                         )
                     )

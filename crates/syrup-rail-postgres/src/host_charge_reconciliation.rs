@@ -104,38 +104,58 @@ pub async fn fail_stale_unsubmitted_host_charges(
             continue;
         }
 
-        let result = sqlx::query(concat!(
-            r#"
-            UPDATE billing_payment_attempts AS a
-            SET status = 'failed',
-                gateway_response_text = $6,
-                gateway_condition = COALESCE(gateway_condition, 'failed'),
-                resolved_at = COALESCE(resolved_at, clock_timestamp()),
-                updated_at = clock_timestamp()
-            WHERE a.id = $1 AND a.billing_scope_id = $2 AND a.subscriber_id = $3
-                AND a.host_charge_target_id = $4 AND a.gateway_account_id = $5
-                AND a.attempt_kind = 'host_charge'
-                AND a.status = ANY($7::text[])
-                AND a.submitted_at IS NULL
-                AND "#,
-            include_str!("attempts/stale_attempt_eligible.sql"),
-            r#"
-                AND a.created_at <= clock_timestamp()
-                    - ($8::bigint * interval '1 second')
-            "#
-        ))
-        .bind(candidate.attempt_id)
-        .bind(candidate.billing_scope_id)
-        .bind(candidate.subscriber_id)
-        .bind(candidate.target_id)
-        .bind(gateway_account_id.as_uuid())
-        .bind(STALE_UNSUBMITTED_HOST_CHARGE_TEXT)
-        .bind(LocalAttemptPolicy::expirable_status_values())
-        .bind(policy.stale_after_seconds())
-        .execute(&mut *transaction)
-        .await;
         let completed = async {
-            if result?.rows_affected() == 0 {
+            crate::host_charges::lock_host_attempts_for_release(
+                &mut transaction,
+                BillingScopeId::new(candidate.billing_scope_id),
+                SubscriberId::new(candidate.subscriber_id),
+                HostChargeTargetId::new(candidate.target_id),
+            )
+            .await?;
+            if crate::host_charges::target_has_unverified_host_charge_reversal(
+                &mut transaction,
+                &crate::host_charges::HostChargeLedgerAdmissionQuery::new(
+                    BillingScopeId::new(candidate.billing_scope_id),
+                    SubscriberId::new(candidate.subscriber_id),
+                    HostChargeTargetId::new(candidate.target_id),
+                    crate::host_charges::HostChargeLedgerAdmissionMode::Release,
+                ),
+            )
+            .await?
+            {
+                return Ok(false);
+            }
+            let result = sqlx::query(concat!(
+                r#"
+                UPDATE billing_payment_attempts AS a
+                SET status = 'failed',
+                    gateway_response_text = $6,
+                    gateway_condition = COALESCE(gateway_condition, 'failed'),
+                    resolved_at = COALESCE(resolved_at, clock_timestamp()),
+                    updated_at = clock_timestamp()
+                WHERE a.id = $1 AND a.billing_scope_id = $2 AND a.subscriber_id = $3
+                    AND a.host_charge_target_id = $4 AND a.gateway_account_id = $5
+                    AND a.attempt_kind = 'host_charge'
+                    AND a.status = ANY($7::text[])
+                    AND a.submitted_at IS NULL
+                    AND "#,
+                include_str!("attempts/stale_attempt_eligible.sql"),
+                r#"
+                    AND a.created_at <= clock_timestamp()
+                        - ($8::bigint * interval '1 second')
+                "#
+            ))
+            .bind(candidate.attempt_id)
+            .bind(candidate.billing_scope_id)
+            .bind(candidate.subscriber_id)
+            .bind(candidate.target_id)
+            .bind(gateway_account_id.as_uuid())
+            .bind(STALE_UNSUBMITTED_HOST_CHARGE_TEXT)
+            .bind(LocalAttemptPolicy::expirable_status_values())
+            .bind(policy.stale_after_seconds())
+            .execute(&mut *transaction)
+            .await?;
+            if result.rows_affected() == 0 {
                 return Ok(false);
             }
             crate::processor_charges::promote_reversal_charges(

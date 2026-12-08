@@ -12,19 +12,60 @@ WHERE (
              AND a.resolved_at IS NOT NULL AND c.charge_role = 'primary'
              AND (a.resolution_code IS NULL OR a.resolution_code = 'subscription_approved_period_expired')))
 ) OR (
+    -- The attempt's own sale has a verified attestation whose final code or time was not projected onto the failed row.
+    a.status = 'failed'
+    AND a.resolution_code IN (
+        'processor_charge_externally_refunded',
+        'processor_charge_externally_voided',
+        'subscription_initial_externally_refunded',
+        'subscription_initial_externally_voided'
+    )
+    AND coalesce(
+        public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id) = r.gateway_transaction_id,
+        c.charge_role = 'primary'
+    )
+    AND c.billing_scope_id = a.billing_scope_id
+    AND c.attempt_kind = a.attempt_kind
+    AND r.final_resolution_code = CASE WHEN a.attempt_kind = 'subscription_initial'
+        THEN CASE r.reversal_kind WHEN 'refund' THEN 'subscription_initial_externally_refunded'
+            WHEN 'void' THEN 'subscription_initial_externally_voided' END
+        ELSE CASE r.reversal_kind WHEN 'refund' THEN 'processor_charge_externally_refunded'
+            WHEN 'void' THEN 'processor_charge_externally_voided' END END
+    AND (a.gateway_account_id, a.gateway_configuration_id, a.gateway_order_id, a.amount_cents, a.currency)
+        = (r.gateway_account_id, r.gateway_configuration_id, r.gateway_order_id, r.amount_cents, r.currency)
+    AND (c.gateway_account_id, c.gateway_order_id, c.amount_cents, c.currency,
+         c.gateway_transaction_id, c.gateway_payment_method_reference, c.gateway_response,
+         c.gateway_response_code, c.gateway_response_text, c.gateway_condition,
+         c.payment_type, c.card_brand, c.card_last4, c.card_exp_month, c.card_exp_year)
+        IS NOT DISTINCT FROM
+        (r.gateway_account_id, r.gateway_order_id, r.amount_cents, r.currency,
+         r.gateway_transaction_id, r.gateway_payment_method_reference, r.gateway_response,
+         r.gateway_response_code, r.gateway_response_text, r.gateway_condition,
+         r.payment_type, r.card_brand, r.card_last4, r.card_exp_month, r.card_exp_year)
+    AND (a.resolution_code IS DISTINCT FROM r.final_resolution_code
+         OR a.resolved_at IS DISTINCT FROM r.attested_at)
+) OR (
     -- A different sale's attestation cannot prove the original transaction's outcome.
     a.status = 'failed' AND a.resolution_code = r.final_resolution_code
-    AND public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id) <> r.gateway_transaction_id
+    AND (public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id) <> r.gateway_transaction_id
+         OR (public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id) IS NULL
+             AND c.charge_role <> 'primary'))
     AND NOT EXISTS (
         SELECT 1 FROM public.billing_external_reversal_attestations own
         JOIN public.billing_processor_charges own_c
             ON own_c.id = own.processor_charge_id AND own_c.attempt_id = a.id
-        WHERE own.attempt_id = a.id AND own.gateway_transaction_id =
-            public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id)
-            AND own.final_resolution_code = a.resolution_code
-            AND a.resolved_at IS NOT DISTINCT FROM own.attested_at
+        WHERE own.attempt_id = a.id
+            AND coalesce(
+                public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id) = own.gateway_transaction_id,
+                own_c.charge_role = 'primary'
+            )
             AND own_c.billing_scope_id = a.billing_scope_id
             AND own_c.attempt_kind = a.attempt_kind
+            AND own.final_resolution_code = CASE WHEN a.attempt_kind = 'subscription_initial'
+                THEN CASE own.reversal_kind WHEN 'refund' THEN 'subscription_initial_externally_refunded'
+                    WHEN 'void' THEN 'subscription_initial_externally_voided' END
+                ELSE CASE own.reversal_kind WHEN 'refund' THEN 'processor_charge_externally_refunded'
+                    WHEN 'void' THEN 'processor_charge_externally_voided' END END
             AND (a.gateway_account_id, a.gateway_configuration_id, a.gateway_order_id, a.amount_cents, a.currency)
                 = (own.gateway_account_id, own.gateway_configuration_id, own.gateway_order_id, own.amount_cents, own.currency)
             AND (own_c.gateway_account_id, own_c.gateway_order_id, own_c.amount_cents, own_c.currency,

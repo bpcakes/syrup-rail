@@ -50,6 +50,41 @@ macro_rules! verified_attestation_sql {
 }
 pub(crate) use verified_attestation_sql;
 
+/// SQL predicate matching `AttemptSaleAttestation::Unverified` on a failed external-reversal row.
+macro_rules! unverified_failed_reversal_sql {
+    ($attempt:literal) => {
+        concat!(
+            "(",
+            $attempt,
+            ".status = 'failed' AND ",
+            $attempt,
+            ".resolution_code IN (",
+            "'processor_charge_externally_refunded', ",
+            "'processor_charge_externally_voided', ",
+            "'subscription_initial_externally_refunded', ",
+            "'subscription_initial_externally_voided')",
+            " AND NOT EXISTS (",
+            "SELECT 1 FROM billing_processor_charges AS verified_c ",
+            "INNER JOIN billing_external_reversal_attestations AS verified_r ON ",
+            $crate::processor_charge_persistence::verified_attestation_sql!(
+                $attempt,
+                "verified_c",
+                "verified_r"
+            ),
+            " WHERE public.billing_canonical_gateway_transaction_id(",
+            "verified_c.gateway_transaction_id) IS NOT NULL",
+            " AND verified_r.final_resolution_code = ",
+            $attempt,
+            ".resolution_code",
+            " AND COALESCE(public.billing_canonical_gateway_transaction_id(",
+            $attempt,
+            ".gateway_transaction_id) = verified_r.gateway_transaction_id, ",
+            "verified_c.charge_role = 'primary')))"
+        )
+    };
+}
+pub(crate) use unverified_failed_reversal_sql;
+
 pub(crate) async fn lock_processor_charge(
     connection: &mut PgConnection,
     charge_id: ProcessorChargeId,
@@ -217,6 +252,23 @@ pub(crate) async fn verify_attested_charge(
     charge: &ProcessorCharge,
 ) -> Result<bool, OperatorReviewError> {
     if !attestation_matches_source(attestation, attempt, charge) {
+        return Ok(false);
+    }
+    let stored_evidence_matches: bool = sqlx::query_scalar(concat!(
+        "SELECT EXISTS (
+            SELECT 1
+            FROM billing_processor_charges AS c
+            INNER JOIN billing_payment_attempts AS a ON a.id = c.attempt_id
+            INNER JOIN billing_external_reversal_attestations AS r
+                ON r.processor_charge_id = c.id
+            WHERE c.id = $1 AND ",
+        verified_attestation_sql!("a", "c", "r"),
+        ")"
+    ))
+    .bind(charge.id().as_uuid())
+    .fetch_one(&mut *connection)
+    .await?;
+    if !stored_evidence_matches {
         return Ok(false);
     }
     sqlx::query(

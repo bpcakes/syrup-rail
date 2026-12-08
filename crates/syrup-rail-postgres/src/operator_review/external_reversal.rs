@@ -263,14 +263,7 @@ async fn insert_attestation(
     attested_at: DateTime<Utc>,
 ) -> Result<(), OperatorReviewError> {
     let identity = attempt.identity();
-    let evidence = charge.evidence();
-    let descriptor = evidence.descriptor();
-    let transaction_id = evidence
-        .transaction_id()
-        .ok_or(OperatorReviewError::InvalidState(
-            "eligible charge is missing transaction identity",
-        ))?;
-    sqlx::query(
+    let inserted = sqlx::query(
         r#"
         INSERT INTO billing_external_reversal_attestations (
             processor_charge_id, attempt_id, actor_id, reversal_kind, reason,
@@ -280,10 +273,21 @@ async fn insert_attestation(
             gateway_payment_method_reference, gateway_response, gateway_response_code,
             gateway_response_text, gateway_condition, payment_type, card_brand,
             card_last4, card_exp_month, card_exp_year, attested_at
-        ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-            $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24
         )
+        SELECT
+            c.id, $2, $3, $4, $5,
+            $6, $7,
+            $8, $9, c.gateway_order_id,
+            c.amount_cents, c.currency, c.gateway_transaction_id,
+            c.gateway_payment_method_reference, c.gateway_response, c.gateway_response_code,
+            c.gateway_response_text, c.gateway_condition, c.payment_type, c.card_brand,
+            c.card_last4, c.card_exp_month, c.card_exp_year, $10
+        FROM billing_processor_charges AS c
+        WHERE c.id = $1
+            AND c.attempt_id = $2
+            AND c.gateway_account_id = $8
+            AND public.billing_canonical_gateway_transaction_id(c.gateway_transaction_id)
+                IS NOT NULL
         "#,
     )
     .bind(charge.id().as_uuid())
@@ -295,27 +299,14 @@ async fn insert_attestation(
     .bind(final_code.as_str())
     .bind(identity.gateway_account_id().as_uuid())
     .bind(identity.gateway_configuration_id().as_uuid())
-    .bind(charge.gateway_order_id().expose())
-    .bind(charge.amount().cents())
-    .bind(charge.amount().currency().as_str())
-    .bind(transaction_id.expose())
-    .bind(
-        evidence
-            .payment_method_reference()
-            .map(|value| value.expose()),
-    )
-    .bind(evidence.response().map(|value| value.expose()))
-    .bind(evidence.response_code().map(|value| value.expose()))
-    .bind(evidence.response_text().map(|value| value.expose()))
-    .bind(evidence.condition().map(|value| value.expose()))
-    .bind(descriptor.payment_type().map(|value| value.expose()))
-    .bind(descriptor.card_brand().map(|value| value.expose()))
-    .bind(descriptor.card_last_four().map(|value| value.expose()))
-    .bind(descriptor.card_exp_month())
-    .bind(descriptor.card_exp_year())
     .bind(attested_at)
     .execute(&mut **transaction)
     .await?;
+    if inserted.rows_affected() != 1 {
+        return Err(OperatorReviewError::InvalidState(
+            "eligible charge is missing transaction identity",
+        ));
+    }
     Ok(())
 }
 

@@ -111,9 +111,13 @@ kind and transaction ID. It verifies the evidence, closes the attempt at the
 recorded time, and checks host release in the same transaction. This also
 settles an expiry park that an older writer left on the wrong transaction.
 
-For a failed attempt, the audit lists historical closures
-under a reversal code where the attestation identifies a different sale and the
-ledger contains no matching attestation for the attempt’s transaction. Use the
+For a failed attempt, if the ledger already contains a verified attestation for
+the attempt’s own sale whose final code or timestamp has not yet been projected
+onto the attempt, the audit returns that charge so replaying
+`attest_external_reversal` repairs the closure directly. Otherwise, it lists
+historical closures under a reversal code where the attestation identifies a
+different sale and no matching attestation exists for the attempt’s
+transaction. Use the
 returned scope, attempt, and charge IDs to review the recorded evidence and
 query the original transaction with the provider. The same historical shape
 can follow a prior decline or an unresolved sale. Preserve the existing

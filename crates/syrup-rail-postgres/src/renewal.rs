@@ -345,12 +345,15 @@ pub async fn renewal_attempt_state(
             ) AS last_rate_limited_at,
             COALESCE(
                 BOOL_OR(
-                    status IN ('pending', 'unknown', 'review_required', 'approved')
-                    AND NOT (
-                        locally_expirable
-                        AND created_at <= clock_timestamp()
-                            - ($8::bigint * interval '1 second')
+                    (
+                        status IN ('pending', 'unknown', 'review_required', 'approved')
+                        AND NOT (
+                            locally_expirable
+                            AND created_at <= clock_timestamp()
+                                - ($8::bigint * interval '1 second')
+                        )
                     )
+                    OR unverified_reversal
                 ),
                 false
             ) AS has_blocking_attempt

@@ -392,49 +392,55 @@ pub async fn reserve_host_charge_in_transaction(
         target_id,
         request.idempotency_key().clone(),
     );
+    let mut savepoint = sqlx::Acquire::begin(&mut **transaction).await?;
     let decision = targets
-        .reserve_target(transaction, &target_reservation)
+        .reserve_target(&mut savepoint, &target_reservation)
         .await?;
     let snapshot = match decision {
         HostChargeReservationDecision::Reserved(snapshot) => snapshot,
         HostChargeReservationDecision::IdempotentContender(snapshot) => {
             let existing = crate::lock_payment_attempt_by_idempotency_in_transaction(
-                transaction,
+                &mut savepoint,
                 identity.billing_scope_id(),
                 identity.subscriber_id(),
                 request.idempotency_key(),
             )
             .await?
             .ok_or(HostChargeStoreError::InvalidState)?;
-            return Ok(
-                if snapshot != reservation.snapshot()
-                    || !host_charge_attempt_matches_reservation_without_required_mode(
-                        &existing,
-                        reservation,
-                    )
-                {
-                    HostChargeReservationOutcome::IdempotencyConflict
-                } else if prepared_replay_required_mode_changed(
+            let outcome = if snapshot != reservation.snapshot()
+                || !host_charge_attempt_matches_reservation_without_required_mode(
                     &existing,
-                    identity.required_gateway_account_mode(),
+                    reservation,
                 ) {
-                    HostChargeReservationOutcome::GatewayAccountModeChanged
-                } else {
-                    HostChargeReservationOutcome::Replay(existing)
-                },
-            );
+                HostChargeReservationOutcome::IdempotencyConflict
+            } else if prepared_replay_required_mode_changed(
+                &existing,
+                identity.required_gateway_account_mode(),
+            ) {
+                HostChargeReservationOutcome::GatewayAccountModeChanged
+            } else {
+                HostChargeReservationOutcome::Replay(existing)
+            };
+            if matches!(outcome, HostChargeReservationOutcome::Replay(_)) {
+                savepoint.commit().await?;
+            } else {
+                savepoint.rollback().await?;
+            }
+            return Ok(outcome);
         }
         HostChargeReservationDecision::Rejected { reason } => {
+            savepoint.rollback().await?;
             return Ok(HostChargeReservationOutcome::Rejected { reason });
         }
     };
     if snapshot != reservation.snapshot() {
+        savepoint.rollback().await?;
         return Ok(HostChargeReservationOutcome::Rejected {
             reason: HostChargeTargetRejection::ChargeChanged,
         });
     }
     if target_has_unverified_host_charge_reversal(
-        transaction,
+        &mut savepoint,
         &HostChargeLedgerAdmissionQuery::new(
             identity.billing_scope_id(),
             identity.subscriber_id(),
@@ -446,6 +452,7 @@ pub async fn reserve_host_charge_in_transaction(
     )
     .await?
     {
+        savepoint.rollback().await?;
         return Ok(HostChargeReservationOutcome::Rejected {
             reason: HostChargeTargetRejection::LedgerUnsafe,
         });
@@ -486,13 +493,13 @@ pub async fn reserve_host_charge_in_transaction(
     .bind(request.billing_contact().email())
     .bind(identity.required_gateway_account_mode().as_str())
     .bind_billing_address(request.billing_contact().address())
-    .execute(&mut **transaction)
+    .execute(&mut *savepoint)
     .await?;
     let attempt_id = if inserted.rows_affected() == 1 {
         identity.attempt_id()
     } else {
         crate::lock_payment_attempt_by_idempotency_in_transaction(
-            transaction,
+            &mut savepoint,
             identity.billing_scope_id(),
             identity.subscriber_id(),
             request.idempotency_key(),
@@ -503,18 +510,21 @@ pub async fn reserve_host_charge_in_transaction(
         .attempt_id()
     };
     let attempt = crate::find_payment_attempt_by_id_in_transaction(
-        transaction,
+        &mut savepoint,
         identity.billing_scope_id(),
         attempt_id,
     )
     .await?
     .ok_or(HostChargeStoreError::InvalidState)?;
     if !host_charge_attempt_matches_reservation_without_required_mode(&attempt, reservation) {
+        savepoint.rollback().await?;
         return Ok(HostChargeReservationOutcome::IdempotencyConflict);
     }
     if prepared_replay_required_mode_changed(&attempt, identity.required_gateway_account_mode()) {
+        savepoint.rollback().await?;
         return Ok(HostChargeReservationOutcome::GatewayAccountModeChanged);
     }
+    savepoint.commit().await?;
     Ok(if inserted.rows_affected() == 1 {
         HostChargeReservationOutcome::Reserved(attempt)
     } else {

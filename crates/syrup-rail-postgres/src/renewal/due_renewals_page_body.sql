@@ -37,12 +37,15 @@ LEFT JOIN LATERAL (
         ) AS last_rate_limited_at,
         COUNT(*) AS attempt_sequence_count,
         BOOL_OR(
-            attempts.status IN ('pending', 'unknown', 'review_required', 'approved')
-            AND NOT (
-                attempts.locally_expirable
-                AND attempts.created_at <= $10::timestamptz
-                    - ($11::bigint * interval '1 second')
+            (
+                attempts.status IN ('pending', 'unknown', 'review_required', 'approved')
+                AND NOT (
+                    attempts.locally_expirable
+                    AND attempts.created_at <= $10::timestamptz
+                        - ($11::bigint * interval '1 second')
+                )
             )
+            OR attempts.unverified_reversal
         ) AS has_blocking_attempt
     FROM attempts_with_local_expiry AS attempts
     WHERE attempts.subscription_id = subscriptions.id

@@ -41,7 +41,9 @@ macro_rules! with_local_expiry {
             "WITH attempts_with_local_expiry AS NOT MATERIALIZED (
                  SELECT a.*, (a.status = ANY(", $statuses, "::text[]) AND a.submitted_at IS NULL AND ",
             include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/attempts/stale_attempt_eligible.sql")),
-            ") AS locally_expirable FROM billing_payment_attempts a) ",
+            ") AS locally_expirable, ",
+            $crate::processor_charge_persistence::unverified_failed_reversal_sql!("a"),
+            " AS unverified_reversal FROM billing_payment_attempts a) ",
             $($query),+
         )
     };
@@ -597,7 +599,7 @@ pub(super) async fn blocking_subscription_charge_attempt_exists_except(
     subscription_id: SubscriptionId,
     excluded_attempt_id: PaymentAttemptId,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(concat!(
         r#"
         SELECT EXISTS (
             SELECT 1
@@ -613,10 +615,13 @@ pub(super) async fn blocking_subscription_charge_attempt_exists_except(
                         attempts.status = 'approved'
                         AND attempts.billing_period_start_at = subscriptions.next_renewal_at
                     )
+                    OR "#,
+        crate::processor_charge_persistence::unverified_failed_reversal_sql!("attempts"),
+        r#"
                 )
         )
         "#,
-    )
+    ))
     .bind(subscription_id.as_uuid())
     .bind(excluded_attempt_id.as_uuid())
     .fetch_one(&mut **transaction)
