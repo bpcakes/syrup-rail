@@ -304,7 +304,7 @@ and transaction orchestration.
   `assert_runtime_schema_v5_compatible` and `assert_runtime_schema_v4_compatible`
   check only their pre-cutover states.
 - Committed SQLx metadata lives in `crates/syrup-rail-postgres/.sqlx`.
-- Use SQLx and SQLx CLI 0.9.0 with Rust 1.94 or later. Regenerate metadata
+- Use SQLx and SQLx CLI 0.9.1 with Rust 1.94 or later. Regenerate metadata
   with `scripts/check-sqlx.sh --prepare` against the current schema v7.
 - Recovery admission relies on the exactly pinned `sqlx-core` transaction-depth
   API to reject nested transactions. Keep this guard and its database tests

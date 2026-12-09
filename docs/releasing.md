@@ -57,7 +57,7 @@ not already available:
 
 ```console
 rustup toolchain install 1.94.0 --profile minimal
-cargo install sqlx-cli --version 0.9.0 --no-default-features --features postgres,rustls
+cargo install sqlx-cli --version 0.9.1 --no-default-features --features postgres,rustls
 cargo install cargo-audit --version 0.22.2 --locked
 ```
 
@@ -79,7 +79,7 @@ scripts/jig check sqlx
 Replace `VERSION` with the exact stable semantic version recorded in the
 workspace, such as `0.7.0`. The advisory check follows
 [`security/dependency-advisories.md`](security/dependency-advisories.md).
-Use SQLx CLI 0.9.0 for both metadata preparation and checks. To regenerate
+Use SQLx CLI 0.9.1 for both metadata preparation and checks. To regenerate
 metadata against the disposable PostgreSQL 18 schema-v7 database, run
 `scripts/check-sqlx.sh --prepare` and review the `.sqlx` diff.
 The test and SQLx gates use `scripts/with-test-postgres.py` to provision a
