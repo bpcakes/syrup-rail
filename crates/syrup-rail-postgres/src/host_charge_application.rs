@@ -763,16 +763,13 @@ async fn resolve_host_charge_non_approved(
             None,
         )
     } else {
-        let released = targets
-            .apply_transition(
-                &mut transaction,
-                transition(HostChargeTargetTransitionKind::ReleasedBeforeSubmission),
-            )
-            .await?;
-        (
-            lock_host_charge_for_resolution(&mut transaction, reservation).await?,
-            Some(released),
+        unknown::apply_release_before_submission(
+            &mut transaction,
+            targets,
+            reservation,
+            effective_at,
         )
+        .await?
     };
     let reconciled = reconcile_non_approved_evidence(&attempt, evidence);
     let diagnostics = reconciled.identity_conflict_diagnostics();

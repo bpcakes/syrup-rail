@@ -450,21 +450,18 @@ where
                     AND attempts.plan_key = $3
                     AND attempts.attempt_kind = 'subscription_initial'
                     AND (
-                        attempts.status IN ('pending', 'unknown')
+                        attempts.unverified_reversal
                         OR (
-                            attempts.status = 'review_required'
-                            AND attempts.resolution_code IS DISTINCT FROM
-                                'subscription_initial_current_subscription_conflict'
+                            (attempts.status IN ('pending', 'unknown')
+                                OR (attempts.status = 'review_required'
+                                    AND attempts.resolution_code IS DISTINCT FROM
+                                        'subscription_initial_current_subscription_conflict'))
+                            AND NOT (attempts.locally_expirable
+                                AND attempts.created_at <= clock.observed_at - ($5::bigint * interval '1 second'))
                         )
                     )
-                    AND NOT (
-                        attempts.locally_expirable
-                        AND attempts.created_at <= clock.observed_at
-                            - ($5::bigint * interval '1 second')
-                    )
                     AND NOT EXISTS (
-                        SELECT 1
-                        FROM billing_subscriptions later_subscription
+                        SELECT 1 FROM billing_subscriptions later_subscription
                         WHERE later_subscription.billing_scope_id = attempts.billing_scope_id
                             AND later_subscription.subscriber_id = attempts.subscriber_id
                             AND later_subscription.plan_key = attempts.plan_key
@@ -472,18 +469,14 @@ where
                     )
             ) AS blocking_initial_attempt,
             EXISTS (
-                SELECT 1
-                FROM attempts_with_local_expiry attempts
+                SELECT 1 FROM attempts_with_local_expiry attempts
                 WHERE attempts.subscription_id = paid.id
-                    AND attempts.attempt_kind IN (
-                        'subscription_renewal',
-                        'subscription_recovery'
-                    )
-                    AND attempts.status IN ('pending', 'unknown', 'review_required')
-                    AND NOT (
-                        attempts.locally_expirable
-                        AND attempts.created_at <= clock.observed_at
-                            - ($6::bigint * interval '1 second')
+                    AND attempts.attempt_kind IN ('subscription_renewal', 'subscription_recovery')
+                    AND (
+                        attempts.unverified_reversal
+                        OR (attempts.status IN ('pending', 'unknown', 'review_required')
+                            AND NOT (attempts.locally_expirable
+                                AND attempts.created_at <= clock.observed_at - ($6::bigint * interval '1 second')))
                     )
             ) AS pending_recovery_confirmation,
             saved.id AS saved_claim_id,

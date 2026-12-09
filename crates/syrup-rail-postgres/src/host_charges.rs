@@ -413,6 +413,22 @@ pub async fn reserve_host_charge_in_transaction(
                     reservation,
                 ) {
                 HostChargeReservationOutcome::IdempotencyConflict
+            } else if target_has_unverified_host_charge_reversal(
+                &mut savepoint,
+                &HostChargeLedgerAdmissionQuery::new(
+                    identity.billing_scope_id(),
+                    identity.subscriber_id(),
+                    target_id,
+                    HostChargeLedgerAdmissionMode::Reserve {
+                        idempotency_key: request.idempotency_key().clone(),
+                    },
+                ),
+            )
+            .await?
+            {
+                HostChargeReservationOutcome::Rejected {
+                    reason: HostChargeTargetRejection::LedgerUnsafe,
+                }
             } else if prepared_replay_required_mode_changed(
                 &existing,
                 identity.required_gateway_account_mode(),

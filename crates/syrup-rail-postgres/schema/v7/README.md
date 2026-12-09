@@ -115,9 +115,10 @@ For a failed attempt, if the ledger already contains a verified attestation for
 the attempt’s own sale whose final code or timestamp has not yet been projected
 onto the attempt, the audit returns that charge so replaying
 `attest_external_reversal` repairs the closure directly. Otherwise, it lists
-historical closures under a reversal code where the attestation identifies a
-different sale and no matching attestation exists for the attempt’s
-transaction. Use the
+historical closures under a reversal code that lack a verified attestation for
+the attempt’s transaction—either because the attestation identifies a different
+sale or because its stored evidence snapshot does not match the charge and
+attempt. Use the
 returned scope, attempt, and charge IDs to review the recorded evidence and
 query the original transaction with the provider. The same historical shape
 can follow a prior decline or an unresolved sale. Preserve the existing

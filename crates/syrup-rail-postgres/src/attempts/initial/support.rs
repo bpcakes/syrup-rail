@@ -109,7 +109,7 @@ pub(super) async fn blocking_initial_attempt_exists(
     subscriber_id: SubscriberId,
     plan_key: &PlanKey,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(concat!(
         r#"
         SELECT EXISTS (
             SELECT 1 FROM billing_payment_attempts
@@ -122,10 +122,15 @@ pub(super) async fn blocking_initial_attempt_exists(
                         AND resolution_code IS DISTINCT FROM
                             'subscription_initial_current_subscription_conflict'
                     )
+                    OR "#,
+        crate::processor_charge_persistence::unverified_failed_reversal_sql!(
+            "billing_payment_attempts"
+        ),
+        r#"
                 )
         )
         "#,
-    )
+    ))
     .bind(billing_scope_id.as_uuid())
     .bind(subscriber_id.as_uuid())
     .bind(plan_key.as_str())

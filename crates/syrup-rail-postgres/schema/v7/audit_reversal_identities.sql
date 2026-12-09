@@ -45,11 +45,16 @@ WHERE (
     AND (a.resolution_code IS DISTINCT FROM r.final_resolution_code
          OR a.resolved_at IS DISTINCT FROM r.attested_at)
 ) OR (
-    -- A different sale's attestation cannot prove the original transaction's outcome.
-    a.status = 'failed' AND a.resolution_code = r.final_resolution_code
-    AND (public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id) <> r.gateway_transaction_id
-         OR (public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id) IS NULL
-             AND c.charge_role <> 'primary'))
+    -- No verified own-sale attestation exists for this failed reversal closure
+    -- (either the attestation identifies another sale, or its stored evidence
+    -- does not match the charge and attempt).
+    a.status = 'failed'
+    AND a.resolution_code IN (
+        'processor_charge_externally_refunded',
+        'processor_charge_externally_voided',
+        'subscription_initial_externally_refunded',
+        'subscription_initial_externally_voided'
+    )
     AND NOT EXISTS (
         SELECT 1 FROM public.billing_external_reversal_attestations own
         JOIN public.billing_processor_charges own_c

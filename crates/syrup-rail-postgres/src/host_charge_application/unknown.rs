@@ -91,6 +91,56 @@ pub(super) async fn lock_target_and_attempt(
     lock_host_charge_for_resolution(connection, reservation).await
 }
 
+pub(super) async fn apply_release_before_submission(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    targets: &dyn HostChargeTargetStore,
+    reservation: &HostChargeReservation,
+    effective_at: DateTime<Utc>,
+) -> Result<(PaymentAttempt, Option<HostChargeTargetTransitionOutcome>), HostChargeApplicationError>
+{
+    let identity = reservation.identity();
+    let target_id = reservation.snapshot().target_id();
+    let mut savepoint = sqlx::Acquire::begin(&mut **transaction).await?;
+    let released = targets
+        .apply_transition(
+            &mut savepoint,
+            HostChargeTargetTransition::new(
+                identity.billing_scope_id(),
+                identity.subscriber_id(),
+                identity.attempt_id(),
+                target_id,
+                HostChargeTargetTransitionKind::ReleasedBeforeSubmission,
+                effective_at,
+            ),
+        )
+        .await?;
+    crate::host_charges::lock_host_attempts_for_release(
+        &mut savepoint,
+        identity.billing_scope_id(),
+        identity.subscriber_id(),
+        target_id,
+    )
+    .await?;
+    if crate::host_charges::target_has_unverified_host_charge_reversal(
+        &mut savepoint,
+        &crate::HostChargeLedgerAdmissionQuery::new(
+            identity.billing_scope_id(),
+            identity.subscriber_id(),
+            target_id,
+            crate::HostChargeLedgerAdmissionMode::Release,
+        ),
+    )
+    .await?
+    {
+        savepoint.rollback().await?;
+        let attempt = lock_host_charge_for_resolution(transaction, reservation).await?;
+        return Ok((attempt, None));
+    }
+    let attempt = lock_host_charge_for_resolution(&mut savepoint, reservation).await?;
+    savepoint.commit().await?;
+    Ok((attempt, Some(released)))
+}
+
 pub(super) async fn release_attested_sale(
     connection: &mut PgConnection,
     targets: &dyn HostChargeTargetStore,

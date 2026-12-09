@@ -158,7 +158,8 @@ pub async fn host_charge_ledger_admission(
              SELECT billing_host_charge_ledger_admission($1, $2, $3, $4, $5, $6) AS decision
          )
          SELECT CASE
-             WHEN base.decision = 'safe' AND {UNVERIFIED_HOST_REVERSAL_EXISTS_SQL} THEN 'unsafe'
+             WHEN base.decision IN ('safe', 'idempotent_contender')
+                 AND {UNVERIFIED_HOST_REVERSAL_EXISTS_SQL} THEN 'unsafe'
              ELSE base.decision
          END
          FROM base"

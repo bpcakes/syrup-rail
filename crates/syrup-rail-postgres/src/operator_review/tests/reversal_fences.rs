@@ -217,11 +217,27 @@ async fn unverified_renewal_reversal_blocks_due_dispatch_renewal_recovery_and_de
         ));
         tx.rollback().await?;
 
-        // Check recovery admission under past_due and deletion admission once canceled.
+        // Check recovery admission and entitlement guidance under past_due, and deletion once canceled.
         sqlx::query("UPDATE billing_subscriptions SET status = 'past_due' WHERE id = $1")
             .bind(subscription_id)
             .execute(&database.pool)
             .await?;
+        let past_due_entitlement = crate::entitlement(
+            &database.pool,
+            &syrup_rail::EntitlementQuery::new(
+                BillingScopeId::new(account.billing_scope_id),
+                SubscriberId::new(subscriber_id),
+                PlanKey::new("test_plan")?,
+            ),
+        )
+        .await?;
+        assert!(matches!(
+            past_due_entitlement,
+            syrup_rail::Entitlement::PastDue {
+                next_action: syrup_rail::PastDueAction::ConfirmRecoveryPayment,
+                ..
+            }
+        ));
         let mut tx = database.pool.begin().await?;
         let recovery_cmd = RecoverSubscriptionPayment::new(
             SubscriptionPaymentContext::new(
@@ -642,6 +658,87 @@ async fn audit_returns_own_sale_charge_id_when_later_void_was_not_projected_onto
         .fetch_all(&database.pool)
         .await?;
         assert!(audit_after.is_empty());
+
+        // A same-sale failed closure whose attestation fails raw stored-evidence verification
+        // must still be surfaced by the cutover audit for investigation.
+        let mismatch_attempt = Uuid::now_v7();
+        let mismatch_charge = Uuid::now_v7();
+        let mismatch_order = format!("host-order-{}", mismatch_attempt.simple());
+        sqlx::query(
+            "INSERT INTO billing_payment_attempts (
+                required_gateway_account_mode, id, billing_scope_id, subscriber_id,
+                host_charge_target_id, attempt_kind, status, idempotency_key,
+                request_fingerprint, amount_cents, currency, gateway_account_id,
+                gateway_configuration_id, gateway_order_id, gateway_transaction_id,
+                submitted_at, resolved_at, resolution_code
+            ) VALUES (
+                'live', $1, $2, $3, $4, 'host_charge', 'failed', 'idem-aud-mismatch',
+                'fp-aud-mismatch', 500, 'USD', $5, $6, $7, 'txn-aud-mismatch',
+                $8, $8, 'processor_charge_externally_refunded'
+            )",
+        )
+        .bind(mismatch_attempt)
+        .bind(account.billing_scope_id)
+        .bind(subscriber_id)
+        .bind(Uuid::now_v7())
+        .bind(account.gateway_account_id)
+        .bind(account.gateway_configuration_id)
+        .bind(&mismatch_order)
+        .bind(t1)
+        .execute(&database.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO billing_processor_charges (
+                id, attempt_id, billing_scope_id, gateway_account_id, gateway_order_id,
+                gateway_transaction_id, gateway_response_text, charge_role, progression_state,
+                state_code, externally_reversed_at, observed_at, attempt_kind,
+                host_charge_target_id, amount_cents, currency
+            ) VALUES (
+                $1, $2, $3, $4, $5, 'txn-aud-mismatch', 'Sale  approved', 'primary',
+                'externally_reversed', 'processor_charge_external_reversal_required',
+                $6, $6, 'host_charge', $7, 500, 'USD'
+            )",
+        )
+        .bind(mismatch_charge)
+        .bind(mismatch_attempt)
+        .bind(account.billing_scope_id)
+        .bind(account.gateway_account_id)
+        .bind(&mismatch_order)
+        .bind(t1)
+        .bind(Uuid::now_v7())
+        .execute(&database.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO billing_external_reversal_attestations (
+                processor_charge_id, attempt_id, actor_id, reversal_kind, reason,
+                prior_resolution_code, final_resolution_code, gateway_account_id,
+                gateway_configuration_id, gateway_order_id, amount_cents, currency,
+                gateway_transaction_id, gateway_response_text, attested_at
+            ) VALUES (
+                $1, $2, $3, 'refund', 'whitespace mismatch',
+                'processor_charge_external_reversal_required',
+                'processor_charge_externally_refunded', $4, $5, $6, 500, 'USD',
+                'txn-aud-mismatch', 'Sale approved', $7
+            )",
+        )
+        .bind(mismatch_charge)
+        .bind(mismatch_attempt)
+        .bind(actor.as_uuid())
+        .bind(account.gateway_account_id)
+        .bind(account.gateway_configuration_id)
+        .bind(&mismatch_order)
+        .bind(t1)
+        .execute(&database.pool)
+        .await?;
+        let audit_mismatch: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(include_str!(
+            "../../../schema/v7/audit_reversal_identities.sql"
+        ))
+        .fetch_all(&database.pool)
+        .await?;
+        assert_eq!(
+            audit_mismatch,
+            vec![(account.billing_scope_id, mismatch_attempt, mismatch_charge)]
+        );
         let _ = CurrencyCode::new("USD")?;
         Ok::<_, Box<dyn Error>>(())
     }
