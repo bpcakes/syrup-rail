@@ -10,9 +10,9 @@ syrup-rail = "0.7.0"
 syrup-rail-postgres = "0.7.0"
 ```
 
-Requires Rust 1.94 and SQLx 0.9.0. Host SQLx types must come from 0.9.0;
+Requires Rust 1.94 and SQLx 0.9.1. Host SQLx types must come from 0.9.1;
 0.8 pools, connections, transactions, and errors are not interchangeable.
-Upgrade the host's SQLx CLI to 0.9.0 and regenerate its query metadata.
+Upgrade the host's SQLx CLI to 0.9.1 and regenerate its query metadata.
 Version 0.7.0 records the provider's AVS result in the v7
 `billing_payment_attempts.gateway_avs_response` column, so an existing v6 host
 commits the online v7 upgrade before deploying it. Schema v6 artifacts are
