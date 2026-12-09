@@ -284,9 +284,7 @@ pub(crate) async fn attestation_for_sale(
         .await
         .map_err(map_operator_error)?
     {
-        return Err(ProcessorChargeStoreError::InvalidState(
-            INVALID_CHARGE_STATE,
-        ));
+        return Ok(None);
     }
     Ok(Some(attestation))
 }
@@ -527,8 +525,8 @@ pub(crate) async fn promote_reversal_charges(
             .await
             .map_err(reversal_storage_error)?;
     }
-    sqlx::query(
-            "UPDATE billing_processor_charges AS c
+    sqlx::query(concat!(
+        "UPDATE billing_processor_charges AS c
              SET progression_state = 'external_reversal_required',
                  state_code = CASE WHEN charge_role = 'additional'
                      THEN 'additional_approved_charge_identified' ELSE 'processor_charge_external_reversal_required' END,
@@ -543,11 +541,13 @@ pub(crate) async fn promote_reversal_charges(
                       OR public.billing_canonical_gateway_transaction_id(c.gateway_transaction_id)
                          <> public.billing_canonical_gateway_transaction_id(a.gateway_transaction_id))
                  AND c.progression_state IN ('pending', 'reconciliation_required')
-                 AND NOT EXISTS (SELECT 1 FROM billing_external_reversal_attestations r WHERE r.processor_charge_id = c.id)",
-        )
-        .bind(attempts)
-        .execute(connection)
-        .await?;
+                 AND NOT EXISTS (SELECT 1 FROM billing_external_reversal_attestations r WHERE ",
+        crate::processor_charge_persistence::verified_attestation_sql!("a", "c", "r"),
+        ")",
+    ))
+    .bind(attempts)
+    .execute(connection)
+    .await?;
     Ok(())
 }
 
@@ -603,7 +603,7 @@ async fn transition_processor_charge(
         .iter()
         .map(|progression| progression.as_str())
         .collect::<Vec<_>>();
-    let row = sqlx::query(
+    let row = sqlx::query(concat!(
         r#"
         UPDATE billing_processor_charges
         SET progression_state = $3,
@@ -621,8 +621,16 @@ async fn transition_processor_charge(
             updated_at = clock_timestamp()
         WHERE id = $1 AND progression_state = ANY($2::text[])
             AND NOT EXISTS (
-                SELECT 1 FROM billing_external_reversal_attestations r WHERE r.processor_charge_id = $1
-                AND ($3 <> 'externally_reversed' OR $4 IS DISTINCT FROM r.prior_resolution_code)
+                SELECT 1 FROM billing_external_reversal_attestations r
+                JOIN billing_payment_attempts a ON a.id = billing_processor_charges.attempt_id
+                WHERE ($3 <> 'externally_reversed' OR $4 IS DISTINCT FROM r.prior_resolution_code)
+                AND "#,
+        crate::processor_charge_persistence::verified_attestation_sql!(
+            "a",
+            "billing_processor_charges",
+            "r"
+        ),
+        r#"
             )
             AND (
                 $3 <> ALL(ARRAY['external_reversal_required'::text, 'externally_reversed'::text])
@@ -647,7 +655,7 @@ async fn transition_processor_charge(
             gateway_condition, payment_type, card_brand, card_last4,
             card_exp_month, card_exp_year, observed_at
         "#,
-    )
+    ))
     .bind(charge_id.as_uuid())
     .bind(expected_progressions)
     .bind(progression.as_str())

@@ -231,7 +231,7 @@ pub(crate) async fn restore_attested_charge(
     .await?
     .ok_or(OperatorReviewError::InvalidState(INVALID_OPERATOR_STATE))?;
     if !verify_attested_charge(connection, &attestation, &attempt, &charge).await? {
-        return Err(OperatorReviewError::InvalidState(INVALID_OPERATOR_STATE));
+        return Ok(None);
     }
     parse_charge_state_code(attestation.prior_resolution_code()).map(Some)
 }

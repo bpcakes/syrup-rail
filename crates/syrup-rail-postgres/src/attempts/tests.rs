@@ -345,6 +345,43 @@ async fn unverified_initial_reversal_blocks_fresh_enrollment_and_guides_confirma
         let other_charge_id = Uuid::now_v7();
         let own_charge_id = Uuid::now_v7();
         let actor = syrup_rail::ActorId::new(Uuid::now_v7());
+        // Park the first attempt in an ordinary failed state briefly so we can
+        // materialize a real prepared sibling attempt (simulating a pre-upgrade
+        // node that reserved while the failed reversal was not yet fenced).
+        sqlx::query(
+            "UPDATE billing_payment_attempts
+             SET status = 'failed', resolved_at = clock_timestamp()
+             WHERE id = $1",
+        )
+        .bind(first_attempt_id)
+        .execute(&database.pool)
+        .await?;
+        let prepared_attempt_id = Uuid::now_v7();
+        let prepared_cmd = enrollment_command(
+            account,
+            subscriber_id,
+            prepared_attempt_id,
+            "idem-init-prepared",
+            full_price("pro", 1_000),
+        );
+        let prepared_reservation = SubscriptionEnrollmentReservation::from_command(
+            &prepared_cmd,
+            &gateway,
+            GatewayAccountMode::Live,
+        )?;
+        let mut tx = database.pool.begin().await?;
+        let SubscriptionEnrollmentReservationOutcome::Reserved(_) =
+            reserve_subscription_enrollment_in_transaction(
+                &mut tx,
+                &TestOfferStore,
+                &prepared_reservation,
+            )
+            .await?
+        else {
+            return Err("expected prepared sibling reservation".into());
+        };
+        tx.commit().await?;
+
         sqlx::query(
             "UPDATE billing_payment_attempts
              SET status = 'failed', submitted_at = clock_timestamp(),
@@ -439,6 +476,38 @@ async fn unverified_initial_reversal_blocks_fresh_enrollment_and_guides_confirma
             SubscriptionEnrollmentReservationOutcome::Rejected(
                 SubscriptionEnrollmentReservationRejection::AttemptInProgress
             )
+        ));
+
+        let mut tx = database.pool.begin().await?;
+        let prepared_replay = reserve_subscription_enrollment_in_transaction(
+            &mut tx,
+            &TestOfferStore,
+            &prepared_reservation,
+        )
+        .await?;
+        tx.rollback().await?;
+        assert!(matches!(
+            prepared_replay,
+            SubscriptionEnrollmentReservationOutcome::Rejected(
+                SubscriptionEnrollmentReservationRejection::AttemptInProgress
+            )
+        ));
+
+        let mut tx = database.pool.begin().await?;
+        let blocked_admission = admit_subscription_enrollment_submission_in_transaction(
+            &mut tx,
+            &TestOfferStore,
+            &prepared_reservation,
+        )
+        .await?;
+        tx.commit().await?;
+        assert!(matches!(
+            blocked_admission,
+            SubscriptionEnrollmentSubmissionOutcome::Rejected {
+                ref attempt,
+                reason: SubscriptionEnrollmentSubmissionRejection::BillingStateChanged,
+            } if attempt.identity().attempt_id().as_uuid() == &prepared_attempt_id
+                && attempt.status() == PaymentAttemptStatus::Failed
         ));
 
         // Attesting the original sale clears both the entitlement guidance and admission blocker.

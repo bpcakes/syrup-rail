@@ -109,11 +109,29 @@ pub(super) async fn blocking_initial_attempt_exists(
     subscriber_id: SubscriberId,
     plan_key: &PlanKey,
 ) -> Result<bool, sqlx::Error> {
+    blocking_initial_attempt_exists_except(
+        transaction,
+        billing_scope_id,
+        subscriber_id,
+        plan_key,
+        PaymentAttemptId::new(Uuid::nil()),
+    )
+    .await
+}
+
+pub(super) async fn blocking_initial_attempt_exists_except(
+    transaction: &mut Transaction<'_, Postgres>,
+    billing_scope_id: BillingScopeId,
+    subscriber_id: SubscriberId,
+    plan_key: &PlanKey,
+    excluded_attempt_id: PaymentAttemptId,
+) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(concat!(
         r#"
         SELECT EXISTS (
             SELECT 1 FROM billing_payment_attempts
             WHERE billing_scope_id = $1 AND subscriber_id = $2 AND plan_key = $3
+                AND id <> $4
                 AND attempt_kind = 'subscription_initial'
                 AND (
                     status IN ('pending', 'unknown')
@@ -134,6 +152,7 @@ pub(super) async fn blocking_initial_attempt_exists(
     .bind(billing_scope_id.as_uuid())
     .bind(subscriber_id.as_uuid())
     .bind(plan_key.as_str())
+    .bind(excluded_attempt_id.as_uuid())
     .fetch_one(&mut **transaction)
     .await
 }
