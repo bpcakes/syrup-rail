@@ -20,17 +20,18 @@ use std::{sync::Arc, time::Duration};
 use async_trait::async_trait;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use syrup_rail::{
-    BillingEvent, BillingEventSubject, CancelSubscription, CancelSubscriptionOutcome,
+    ApprovalPark, BillingEvent, BillingEventSubject, CancelSubscription, CancelSubscriptionOutcome,
     ChangeSubscriptionPastDueAccess, ClearSubscriptionDiscount, EndUserMutationAdmission,
     EnrollSubscription, EntitlementGuard, GatewayAccountMode, GatewayResolver, PaymentAttemptId,
     PaymentAttemptStatus, RenewalDispatchPage, RenewalDispatchPageCursor,
     RetireExpiredSubscriptionPeriod, SubscriptionBillingPortalQuery,
     SubscriptionBillingPortalSnapshot, SubscriptionDiscountClaim, SubscriptionDiscountClaimOutcome,
-    SubscriptionDiscountClearOutcome, SubscriptionEnrollmentExpectedTerms, SubscriptionId,
-    SubscriptionPastDueAccessChangeOutcome, SubscriptionPaymentContext,
-    SubscriptionPaymentHistoryCursor, SubscriptionPaymentHistoryPage,
-    SubscriptionPaymentHistoryPageLimit, SubscriptionPeriodExpiryPolicy,
-    SubscriptionPeriodRetirementOutcome, SubscriptionRecoveryReservation,
+    SubscriptionDiscountClearOutcome, SubscriptionEnrollmentExpectedTerms,
+    SubscriptionEnrollmentPaymentResult, SubscriptionId, SubscriptionPastDueAccessChangeOutcome,
+    SubscriptionPaymentContext, SubscriptionPaymentHistoryCursor, SubscriptionPaymentHistoryPage,
+    SubscriptionPaymentHistoryPageLimit, SubscriptionPaymentOutcome,
+    SubscriptionPeriodExpiryPolicy, SubscriptionPeriodRetirementOutcome,
+    SubscriptionRecoveryReservation,
 };
 use syrup_rail_postgres::{
     AdmittedEntitlementWriteTransaction, BillingEventWriteError, BillingTransaction,
@@ -287,21 +288,58 @@ impl BillingTransaction for HostTransaction {
 
 /// Product-facing interpretation of a durable enrollment result.
 ///
-/// Only `Activated` grants subscription access. Unknown or review-required
-/// evidence stays confirmation-pending until reconciliation applies it.
+/// `PaymentApplied` acknowledges the original enrollment payment. Authorize
+/// current access from the entitlement projection. Unknown, submitted-pending, or
+/// non-parked `ReviewRequired` attempts stay `ConfirmationPending` until
+/// reconciliation or operator review resolves them. Approvals parked for
+/// external reversal can still activate if an enrollment conflict clears and
+/// reconciliation applies the approval. Expired periods stay parked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EnrollmentDecision {
-    Activated {
+    PaymentApplied {
         attempt_id: PaymentAttemptId,
         subscription_id: SubscriptionId,
     },
     ConfirmationPending {
         attempt_id: PaymentAttemptId,
     },
+    ParkedApproval {
+        attempt_id: PaymentAttemptId,
+        reason: ApprovalPark,
+    },
     NotActivated {
         attempt_id: PaymentAttemptId,
         status: PaymentAttemptStatus,
     },
+}
+
+/// Maps a canonical [`SubscriptionEnrollmentPaymentResult`] exhaustively onto
+/// the host's product-facing [`EnrollmentDecision`].
+pub fn classify_enrollment_result(
+    result: &SubscriptionEnrollmentPaymentResult,
+) -> syrup_rail::PaymentDecision<EnrollmentDecision> {
+    let attempt_id = result.attempt().identity().attempt_id();
+    result.decision().map(|outcome| match outcome {
+        SubscriptionPaymentOutcome::Applied(subscription) => EnrollmentDecision::PaymentApplied {
+            attempt_id,
+            subscription_id: subscription.id(),
+        },
+        SubscriptionPaymentOutcome::ConfirmationPending => {
+            EnrollmentDecision::ConfirmationPending { attempt_id }
+        }
+        SubscriptionPaymentOutcome::ParkedApproval(reason) => {
+            EnrollmentDecision::ParkedApproval { attempt_id, reason }
+        }
+        SubscriptionPaymentOutcome::Prepared
+        | SubscriptionPaymentOutcome::ReservationExpired
+        | SubscriptionPaymentOutcome::StoppedBeforeSubmission { .. }
+        | SubscriptionPaymentOutcome::Declined
+        | SubscriptionPaymentOutcome::ExternallyReversed { .. }
+        | SubscriptionPaymentOutcome::Failed { .. } => EnrollmentDecision::NotActivated {
+            attempt_id,
+            status: result.attempt().status(),
+        },
+    })
 }
 
 /// Conservative automatic-retry action for a failed authorized billing
@@ -353,25 +391,11 @@ pub async fn enroll_authorized_subscriber(
     service: &SubscriptionBillingService,
     payment: SubscriptionPaymentContext,
     expected_terms: SubscriptionEnrollmentExpectedTerms,
-) -> Result<EnrollmentDecision, SubscriptionBillingServiceError> {
+) -> Result<syrup_rail::PaymentDecision<EnrollmentDecision>, SubscriptionBillingServiceError> {
     let result = service
         .enroll(EnrollSubscription::new(payment, expected_terms))
         .await?;
-    let attempt_id = result.attempt().identity().attempt_id();
-
-    if let Some(subscription) = result.subscription() {
-        return Ok(EnrollmentDecision::Activated {
-            attempt_id,
-            subscription_id: subscription.id(),
-        });
-    }
-    if result.is_confirmation_pending() {
-        return Ok(EnrollmentDecision::ConfirmationPending { attempt_id });
-    }
-    Ok(EnrollmentDecision::NotActivated {
-        attempt_id,
-        status: result.status(),
-    })
+    Ok(classify_enrollment_result(&result))
 }
 
 /// Cancels an exact subscription that the host has already authorized for its
@@ -492,3 +516,210 @@ pub async fn read_renewal_dispatch_page(
 }
 
 fn main() {}
+
+#[cfg(test)]
+mod decision_tests {
+    use chrono::{TimeZone, Utc};
+    use syrup_rail::{
+        BillingContactSnapshot, BillingPeriod, BillingScopeId, ChargeAmount, CurrencyCode,
+        DunningExhaustion, DunningSchedule, GatewayAccountId, GatewayConfigurationId,
+        GatewayDiagnostic, GatewayOrderId, GatewayPaymentDescriptor, GatewayPaymentOutcome,
+        GatewayPaymentStatus, GatewayTransactionId, IdempotencyKey, Money, PastDueAccessPolicy,
+        PaymentAttempt, PaymentAttemptFingerprint, PaymentAttemptIdentity, PaymentAttemptLifecycle,
+        PaymentAttemptRequest, PaymentAttemptState, PaymentAttemptTarget, PaymentAttemptTimestamps,
+        PaymentMethodId, PaymentResolutionCode, PlanKey, ProcessorEvidence,
+        RecurringSubscriptionTerms, RenewalFailurePolicy, SubscriberId, Subscription,
+        SubscriptionEnrollmentTermsVersion, SubscriptionInitialApplication, SubscriptionOffer,
+        SubscriptionPeriodRule, SubscriptionPhase, SubscriptionStart, SubscriptionStatus,
+    };
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn test_attempt(
+        status: PaymentAttemptStatus,
+        submitted_at: Option<chrono::DateTime<Utc>>,
+        resolution_code: Option<PaymentResolutionCode>,
+    ) -> PaymentAttempt {
+        let t0 = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 2).unwrap();
+        let application = (status == PaymentAttemptStatus::Approved).then(|| {
+            SubscriptionInitialApplication::new(
+                Some(SubscriptionId::new(Uuid::from_u128(6))),
+                PaymentMethodId::new(Uuid::from_u128(7)),
+            )
+        });
+        let offer = SubscriptionOffer::new(
+            PlanKey::new("pro").unwrap(),
+            RecurringSubscriptionTerms::new(
+                ChargeAmount::new(1_000, CurrencyCode::new("USD").unwrap()).unwrap(),
+                SubscriptionPeriodRule::calendar_months(1).unwrap(),
+            ),
+            SubscriptionStart::RecurringImmediately,
+            RenewalFailurePolicy::new(
+                DunningSchedule::default(),
+                DunningExhaustion::RemainPastDue,
+                PastDueAccessPolicy::SuspendImmediately,
+            ),
+        )
+        .unwrap();
+        PaymentAttempt::new(
+            PaymentAttemptIdentity::new(
+                PaymentAttemptId::new(Uuid::from_u128(1)),
+                BillingScopeId::new(Uuid::from_u128(2)),
+                SubscriberId::new(Uuid::from_u128(3)),
+                GatewayAccountId::new(Uuid::from_u128(4)),
+                GatewayConfigurationId::new(Uuid::from_u128(5)),
+                GatewayAccountMode::Live,
+            ),
+            PaymentAttemptRequest::new(
+                PaymentAttemptTarget::SubscriptionInitial {
+                    terms_version: SubscriptionEnrollmentTermsVersion::V2,
+                    offer,
+                    discount: None,
+                    application,
+                },
+                IdempotencyKey::new("host-example-idempotency").unwrap(),
+                PaymentAttemptFingerprint::new("host-example-fingerprint").unwrap(),
+                Money::new(1_000, CurrencyCode::new("USD").unwrap()).unwrap(),
+                GatewayOrderId::from_correlation("host-example-order").unwrap(),
+                BillingContactSnapshot::new(None, None),
+            ),
+            PaymentAttemptState::new(
+                status,
+                resolution_code,
+                ProcessorEvidence::default(),
+                PaymentAttemptLifecycle::default(),
+                PaymentAttemptTimestamps::new(
+                    submitted_at,
+                    status.is_terminal().then_some(t2),
+                    (status == PaymentAttemptStatus::ReviewRequired).then_some(t2),
+                    t0,
+                    t2,
+                ),
+            ),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn classify_enrollment_result_routes_pending_parked_and_terminal_states() {
+        let attempt_id = PaymentAttemptId::new(Uuid::from_u128(1));
+        let subscription_id = SubscriptionId::new(Uuid::from_u128(6));
+        let starts_at = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 0).unwrap();
+        let renews_at = Utc.with_ymd_and_hms(2026, 9, 1, 0, 0, 0).unwrap();
+        let submitted_at = Utc.with_ymd_and_hms(2026, 8, 1, 0, 0, 1).unwrap();
+
+        let subscription = Subscription::new(
+            subscription_id,
+            PlanKey::new("pro").unwrap(),
+            SubscriptionStatus::Active,
+            SubscriptionPhase::Recurring,
+            GatewayAccountMode::Live,
+            PaymentMethodId::new(Uuid::from_u128(7)),
+            ChargeAmount::new(1_000, CurrencyCode::new("USD").unwrap()).unwrap(),
+            SubscriptionPeriodRule::calendar_months(1).unwrap(),
+            RenewalFailurePolicy::new(
+                DunningSchedule::default(),
+                DunningExhaustion::RemainPastDue,
+                PastDueAccessPolicy::SuspendImmediately,
+            ),
+            BillingPeriod::new(starts_at, renews_at).unwrap(),
+            renews_at,
+            Some(renews_at),
+        );
+        let applied = SubscriptionEnrollmentPaymentResult::applied(
+            test_attempt(PaymentAttemptStatus::Approved, Some(submitted_at), None),
+            subscription,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_enrollment_result(&applied).outcome,
+            EnrollmentDecision::PaymentApplied {
+                attempt_id,
+                subscription_id,
+            }
+        );
+
+        let fallback_evidence = GatewayPaymentOutcome::new(
+            GatewayPaymentStatus::Approved,
+            ProcessorEvidence::new(
+                Some(GatewayTransactionId::new("txn-fallback").unwrap()),
+                None,
+                None,
+                Some(GatewayDiagnostic::new("100")),
+                None,
+                None,
+                GatewayPaymentDescriptor::default(),
+            ),
+        )
+        .approved_evidence()
+        .unwrap();
+        let unattached = SubscriptionEnrollmentPaymentResult::confirmation_pending(
+            test_attempt(PaymentAttemptStatus::Pending, Some(submitted_at), None),
+            fallback_evidence,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_enrollment_result(&unattached).outcome,
+            EnrollmentDecision::ConfirmationPending { attempt_id }
+        );
+
+        for (status, sub_at) in [
+            (PaymentAttemptStatus::Pending, Some(submitted_at)),
+            (PaymentAttemptStatus::Unknown, Some(submitted_at)),
+            (PaymentAttemptStatus::ReviewRequired, Some(submitted_at)),
+            (PaymentAttemptStatus::ReviewRequired, None),
+        ] {
+            let open = SubscriptionEnrollmentPaymentResult::not_applied(test_attempt(
+                status, sub_at, None,
+            ))
+            .unwrap();
+            assert_eq!(
+                classify_enrollment_result(&open).outcome,
+                EnrollmentDecision::ConfirmationPending { attempt_id }
+            );
+        }
+
+        for code in [
+            PaymentResolutionCode::SubscriptionInitialCurrentSubscriptionConflict,
+            PaymentResolutionCode::SubscriptionInitialCurrentGrantConflict,
+            PaymentResolutionCode::SubscriptionApprovedPeriodExpired,
+        ] {
+            let parked = SubscriptionEnrollmentPaymentResult::not_applied(test_attempt(
+                PaymentAttemptStatus::ReviewRequired,
+                Some(submitted_at),
+                Some(code),
+            ))
+            .unwrap();
+            let reason = if code == PaymentResolutionCode::SubscriptionApprovedPeriodExpired {
+                ApprovalPark::ExpiredPeriod
+            } else {
+                ApprovalPark::StateConflict(code)
+            };
+            assert_eq!(
+                classify_enrollment_result(&parked).outcome,
+                EnrollmentDecision::ParkedApproval { attempt_id, reason }
+            );
+        }
+
+        for (status, sub_at, code) in [
+            (PaymentAttemptStatus::Pending, None, None),
+            (PaymentAttemptStatus::Declined, Some(submitted_at), None),
+            (
+                PaymentAttemptStatus::Failed,
+                None,
+                Some(PaymentResolutionCode::SubscriptionInitialPreparedAttemptExpired),
+            ),
+        ] {
+            let not_activated = SubscriptionEnrollmentPaymentResult::not_applied(test_attempt(
+                status, sub_at, code,
+            ))
+            .unwrap();
+            assert_eq!(
+                classify_enrollment_result(&not_activated).outcome,
+                EnrollmentDecision::NotActivated { attempt_id, status }
+            );
+        }
+    }
+}

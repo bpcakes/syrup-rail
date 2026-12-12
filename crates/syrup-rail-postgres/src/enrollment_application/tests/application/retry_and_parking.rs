@@ -364,6 +364,32 @@ async fn failed_attempt_parking_falls_back_to_permanent_charge_observation()
 }
 
 #[tokio::test]
+async fn retained_sparse_approval_keeps_manual_failure_ineligible() -> Result<(), Box<dyn Error>> {
+    let fixture = application_fixture("sparse_review").build().await?;
+    let result = apply_subscription_enrollment_gateway_outcome(
+        &fixture.database.pool,
+        &fixture.coordinator,
+        &fixture.reservation,
+        &GatewayPaymentOutcome::new(GatewayPaymentStatus::Approved, ProcessorEvidence::default()),
+    )
+    .await?;
+    assert_eq!(
+        result.attempt().status(),
+        PaymentAttemptStatus::ReviewRequired
+    );
+    assert_eq!(
+        result.attempt().charge_disposition(),
+        syrup_rail::AttemptChargeDisposition::Unresolved {
+            reversal_review: None
+        }
+    );
+    assert!(!syrup_rail::review_required_attempt_can_be_manually_failed(
+        result.attempt()
+    ));
+    fixture.cleanup().await
+}
+
+#[tokio::test]
 async fn later_exact_approval_identifies_a_transactionless_fallback_charge()
 -> Result<(), Box<dyn Error>> {
     let fixture = application_fixture("identify_charge").build().await?;
@@ -431,7 +457,7 @@ async fn approval_after_terminal_failure_is_parked_with_reversal_required_charge
         r#"
         UPDATE billing_payment_attempts
         SET status = 'failed', resolved_at = clock_timestamp(),
-            gateway_transaction_id = 'txn_terminal_winner',
+            gateway_transaction_id = 'txn_terminal_race',
             gateway_payment_method_reference = 'vault_terminal_winner',
             gateway_response_text = 'local failure', updated_at = clock_timestamp()
         WHERE id = $1
@@ -453,17 +479,310 @@ async fn approval_after_terminal_failure_is_parked_with_reversal_required_charge
     );
     assert_eq!(
         result.observation_diagnostics(),
-        &[
-            GatewayPaymentDiagnostic::InvalidOrConflictingTransactionIdentifier,
-            GatewayPaymentDiagnostic::InvalidOrConflictingPaymentMethodReference,
-        ]
+        &[GatewayPaymentDiagnostic::InvalidOrConflictingPaymentMethodReference]
     );
     assert!(result.subscription().is_none());
     let progression: String =
         sqlx::query_scalar("SELECT progression_state FROM billing_processor_charges")
             .fetch_one(&fixture.database.pool)
             .await?;
+    let decision = syrup_rail::SubscriptionPaymentOutcome::ParkedApproval(
+        syrup_rail::ApprovalPark::ChargeReversalRequired,
+    );
+    assert_eq!(result.decision().outcome, decision);
+    let mut tx = fixture.database.pool.begin().await?;
+    let replay = crate::find_payment_attempt_by_id_in_transaction(
+        &mut tx,
+        fixture.command.billing_scope_id(),
+        fixture.command.attempt_id(),
+    )
+    .await?
+    .unwrap();
+    assert_eq!(
+        payment_result_for_attempt(&mut tx, replay)
+            .await?
+            .decision()
+            .outcome,
+        decision
+    );
+    tx.commit().await?;
+    let mut held = fixture.database.pool.begin().await?;
+    lock_subscription_aggregate(
+        &mut held,
+        fixture.command.subscriber_id(),
+        fixture.reservation.plan_key(),
+    )
+    .await?;
+    let late_sale = approved_outcome("txn_terminal_race");
+    let fallback = apply_subscription_enrollment_gateway_outcome(
+        &fixture.database.pool,
+        &fixture.coordinator,
+        &fixture.reservation,
+        &late_sale,
+    )
+    .await?;
+    assert_eq!(fallback.decision().outcome, decision);
+    assert!(fallback.has_unattached_approved_evidence());
+    assert_eq!(
+        fallback.processor_evidence().transaction_id(),
+        late_sale.transaction_id()
+    );
+    held.rollback().await?;
     assert_eq!(progression, "external_reversal_required");
     assert!(fixture.coordinator.events.lock().await.is_empty());
+    fixture.cleanup().await
+}
+
+#[tokio::test]
+async fn terminal_initial_reconciliation_reports_conflicts_without_rewriting_the_winner()
+-> Result<(), Box<dyn Error>> {
+    let fixture = application_fixture("term_init_id").build().await?;
+    let winner = apply_subscription_enrollment_gateway_outcome(
+        &fixture.database.pool,
+        &fixture.coordinator,
+        &fixture.reservation,
+        &approved_outcome("txn_initial_winner"),
+    )
+    .await?;
+    assert_eq!(winner.attempt().status(), PaymentAttemptStatus::Approved);
+
+    let same_transaction_conflict = apply_reconciled_subscription_enrollment_gateway_outcome(
+        &fixture.database.pool,
+        &fixture.coordinator,
+        fixture.command.billing_scope_id(),
+        fixture.command.attempt_id(),
+        &approved_outcome_with_reference(
+            Some("txn_initial_winner"),
+            "vault_initial_conflicting_metadata",
+        ),
+    )
+    .await?;
+    assert_eq!(same_transaction_conflict.attempt(), winner.attempt());
+    assert_eq!(
+        same_transaction_conflict.observation_diagnostics(),
+        &[GatewayPaymentDiagnostic::InvalidOrConflictingPaymentMethodReference]
+    );
+    let applied_charge_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM billing_processor_charges \
+         WHERE attempt_id = $1 AND progression_state = 'applied'",
+    )
+    .bind(fixture.command.attempt_id().as_uuid())
+    .fetch_one(&fixture.database.pool)
+    .await?;
+    assert_eq!(applied_charge_count, 1);
+
+    let conflicting_decline = GatewayPaymentOutcome::new(
+        GatewayPaymentStatus::Declined,
+        ProcessorEvidence::new(
+            Some(GatewayTransactionId::new("txn_initial_late_decline")?),
+            None,
+            Some(GatewayDiagnostic::new("2")),
+            Some(GatewayDiagnostic::new("200")),
+            Some(GatewayDiagnostic::new("Declined")),
+            Some(GatewayDiagnostic::new("declined")),
+            GatewayPaymentDescriptor::default(),
+        ),
+    );
+    let decline_replay = apply_reconciled_subscription_enrollment_gateway_outcome(
+        &fixture.database.pool,
+        &fixture.coordinator,
+        fixture.command.billing_scope_id(),
+        fixture.command.attempt_id(),
+        &conflicting_decline,
+    )
+    .await?;
+    assert_eq!(decline_replay.attempt(), winner.attempt());
+    assert_eq!(
+        decline_replay.observation_diagnostics(),
+        &[GatewayPaymentDiagnostic::InvalidOrConflictingTransactionIdentifier]
+    );
+
+    let approval_replay = apply_reconciled_subscription_enrollment_gateway_outcome(
+        &fixture.database.pool,
+        &fixture.coordinator,
+        fixture.command.billing_scope_id(),
+        fixture.command.attempt_id(),
+        &approved_outcome("txn_initial_late_approval"),
+    )
+    .await?;
+    let with_reversal = winner.attempt().clone().with_charge_disposition(
+        syrup_rail::AttemptChargeDisposition::ReversalRequired(
+            syrup_rail::ChargeReversalReview::Additional,
+        ),
+    );
+    assert!(approval_replay.decision().has_charge_awaiting_reversal);
+    assert_eq!(approval_replay.attempt(), &with_reversal);
+    assert_eq!(
+        approval_replay.observation_diagnostics(),
+        &[GatewayPaymentDiagnostic::InvalidOrConflictingTransactionIdentifier]
+    );
+    let charges: Vec<(String, String)> = sqlx::query_as(
+        "SELECT gateway_transaction_id, progression_state \
+         FROM billing_processor_charges WHERE attempt_id = $1 \
+         ORDER BY gateway_transaction_id",
+    )
+    .bind(fixture.command.attempt_id().as_uuid())
+    .fetch_all(&fixture.database.pool)
+    .await?;
+    assert_eq!(
+        charges,
+        vec![
+            (
+                "txn_initial_late_approval".to_owned(),
+                "external_reversal_required".to_owned(),
+            ),
+            ("txn_initial_winner".to_owned(), "applied".to_owned()),
+        ]
+    );
+    sqlx::query(
+        "UPDATE billing_processor_charges \
+         SET progression_state = 'reconciliation_required', \
+             reconciliation_required_at = clock_timestamp(), \
+             external_reversal_required_at = NULL \
+         WHERE attempt_id = $1 AND gateway_transaction_id = $2",
+    )
+    .bind(fixture.command.attempt_id().as_uuid())
+    .bind("txn_initial_late_approval")
+    .execute(&fixture.database.pool)
+    .await?;
+    let promoted_replay = apply_reconciled_subscription_enrollment_gateway_outcome(
+        &fixture.database.pool,
+        &fixture.coordinator,
+        fixture.command.billing_scope_id(),
+        fixture.command.attempt_id(),
+        &approved_outcome("txn_initial_late_approval"),
+    )
+    .await?;
+    assert_eq!(promoted_replay.attempt(), &with_reversal);
+    assert_eq!(
+        promoted_replay.observation_diagnostics(),
+        &[GatewayPaymentDiagnostic::InvalidOrConflictingTransactionIdentifier]
+    );
+    let promoted_progression: String = sqlx::query_scalar(
+        "SELECT progression_state FROM billing_processor_charges \
+         WHERE attempt_id = $1 AND gateway_transaction_id = $2",
+    )
+    .bind(fixture.command.attempt_id().as_uuid())
+    .bind("txn_initial_late_approval")
+    .fetch_one(&fixture.database.pool)
+    .await?;
+    assert_eq!(promoted_progression, "external_reversal_required");
+    assert_eq!(fixture.coordinator.events.lock().await.len(), 1);
+    fixture.cleanup().await
+}
+
+#[tokio::test]
+async fn locked_replay_reads_primary_charge_review_after_the_lock_wait()
+-> Result<(), Box<dyn Error>> {
+    let fixture = application_fixture("charge_snapshot")
+        .with_failing_event_append()
+        .build()
+        .await?;
+    let pool = &fixture.database.pool;
+    let pending = apply_subscription_enrollment_gateway_outcome(
+        pool,
+        &fixture.coordinator,
+        &fixture.reservation,
+        &approved_outcome("txn_primary_snapshot"),
+    )
+    .await?;
+    let identity = pending.attempt().identity();
+    let additional = apply_reconciled_subscription_enrollment_gateway_outcome(
+        pool,
+        &fixture.coordinator,
+        identity.billing_scope_id(),
+        identity.attempt_id(),
+        &approved_outcome("txn_additional_snapshot"),
+    )
+    .await?;
+    assert_eq!(
+        additional.decision().outcome,
+        syrup_rail::SubscriptionPaymentOutcome::ConfirmationPending
+    );
+    assert!(additional.decision().has_charge_awaiting_reversal);
+    assert!(additional.attempt().same_attempt_row(pending.attempt()));
+
+    let mut writer = pool.begin().await?;
+    sqlx::query("SELECT id FROM billing_payment_attempts WHERE id = $1 FOR UPDATE")
+        .bind(identity.attempt_id().as_uuid())
+        .execute(&mut *writer)
+        .await?;
+    sqlx::query(
+        "UPDATE billing_processor_charges SET progression_state = 'external_reversal_required',
+        reconciliation_required_at = NULL, external_reversal_required_at = clock_timestamp()
+        WHERE attempt_id = $1 AND charge_role = 'primary'",
+    )
+    .bind(identity.attempt_id().as_uuid())
+    .execute(&mut *writer)
+    .await?;
+    let mut reader = pool.begin().await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *reader)
+        .await?;
+    let lock = crate::lock_payment_attempt_by_idempotency_in_transaction(
+        &mut reader,
+        identity.billing_scope_id(),
+        identity.subscriber_id(),
+        fixture.command.idempotency_key(),
+    );
+    let release = crate::test_support::commit_after_lock_wait(writer, pid);
+    let (snapshot, released) = tokio::join!(lock, release);
+    released?;
+    let snapshot = snapshot?.expect("locked attempt");
+    assert_eq!(
+        snapshot.reversal_review(),
+        Some(syrup_rail::ChargeReversalReview::Primary(
+            syrup_rail::ApprovalPark::ChargeReversalRequired
+        ))
+    );
+    assert!(snapshot.same_attempt_row(pending.attempt()));
+    reader.commit().await?;
+    fixture.cleanup().await
+}
+
+#[tokio::test]
+async fn negative_resolution_waits_for_an_uncommitted_expiry_charge() -> Result<(), Box<dyn Error>>
+{
+    let fixture = application_fixture("expiry_fence").build().await?;
+    let pool = &fixture.database.pool;
+    let identity = fixture.reservation.identity();
+    let sale = approved_outcome("fenced-sale");
+    let mut writer = pool.begin().await?;
+    let attempt = crate::find_payment_attempt_by_id_in_transaction(
+        &mut writer,
+        identity.billing_scope_id(),
+        identity.attempt_id(),
+    )
+    .await?
+    .unwrap();
+    let observed = crate::processor_charges::retain_approved_charge(
+        &mut writer,
+        &attempt,
+        sale.evidence(),
+        crate::processor_charges::LockFreeApprovalPolicy::ReverseExpiredPeriod,
+    )
+    .await?;
+    assert!(matches!(
+        observed,
+        crate::processor_charges::LockFreeApprovedEvidenceOutcome::Persisted(_)
+    ));
+    let mut decline = pool.begin().await?;
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *decline)
+        .await?;
+    let lock = lock_reservation_for_resolution(
+        &mut decline,
+        OutcomeReservation::Initial(&fixture.reservation),
+    );
+    let (guard, released) = tokio::join!(
+        lock,
+        crate::test_support::commit_after_lock_wait(writer, pid)
+    );
+    released?;
+    assert_eq!(
+        guard?.phase(),
+        syrup_rail::PaymentAttemptPhase::ParkedApproval(syrup_rail::ApprovalPark::ExpiredPeriod)
+    );
+    decline.rollback().await?;
     fixture.cleanup().await
 }

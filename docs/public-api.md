@@ -122,6 +122,60 @@ The compiled `syrup-rail-postgres` `host_integration` example is the canonical
 composition guide. `SubscriptionBillingServiceError::disposition()` is the
 stable operational classification boundary; callers retain a wildcard because
 the error and disposition enums are non-exhaustive.
+`SubscriptionEnrollmentPaymentResult::decision()` and `HostChargePaymentResult::decision()`
+return a `PaymentDecision`. Route `has_charge_awaiting_reversal` to charge review
+independently of the product outcome. A declined renewal can receive a late
+approval, and a paid host charge can have an additional charge awaiting reversal.
+Match `decision.outcome` exhaustively using `SubscriptionPaymentOutcome` or
+`HostChargePaymentOutcome`. They distinguish applied/paid outcomes, unsubmitted
+`Prepared` reservations, `ConfirmationPending` outcomes (covering unattached
+approved evidence as well as durable `Unknown`, submitted-pending, and
+non-parked `ReviewRequired` rows), `ParkedApproval` outcomes awaiting external
+refund or void, `StoppedBeforeSubmission`, `Declined`, `ExternallyReversed`,
+and `Failed`. Initial-enrollment `ReservationExpired` records expiry even when the reservation already carried an approval under review. A coded local stop carries its reason. For other terminal failures,
+`Failed { submission_recorded }` reports whether admission was recorded. An
+uncoded local cancellation and an exact processor failure can both lack an
+admission timestamp. A pending reservation with retained processor-charge evidence cannot submit again.
+Replay and final admission both consult the attempt and its charge ledger.
+Use `review_required_attempt_can_be_manually_failed()` on the loaded attempt for
+operator eligibility. An unresolved sale keeps the attempt open even when its
+provider response has no transaction ID or approval text. For a subscription
+attempt whose own sale already has a verified external-reversal attestation,
+`fail_review_required_attempt` settles the attempt from that attestation instead
+of recording a manual no-transaction failure or consuming renewal dunning.
+Use `PaymentAttempt::is_locally_expirable()` for stale cleanup eligibility.
+An ordinary retained charge prevents another submission while leaving its
+unsubmitted reservation eligible for cleanup once the stale window elapses; a
+matching external-reversal attestation preserves the open attempt for settlement.
+A prepared automatic renewal belongs to its reserving worker.
+Its replay disposition is `AwaitPreparedRenewal` until admission or local expiry. On replay of an applied host charge,
+a recorded full refund, void, or chargeback yields `Reversed(kind)`.
+An applied enrollment acknowledges the original payment. Use the entitlement
+projection for current access. A late renewal or recovery approval preserves the
+terminal attempt outcome in `decision().outcome`, including when the charge
+still needs a transaction ID before it can enter reversal review.
+A declined initial enrollment with an unresolved approval returns `ConfirmationPending`
+on same-key replay. Once the original sale has a verified refund or void
+(`PaymentAttempt::sale_attestation() == AttemptSaleAttestation::Verified`), both host
+charges and enrollments report `ExternallyReversed`; historical closures whose
+reversal code came from a different transaction report `ConfirmationPending`
+until the recorded sale is verified. A separate approval can
+still await identification or reversal in the charge ledger.
+The foreground `status()`, `processor_evidence()`, and parts accessors retain
+the separate approved observation. Use `processor_charge_review_page` for the
+durable charge identity when routing reversal work.
+A payment-method validation held for review is
+`ConfirmationPending`. Once the validation closes, replay returns the recorded
+replacement outcome even if the charge ledger retains validation evidence. A charge in reversal review carries an `ApprovalPark`.
+An uncoded attempt in review carries `ChargeReversalRequired` when its primary
+charge awaits reversal. An additional charge sets the independent review flag. Keep tracking a `StateConflict` enrollment because a reconciled approval can
+activate it once the conflict clears. An `ExpiredPeriod` approval stays parked
+even if the host later disables expiry checks. `is_confirmation_pending()` matches `ConfirmationPending`, while
+`has_unattached_approved_evidence()` reports an approved observation carried
+outside the attempt row. `PaymentAttempt::phase()` (`PaymentAttemptPhase`),
+`PaymentAttempt::replay_disposition()` (`PaymentAttemptReplayDisposition`), and
+`PaymentResolutionCode::category()` (`PaymentResolutionCategory`) expose the
+underlying durable state machine directly.
 `GatewayNotSubmittedError` is deliberately closed and exhaustive instead:
 every new variant is a semver-breaking change that forces persistence adapters
 to classify retry safety, durable resolution, cooldown scope, and host-target
@@ -327,7 +381,7 @@ admission refuse an expired period with `BillingPeriodExpired`, and `renew`
 retires an expired due period instead of selling it.
 
 `admit_subscription_recovery_submission_with_transaction` consumes a
-caller-owned transaction, runs recovery final admission on it, commits, and
+caller-owned transaction. Use PostgreSQL’s default `READ COMMITTED` isolation for caller-owned admission, stale reservation cleanup, and coordinator transactions. Their locked revalidation must see independently committed charge evidence. The function runs admission, commits, and
 only then returns the one-shot authority accepted by
 `submit_admitted_subscription_recovery`; a failed admission or commit rolls the
 transaction back and yields none. A host composing that flow passes a failed
@@ -491,16 +545,18 @@ same-key retry then invokes `ensure_submission_admitted` again for the same
 attempt. Return the same admitted snapshot while the target and expected charge
 remain unchanged, and apply one-shot paid/failed effects only in
 `apply_transition`.
-Target callbacks retain the target-before-attempt lock order. Consequently an
-approved evidence replay may invoke `Paid` before the canonical attempt is
-locked. Keep that transition monotonic: a target already advanced to reversed
-returns `StaleTarget` and must not move backward. Once the attempt lock proves
-the original approval committed, Syrup Rail treats that refused callback as a
-canonical replay; first-time approval still requires `Applied` or
-`ExactReplay`.
-Determinate failures before provider submission use the distinct
-`ReleasedBeforeSubmission` transition; `PaymentFailed` means the mutation was
-submitted. An already-active cooldown is determinate and releases an existing
+For a provider approval or submitted failure, Syrup Rail locks the target
+through `preflight_target`, then locks the attempt `FOR UPDATE`. This waits for
+in-flight charge inserts. Reversal settlement also locks earlier attempts on the
+same target before the release callback inspects the ledger. Operator adapters
+must implement the required `ExternalReversalHostStore::lock_target` to acquire
+that same host row before Syrup Rail locks the target’s attempts in ID order. It invokes `Paid` for a new approval and returns the recorded
+outcome on replay. A verified reversal of the identified sale invokes
+`ReleasedAfterExternalReversal` in the same transaction, including when a new
+observation omits the transaction ID. Other approvals remain on the charge
+ledger and can keep the target claimed.
+Determinate failures before submission use `ReleasedBeforeSubmission`.
+`PaymentFailed` reports a submitted failure. An already-active cooldown is determinate and releases an existing
 claim. A transient `Unavailable` result that is provably not submitted instead
 restores prepared work and retains the claim when the flow supports same-key
 replay.

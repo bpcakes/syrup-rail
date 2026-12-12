@@ -9,33 +9,31 @@ use syrup_rail::{
     ApprovedProcessorEvidence, BillingEvent, BillingEventSubject, BillingScopeId,
     GatewayMutationError, GatewayNotSubmittedError, GatewayPaymentOutcome, GatewayPaymentStatus,
     GatewayProviderKey, GatewaySaleIntent, GatewaySaleRequest, PaymentAttempt, PaymentAttemptId,
-    PaymentAttemptStatus, PaymentResolutionCode, ProcessorChargeProgression, ProcessorChargeRole,
-    ProcessorEvidence, SubscriptionEnrollmentPaymentResult, SubscriptionRenewalReservation,
+    PaymentAttemptStatus, PaymentResolutionCode, ProcessorChargeProgression, ProcessorEvidence,
+    SubscriptionEnrollmentPaymentResult, SubscriptionRenewalReservation,
     SubscriptionRenewalSubmissionOutcome, SubscriptionRenewalSubmissionRejection,
 };
 
 use crate::{
     BillingTransactionCoordinator, BillingTransactionSubjectState,
     attempts::find_payment_attempt_by_id_on_connection,
-    processor_charges::{ObservedCharge, observe_processor_charge, transition_charge},
+    processor_charges::{ObservedCharge, transition_charge},
     renewal_failure::{RenewalFailureApplication, apply_resolved_automatic_renewal_failure},
 };
 
 use super::{
-    APPROVED_APPLICATION_ATTEMPTS, APPROVED_EVIDENCE_RETRY_DELAY, APPROVED_EVIDENCE_WRITE_ATTEMPTS,
-    AttemptResolutionStatus, AttemptTransition, BILLING_LOCK_TIMEOUT, GatewayNotSubmittedPolicy,
-    INVALID_APPLICATION_STATE, OutcomeApplication, OutcomeReservation, OutcomeResolutionBoundary,
-    OutcomeResolutionCommand, PreparedAttemptReplay, RENEWAL_APPROVED_STORAGE_FAILURE_TEXT,
-    RENEWAL_INCOMPLETE_APPROVAL_TEXT, RENEWAL_STALE_STATE_TEXT, RateLimitCooldown,
-    SubscriptionEnrollmentApplicationError, advance_subscription_discount_after_successful_charge,
-    append_subscription_observation_diagnostics, charge_is_externally_reversed,
+    APPROVED_APPLICATION_ATTEMPTS, APPROVED_EVIDENCE_RETRY_DELAY, AttemptResolutionStatus,
+    AttemptTransition, BILLING_LOCK_TIMEOUT, GatewayNotSubmittedPolicy, INVALID_APPLICATION_STATE,
+    OutcomeApplication, OutcomeReservation, OutcomeResolutionBoundary, OutcomeResolutionCommand,
+    PreparedAttemptReplay, RENEWAL_APPROVED_STORAGE_FAILURE_TEXT, RENEWAL_INCOMPLETE_APPROVAL_TEXT,
+    RENEWAL_STALE_STATE_TEXT, RateLimitCooldown, SubscriptionEnrollmentApplicationError,
+    advance_subscription_discount_after_successful_charge,
+    append_subscription_observation_diagnostics, attempt_row_records_expiry,
     clear_resolved_attempt_submission, commit_rate_limit_cooldown, finalize_approved_application,
-    is_parked_expired_period_approval, is_retryable_evidence_error, load_applied_subscription,
-    load_subscription, lock_expected_reservation_attempt, lock_payment_method_domain,
-    lock_subscription_aggregate, map_attempt_transition_error, mark_attempt_approved,
-    mutation_error_evidence, observe_parked_expired_period_approval,
-    park_compensated_approved_attempt, park_expired_period_approval, park_locked_attempt,
-    park_observed_approval_if_period_expired, payment_result_for_attempt,
+    load_applied_subscription, load_subscription, lock_expected_reservation_attempt,
+    lock_payment_method_domain, lock_subscription_aggregate, map_attempt_transition_error,
+    mark_attempt_approved, mutation_error_evidence, observe_parked_expired_period_approval,
+    observe_terminal_subscription_charge, park_expired_period_approval,
     payment_result_for_reservation_attempt, persist_attempt_transition,
     reconcile_non_approved_evidence, renewal_subscription_matches, resolve_pool_outcome,
     set_application_timeouts, stop_conflicting_subscription_approval,
@@ -459,7 +457,8 @@ pub(crate) async fn resolve_renewal_non_approved_outcome(
         set_application_timeouts(connection).await?;
         lock_subscription_aggregate(connection, identity.subscriber_id(), reservation.plan_key())
             .await?;
-        let attempt = lock_expected_reservation_attempt(connection, reservation).await?;
+        let attempt = super::lock_reservation_for_resolution(connection, reservation).await?;
+        let may_resolve = resolution.boundary.permits(&attempt);
         let reconciled = reconcile_non_approved_evidence(&attempt, evidence);
         let diagnostics = reconciled.identity_conflict_diagnostics();
         let resolution = if reconciled.has_identity_conflict() {
@@ -468,20 +467,13 @@ pub(crate) async fn resolve_renewal_non_approved_outcome(
             resolution
         };
         let evidence = &reconciled.evidence;
-        // An approval parked for an expired period keeps its typed reversal
-        // disposition: no later observation resolves, duns, or clears it.
-        let may_resolve = !is_parked_expired_period_approval(&attempt)
-            && resolution.may_resolve(
-                attempt.status(),
-                attempt.state().timestamps().submitted_at(),
-            );
         let mut events = Vec::new();
         // Renewal has no prepared-attempt replay entrypoint. Even when the
         // shared policy identifies a not-submitted failure as retry-safe for
         // resumable flows, renewal preserves its established terminal result.
         if may_resolve {
             let status = resolution.resolved_status(reservation.operation(), attempt.status());
-            persist_attempt_transition(
+            let reversal = persist_attempt_transition(
                 connection,
                 &attempt,
                 evidence,
@@ -492,9 +484,10 @@ pub(crate) async fn resolve_renewal_non_approved_outcome(
             )
             .await
             .map_err(map_attempt_transition_error)?;
-            if resolution.clears_submitted_at() {
+            if reversal.is_none() && resolution.clears_submitted_at() {
                 clear_resolved_attempt_submission(connection, &attempt).await?;
-            } else if resolution.marks_renewal_past_due(status)
+            } else if reversal.is_none()
+                && resolution.marks_renewal_past_due(status)
                 && resolution.resolution_code.is_none()
             {
                 let resolved_attempt = find_payment_attempt_by_id_on_connection(
@@ -574,158 +567,33 @@ async fn park_renewal_approved_outcome(
     expiry_policy: syrup_rail::SubscriptionPeriodExpiryPolicy,
 ) -> Result<SubscriptionEnrollmentPaymentResult, SubscriptionEnrollmentApplicationError> {
     let evidence = approved_evidence.evidence();
-    match try_park_renewal_approved_outcome(pool, reservation, evidence, message, expiry_policy)
-        .await
+    match super::try_park_recurring_approval(
+        pool,
+        OutcomeReservation::Renewal(reservation),
+        approved_evidence,
+        message,
+        expiry_policy
+            .rejects_expired_periods()
+            .then_some(*reservation.period().end_at()),
+    )
+    .await
     {
         Ok(result) => Ok(result),
         Err(_) => {
-            observe_renewal_approved_evidence_with_retry(
+            let id = super::record_subscription_approval_with_retry(
                 pool,
-                reservation,
+                OutcomeReservation::Renewal(reservation),
                 evidence,
                 expiry_policy,
             )
             .await?;
-            let mut transaction = pool.begin().await?;
-            let attempt = find_payment_attempt_by_id_on_connection(
-                &mut transaction,
-                reservation.identity().billing_scope_id(),
-                reservation.identity().attempt_id(),
+            super::subscription_result_after_observation(
+                &mut *pool.acquire().await?,
+                reservation.identity(),
+                id,
+                approved_evidence,
             )
-            .await?
-            .ok_or(SubscriptionEnrollmentApplicationError::InvalidState(
-                INVALID_APPLICATION_STATE,
-            ))?;
-            let result = if attempt.status() == PaymentAttemptStatus::Approved
-                || is_parked_expired_period_approval(&attempt)
-            {
-                payment_result_for_attempt(&mut transaction, attempt).await?
-            } else {
-                SubscriptionEnrollmentPaymentResult::confirmation_pending(
-                    attempt,
-                    approved_evidence.clone(),
-                )?
-            };
-            transaction.commit().await?;
-            Ok(result)
+            .await
         }
     }
-}
-
-async fn try_park_renewal_approved_outcome(
-    pool: &PgPool,
-    reservation: &SubscriptionRenewalReservation,
-    evidence: &ProcessorEvidence,
-    message: &'static str,
-    expiry_policy: syrup_rail::SubscriptionPeriodExpiryPolicy,
-) -> Result<SubscriptionEnrollmentPaymentResult, SubscriptionEnrollmentApplicationError> {
-    let mut transaction = pool.begin().await?;
-    set_application_timeouts(&mut transaction).await?;
-    lock_subscription_aggregate(
-        &mut transaction,
-        reservation.identity().subscriber_id(),
-        reservation.plan_key(),
-    )
-    .await?;
-    let attempt = lock_expected_reservation_attempt(
-        &mut transaction,
-        OutcomeReservation::Renewal(reservation),
-    )
-    .await?;
-    let attempt = if attempt.status() == PaymentAttemptStatus::Approved {
-        observe_processor_charge(
-            &mut transaction,
-            &attempt,
-            evidence,
-            ProcessorChargeProgression::Applied,
-        )
-        .await?;
-        attempt
-    } else if attempt.status().is_terminal() {
-        let progression =
-            if evidence.transaction_id().is_some() && attempt.request().amount().cents() > 0 {
-                ProcessorChargeProgression::ExternalReversalRequired
-            } else {
-                ProcessorChargeProgression::ReconciliationRequired
-            };
-        let observation =
-            observe_processor_charge(&mut transaction, &attempt, evidence, progression).await?;
-        park_observed_approval_if_period_expired(
-            &mut transaction,
-            &attempt,
-            &observation,
-            evidence,
-            expiry_policy
-                .rejects_expired_periods()
-                .then_some(*reservation.period().end_at()),
-        )
-        .await?;
-        attempt
-    } else {
-        let expired_period_end = expiry_policy
-            .rejects_expired_periods()
-            .then_some(*reservation.period().end_at());
-        park_compensated_approved_attempt(
-            &mut transaction,
-            &attempt,
-            evidence,
-            message,
-            expired_period_end,
-        )
-        .await?
-    };
-    let result = payment_result_for_attempt(&mut transaction, attempt).await?;
-    transaction.commit().await?;
-    Ok(result)
-}
-
-async fn observe_renewal_approved_evidence_with_retry(
-    pool: &PgPool,
-    reservation: &SubscriptionRenewalReservation,
-    evidence: &ProcessorEvidence,
-    expiry_policy: syrup_rail::SubscriptionPeriodExpiryPolicy,
-) -> Result<(), SubscriptionEnrollmentApplicationError> {
-    for attempt_index in 0..APPROVED_EVIDENCE_WRITE_ATTEMPTS {
-        let result = async {
-            let mut transaction = pool.begin().await?;
-            set_application_timeouts(&mut transaction).await?;
-            let attempt = lock_expected_reservation_attempt(
-                &mut transaction,
-                OutcomeReservation::Renewal(reservation),
-            )
-            .await?;
-            let observation = observe_processor_charge(
-                &mut transaction,
-                &attempt,
-                evidence,
-                ProcessorChargeProgression::Pending,
-            )
-            .await?;
-            park_observed_approval_if_period_expired(
-                &mut transaction,
-                &attempt,
-                &observation,
-                evidence,
-                expiry_policy
-                    .rejects_expired_periods()
-                    .then_some(*reservation.period().end_at()),
-            )
-            .await?;
-            transaction.commit().await?;
-            Ok::<(), SubscriptionEnrollmentApplicationError>(())
-        }
-        .await;
-        match result {
-            Ok(()) => return Ok(()),
-            Err(error)
-                if is_retryable_evidence_error(&error)
-                    && attempt_index + 1 < APPROVED_EVIDENCE_WRITE_ATTEMPTS =>
-            {
-                tokio::time::sleep(APPROVED_EVIDENCE_RETRY_DELAY).await;
-            }
-            Err(error) if is_retryable_evidence_error(&error) => break,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(SubscriptionEnrollmentApplicationError::ApprovedEvidenceNotDurable)
 }

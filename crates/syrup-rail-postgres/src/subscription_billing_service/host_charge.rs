@@ -305,7 +305,14 @@ impl SubscriptionBillingService {
         let mut transaction = self.pool.begin().await?;
         let outcome =
             reserve_host_charge_in_transaction(&mut transaction, targets, reservation).await?;
-        transaction.commit().await?;
+        if matches!(
+            outcome,
+            HostChargeReservationOutcome::Reserved(_) | HostChargeReservationOutcome::Replay(_)
+        ) {
+            transaction.commit().await?;
+        } else {
+            transaction.rollback().await?;
+        }
         Ok(outcome)
     }
 

@@ -2,12 +2,12 @@ use super::shared::AttemptLookup;
 use super::*;
 use support::{
     active_grant_exists, attempt_identity_matches_requested_gateway_without_required_mode,
-    blocking_initial_attempt_exists, current_subscription_exists,
-    enrollment_request_from_locked_terms, gateway_identity_matches_scope, initial_attempt_is_stale,
-    insert_initial_attempt, map_discount_error,
-    pending_attempt_matches_request_without_required_mode, reject_locked_prepared_initial,
-    replay_matches_command, replay_matches_reservation_without_required_mode,
-    unresolved_initial_charge_exists,
+    blocking_initial_attempt_exists, blocking_initial_attempt_exists_except,
+    current_subscription_exists, enrollment_request_from_locked_terms,
+    gateway_identity_matches_scope, initial_attempt_is_stale, insert_initial_attempt,
+    map_discount_error, pending_attempt_matches_request_without_required_mode,
+    reject_locked_prepared_initial, replay_matches_command,
+    replay_matches_reservation_without_required_mode, unresolved_initial_charge_exists,
 };
 
 mod support;
@@ -86,9 +86,9 @@ pub async fn reserve_subscription_enrollment_in_transaction(
             ));
         }
         if matches!(
-            attempt_replay_disposition(&existing),
-            AttemptReplayDisposition::RepairUnsubmittedReview
-                | AttemptReplayDisposition::ReturnCanonical
+            existing.replay_disposition(),
+            PaymentAttemptReplayDisposition::CheckLocalExpiry
+                | PaymentAttemptReplayDisposition::ReturnCanonical
         ) {
             return Ok(SubscriptionEnrollmentReservationOutcome::Replay(existing));
         }
@@ -153,9 +153,9 @@ pub async fn reserve_subscription_enrollment_in_transaction(
     )
     .await?
         && matches!(
-            attempt_replay_disposition(&existing),
-            AttemptReplayDisposition::RepairUnsubmittedReview
-                | AttemptReplayDisposition::ReturnCanonical
+            existing.replay_disposition(),
+            PaymentAttemptReplayDisposition::CheckLocalExpiry
+                | PaymentAttemptReplayDisposition::ReturnCanonical
         )
     {
         if replay_matches_reservation_without_required_mode(&existing, reservation) {
@@ -224,9 +224,14 @@ pub async fn reserve_subscription_enrollment_in_transaction(
     )
     .await?
     {
-        return Ok(pending_attempt_reservation_outcome(
-            existing, identity, &request,
-        ));
+        return resolve_prepared_attempt_reservation_outcome(
+            transaction,
+            existing,
+            identity,
+            reservation.plan_key(),
+            &request,
+        )
+        .await;
     }
     if blocking_initial_attempt_exists(
         transaction,
@@ -263,32 +268,52 @@ pub async fn reserve_subscription_enrollment_in_transaction(
     )
     .await?
     .ok_or_else(invalid_state)?;
-    Ok(pending_attempt_reservation_outcome(
-        existing, identity, &request,
-    ))
+    resolve_prepared_attempt_reservation_outcome(
+        transaction,
+        existing,
+        identity,
+        reservation.plan_key(),
+        &request,
+    )
+    .await
 }
 
-fn pending_attempt_reservation_outcome(
+async fn resolve_prepared_attempt_reservation_outcome(
+    transaction: &mut Transaction<'_, Postgres>,
     existing: PaymentAttempt,
     requested_identity: PaymentAttemptIdentity,
+    plan_key: &PlanKey,
     requested: &PaymentAttemptRequest,
-) -> SubscriptionEnrollmentReservationOutcome {
+) -> Result<SubscriptionEnrollmentReservationOutcome, PaymentAttemptStoreError> {
     if !pending_attempt_matches_request_without_required_mode(
         &existing,
         requested_identity,
         requested,
     ) {
-        return SubscriptionEnrollmentReservationOutcome::IdempotencyConflict;
+        return Ok(SubscriptionEnrollmentReservationOutcome::IdempotencyConflict);
     }
     if prepared_replay_required_mode_changed(
         &existing,
         requested_identity.required_gateway_account_mode(),
     ) {
-        return SubscriptionEnrollmentReservationOutcome::Rejected(
+        return Ok(SubscriptionEnrollmentReservationOutcome::Rejected(
             SubscriptionEnrollmentReservationRejection::GatewayAccountModeChanged,
-        );
+        ));
     }
-    SubscriptionEnrollmentReservationOutcome::Replay(existing)
+    if blocking_initial_attempt_exists_except(
+        transaction,
+        requested_identity.billing_scope_id(),
+        requested_identity.subscriber_id(),
+        plan_key,
+        existing.identity().attempt_id(),
+    )
+    .await?
+    {
+        return Ok(SubscriptionEnrollmentReservationOutcome::Rejected(
+            SubscriptionEnrollmentReservationRejection::AttemptInProgress,
+        ));
+    }
+    Ok(SubscriptionEnrollmentReservationOutcome::Replay(existing))
 }
 
 /// Resolves subscriber-wide enrollment idempotency before host admission.
@@ -337,12 +362,13 @@ pub async fn preflight_subscription_enrollment_in_transaction(
         return Ok(SubscriptionEnrollmentPreflightOutcome::IdempotencyConflict);
     }
     if !initial_attempt_is_stale(transaction, existing.identity().attempt_id()).await? {
-        match attempt_replay_disposition(&existing) {
-            AttemptReplayDisposition::ResumePrepared => {
+        match existing.replay_disposition() {
+            PaymentAttemptReplayDisposition::ResumePrepared => {
                 return Ok(SubscriptionEnrollmentPreflightOutcome::Continue);
             }
-            AttemptReplayDisposition::RepairUnsubmittedReview
-            | AttemptReplayDisposition::ReturnCanonical => {
+            PaymentAttemptReplayDisposition::CheckLocalExpiry
+            | PaymentAttemptReplayDisposition::AwaitPreparedRenewal
+            | PaymentAttemptReplayDisposition::ReturnCanonical => {
                 return Ok(SubscriptionEnrollmentPreflightOutcome::Replay(Box::new(
                     existing,
                 )));
@@ -397,6 +423,7 @@ pub async fn admit_subscription_enrollment_submission_in_transaction(
     reservation: &SubscriptionEnrollmentReservation,
 ) -> Result<SubscriptionEnrollmentSubmissionOutcome, PaymentAttemptStoreError> {
     set_enrollment_timeouts(transaction).await?;
+    crate::attempts::require_statement_snapshots(transaction).await?;
     let identity = reservation.identity();
     lock_subscription_aggregate(
         transaction,
@@ -424,9 +451,7 @@ pub async fn admit_subscription_enrollment_submission_in_transaction(
     {
         return Err(invalid_state());
     }
-    if attempt.state().timestamps().submitted_at().is_some()
-        || attempt.status() != PaymentAttemptStatus::Pending
-    {
+    if !attempt.is_prepared_for_submission() {
         return Ok(SubscriptionEnrollmentSubmissionOutcome::AlreadyAdmitted(
             attempt,
         ));
@@ -492,6 +517,14 @@ pub async fn admit_subscription_enrollment_submission_in_transaction(
             identity.billing_scope_id(),
             identity.subscriber_id(),
             reservation.plan_key(),
+        )
+        .await?
+        || blocking_initial_attempt_exists_except(
+            transaction,
+            identity.billing_scope_id(),
+            identity.subscriber_id(),
+            reservation.plan_key(),
+            attempt.identity().attempt_id(),
         )
         .await?
     {

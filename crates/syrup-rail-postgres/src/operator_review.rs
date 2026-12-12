@@ -12,7 +12,7 @@ use syrup_rail::{
     Money, OperatorReviewPageLimit, PaymentAttempt, PaymentAttemptId, PaymentAttemptKind,
     PaymentAttemptStatus, PaymentResolutionCode, PlanKey, ProcessorCharge, ProcessorChargeId,
     ProcessorChargeProgression, ProcessorChargeReviewCursor, ProcessorChargeReviewItem,
-    ProcessorChargeReviewPage, ProcessorChargeRole, ProcessorEvidence, SubscriberId,
+    ProcessorChargeReviewPage, ProcessorEvidence, SubscriberId,
     review_required_attempt_can_be_manually_failed, review_required_manual_failure_evidence,
 };
 use thiserror::Error;
@@ -27,9 +27,9 @@ use crate::attempts::{
 };
 use crate::host_error::{BoxError, RedactedHostErrorSource};
 use crate::processor_charge_persistence::{
-    attestation_by_charge, attestation_matches_source, expected_final_resolution_code,
-    expected_prior_resolution_code, parse_charge_state_code, parse_kind, parse_progression,
-    parse_role, processor_charge_from_row,
+    attestation_by_charge, expected_final_resolution_code, expected_prior_resolution_code,
+    lock_processor_charge, parse_charge_state_code, parse_kind, parse_progression, parse_role,
+    verify_attested_charge,
 };
 use crate::renewal_failure::{
     RenewalFailureApplication, RenewalFailureStoreError, apply_resolved_automatic_renewal_failure,
@@ -54,7 +54,7 @@ pub use manual_failure::{
 pub use pages::{attempt_review_page, processor_charge_review_page};
 
 #[cfg(test)]
-use external_reversal::{charge_locator, lock_processor_charge};
+use external_reversal::charge_locator;
 
 pub(crate) const INVALID_OPERATOR_STATE: &str = "canonical operator review state is invalid";
 
@@ -91,6 +91,18 @@ impl From<RenewalFailureStoreError> for OperatorReviewError {
             RenewalFailureStoreError::Sql(error) => Self::Sql(error),
             RenewalFailureStoreError::Attempt(error) => error.into(),
             RenewalFailureStoreError::InvalidState(_) => Self::InvalidState(INVALID_OPERATOR_STATE),
+        }
+    }
+}
+
+impl From<crate::ProcessorChargeStoreError> for OperatorReviewError {
+    fn from(error: crate::ProcessorChargeStoreError) -> Self {
+        match error {
+            crate::ProcessorChargeStoreError::Sql(error) => Self::Sql(error),
+            crate::ProcessorChargeStoreError::Attempt(error) => error.into(),
+            crate::ProcessorChargeStoreError::InvalidState(_) => {
+                Self::InvalidState(INVALID_OPERATOR_STATE)
+            }
         }
     }
 }

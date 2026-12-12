@@ -225,6 +225,33 @@ async fn contention_after_claim_rolls_back_one_target_and_continues_the_page()
             insert_host_charge(&database.pool, account, Utc::now() - Duration::minutes(32)).await?;
         let later =
             insert_host_charge(&database.pool, account, Utc::now() - Duration::minutes(31)).await?;
+        let busy_charge =
+            insert_host_charge(&database.pool, account, Utc::now() - Duration::minutes(33)).await?;
+        let order = syrup_rail::GatewayOrderId::from_correlation(&format!(
+            "order_{}",
+            busy_charge.0.simple()
+        ))?;
+        let evidence = syrup_rail::ProcessorEvidence::new(
+            Some(syrup_rail::GatewayTransactionId::new("held-charge")?),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Default::default(),
+        );
+        crate::store_compensating_processor_charge(
+            &database.pool,
+            syrup_rail::PaymentAttemptId::new(busy_charge.0),
+            &order,
+            &evidence,
+        )
+        .await?;
+        let mut charge_lock = database.pool.begin().await?;
+        sqlx::query("SELECT id FROM billing_processor_charges WHERE attempt_id = $1 FOR UPDATE")
+            .bind(busy_charge.0)
+            .execute(&mut *charge_lock)
+            .await?;
         let targets = LockFirstAttemptTargets {
             pool: database.pool.clone(),
             blocked_attempt_id: contended.0,
@@ -238,7 +265,16 @@ async fn contention_after_claim_rolls_back_one_target_and_continues_the_page()
         )
         .await?;
         assert_eq!(summary.failed(), 1);
-        assert_eq!(summary.skipped(), 1);
+        assert_eq!(summary.skipped(), 2);
+        assert_eq!(
+            attempt_status(&database.pool, busy_charge.0).await?,
+            "pending"
+        );
+        assert_eq!(
+            target_status(&database.pool, busy_charge.1).await?,
+            "reserved"
+        );
+        charge_lock.rollback().await?;
         assert!(targets.blocker.lock().await.is_none());
         assert_eq!(
             attempt_status(&database.pool, contended.0).await?,

@@ -37,6 +37,19 @@ pub enum ExternalReversalHostTransitionOutcome {
 
 #[async_trait]
 pub trait ExternalReversalHostStore: Send + Sync {
+    /// Acquire the host-owned target row on this connection before Syrup Rail
+    /// locks the target's attempts in ID order. Use the same scoped row lock as
+    /// the host's other target writers, including `release` and
+    /// `HostChargeTargetStore::preflight_target`, so operator attestation and
+    /// host-charge application take the target and its attempts in one order.
+    /// Return `Ok(())` without locking only when no host writer locks a row
+    /// for this target.
+    async fn lock_target(
+        &self,
+        connection: &mut PgConnection,
+        target: ExternalReversalHostChargeRelease,
+    ) -> Result<(), ExternalReversalHostStoreError>;
+
     async fn release(
         &self,
         connection: &mut PgConnection,
@@ -85,7 +98,21 @@ pub async fn attest_external_reversal(
         transaction.commit().await?;
         return Ok(ExternalReversalAttestationOutcome::NotFound);
     };
-    if let Some(plan_key) = &locator.plan_key {
+    if let Some(target_id) = locator.host_target_id {
+        let target = ExternalReversalHostChargeRelease::new(
+            locator.billing_scope_id,
+            locator.subscriber_id,
+            target_id,
+        );
+        host.lock_target(&mut transaction, target).await?;
+        crate::host_charges::lock_host_attempts_for_release(
+            &mut transaction,
+            target.billing_scope_id(),
+            target.subscriber_id(),
+            target.target_id(),
+        )
+        .await?;
+    } else if let Some(plan_key) = &locator.plan_key {
         lock_subscription_aggregate(&mut transaction, locator.subscriber_id, plan_key).await?;
     }
     let Some(attempt) = lock_payment_attempt_by_id_on_connection(
@@ -122,19 +149,17 @@ pub async fn attest_external_reversal(
             && existing.kind() == kind
             && existing.reason() == reason
             && existing.gateway_transaction_id() == expected_transaction_id
-            && charge.progression() == ProcessorChargeProgression::ExternallyReversed
-            && attestation_matches_source(&existing, &attempt, &charge);
-        if matches && can_release_host_target(&attempt, &charge) {
-            release_host_target(host, &mut transaction, &attempt).await?;
+            && verify_attested_charge(&mut transaction, &existing, &attempt, &charge).await?;
+        if !matches {
+            transaction.commit().await?;
+            return Ok(ExternalReversalAttestationOutcome::ReplayConflict);
         }
+        let attempt =
+            settle_attestation(&mut transaction, host, &attempt, &charge, &existing).await?;
         transaction.commit().await?;
-        return Ok(if matches {
-            ExternalReversalAttestationOutcome::Replayed {
-                attempt,
-                attestation: existing,
-            }
-        } else {
-            ExternalReversalAttestationOutcome::ReplayConflict
+        return Ok(ExternalReversalAttestationOutcome::Replayed {
+            attempt,
+            attestation: existing,
         });
     }
 
@@ -162,60 +187,18 @@ pub async fn attest_external_reversal(
         attested_at,
     )
     .await?;
-    let updated = sqlx::query(
-        r#"
-        UPDATE billing_processor_charges
-        SET progression_state = 'externally_reversed',
-            state_code = $2,
-            externally_reversed_at = COALESCE(externally_reversed_at, clock_timestamp()),
-            updated_at = clock_timestamp()
-        WHERE id = $1 AND progression_state = 'external_reversal_required'
-        "#,
-    )
-    .bind(processor_charge_id.as_uuid())
-    .bind(&prior)
-    .execute(&mut *transaction)
-    .await?;
-    if updated.rows_affected() != 1 {
-        return Err(OperatorReviewError::InvalidState(
-            "eligible processor charge did not accept external reversal",
-        ));
-    }
-    if charge.role() == ProcessorChargeRole::Primary && !attempt.status().is_terminal() {
-        let updated = sqlx::query(
-            r#"
-            UPDATE billing_payment_attempts
-            SET status = 'failed', resolution_code = $2,
-                resolved_at = $3, updated_at = $3
-            WHERE id = $1 AND status = $4
-            "#,
-        )
-        .bind(attempt.identity().attempt_id().as_uuid())
-        .bind(final_code.as_str())
-        .bind(attested_at)
-        .bind(attempt.status().as_str())
-        .execute(&mut *transaction)
-        .await?;
-        if updated.rows_affected() != 1 {
-            return Err(OperatorReviewError::InvalidState(
-                "eligible attempt did not accept external reversal",
-            ));
-        }
-    }
-    if can_release_host_target(&attempt, &charge) {
-        release_host_target(host, &mut transaction, &attempt).await?;
-    }
-    let attempt = load_attempt(
-        &mut transaction,
-        locator.billing_scope_id,
-        locator.attempt_id,
-    )
-    .await?;
     let attestation = attestation_by_charge(&mut transaction, processor_charge_id.into_uuid())
         .await?
         .ok_or(OperatorReviewError::InvalidState(
             "external reversal attestation disappeared while locked",
         ))?;
+    if !verify_attested_charge(&mut transaction, &attestation, &attempt, &charge).await? {
+        return Err(OperatorReviewError::InvalidState(
+            "stored reversal evidence changed",
+        ));
+    }
+    let attempt =
+        settle_attestation(&mut transaction, host, &attempt, &charge, &attestation).await?;
     transaction.commit().await?;
     Ok(ExternalReversalAttestationOutcome::Attested {
         attempt,
@@ -267,28 +250,6 @@ pub(super) async fn charge_locator(
     .transpose()
 }
 
-pub(super) async fn lock_processor_charge(
-    transaction: &mut Transaction<'_, Postgres>,
-    charge_id: ProcessorChargeId,
-) -> Result<Option<ProcessorCharge>, OperatorReviewError> {
-    let row = sqlx::query(
-        r#"
-        SELECT id, attempt_id, billing_scope_id, gateway_account_id,
-            gateway_order_id, attempt_kind, amount_cents, currency,
-            charge_role, progression_state, state_code,
-            gateway_transaction_id, gateway_payment_method_reference,
-            gateway_response, gateway_response_code, gateway_response_text,
-            gateway_condition, payment_type, card_brand, card_last4,
-            card_exp_month, card_exp_year, observed_at
-        FROM billing_processor_charges WHERE id = $1 FOR UPDATE
-        "#,
-    )
-    .bind(charge_id.as_uuid())
-    .fetch_optional(&mut **transaction)
-    .await?;
-    row.as_ref().map(processor_charge_from_row).transpose()
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn insert_attestation(
     transaction: &mut Transaction<'_, Postgres>,
@@ -302,14 +263,7 @@ async fn insert_attestation(
     attested_at: DateTime<Utc>,
 ) -> Result<(), OperatorReviewError> {
     let identity = attempt.identity();
-    let evidence = charge.evidence();
-    let descriptor = evidence.descriptor();
-    let transaction_id = evidence
-        .transaction_id()
-        .ok_or(OperatorReviewError::InvalidState(
-            "eligible charge is missing transaction identity",
-        ))?;
-    sqlx::query(
+    let inserted = sqlx::query(
         r#"
         INSERT INTO billing_external_reversal_attestations (
             processor_charge_id, attempt_id, actor_id, reversal_kind, reason,
@@ -319,10 +273,21 @@ async fn insert_attestation(
             gateway_payment_method_reference, gateway_response, gateway_response_code,
             gateway_response_text, gateway_condition, payment_type, card_brand,
             card_last4, card_exp_month, card_exp_year, attested_at
-        ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-            $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24
         )
+        SELECT
+            c.id, $2, $3, $4, $5,
+            $6, $7,
+            $8, $9, c.gateway_order_id,
+            c.amount_cents, c.currency, c.gateway_transaction_id,
+            c.gateway_payment_method_reference, c.gateway_response, c.gateway_response_code,
+            c.gateway_response_text, c.gateway_condition, c.payment_type, c.card_brand,
+            c.card_last4, c.card_exp_month, c.card_exp_year, $10
+        FROM billing_processor_charges AS c
+        WHERE c.id = $1
+            AND c.attempt_id = $2
+            AND c.gateway_account_id = $8
+            AND public.billing_canonical_gateway_transaction_id(c.gateway_transaction_id)
+                IS NOT NULL
         "#,
     )
     .bind(charge.id().as_uuid())
@@ -334,27 +299,14 @@ async fn insert_attestation(
     .bind(final_code.as_str())
     .bind(identity.gateway_account_id().as_uuid())
     .bind(identity.gateway_configuration_id().as_uuid())
-    .bind(charge.gateway_order_id().expose())
-    .bind(charge.amount().cents())
-    .bind(charge.amount().currency().as_str())
-    .bind(transaction_id.expose())
-    .bind(
-        evidence
-            .payment_method_reference()
-            .map(|value| value.expose()),
-    )
-    .bind(evidence.response().map(|value| value.expose()))
-    .bind(evidence.response_code().map(|value| value.expose()))
-    .bind(evidence.response_text().map(|value| value.expose()))
-    .bind(evidence.condition().map(|value| value.expose()))
-    .bind(descriptor.payment_type().map(|value| value.expose()))
-    .bind(descriptor.card_brand().map(|value| value.expose()))
-    .bind(descriptor.card_last_four().map(|value| value.expose()))
-    .bind(descriptor.card_exp_month())
-    .bind(descriptor.card_exp_year())
     .bind(attested_at)
     .execute(&mut **transaction)
     .await?;
+    if inserted.rows_affected() != 1 {
+        return Err(OperatorReviewError::InvalidState(
+            "eligible charge is missing transaction identity",
+        ));
+    }
     Ok(())
 }
 
@@ -371,12 +323,7 @@ fn locator_matches(
         && locator.kind == attempt.kind()
         && locator.plan_key.as_ref() == attempt.request().target().plan_key()
         && locator.host_target_id == attempt.request().target().host_charge_target_id()
-        && charge.attempt_id() == identity.attempt_id()
-        && charge.billing_scope_id() == identity.billing_scope_id()
-        && charge.gateway_account_id() == identity.gateway_account_id()
-        && charge.attempt_kind() == attempt.kind()
-        && charge.gateway_order_id() == attempt.request().gateway_order_id()
-        && charge.amount() == attempt.request().amount()
+        && crate::processor_charge_persistence::charge_matches_attempt(charge, attempt)
 }
 
 fn processor_charge_can_attest_external_reversal(charge: &ProcessorCharge) -> bool {
@@ -391,12 +338,57 @@ fn processor_charge_can_attest_external_reversal(charge: &ProcessorCharge) -> bo
         )
 }
 
-fn can_release_host_target(attempt: &PaymentAttempt, charge: &ProcessorCharge) -> bool {
-    attempt.kind() == PaymentAttemptKind::HostCharge
-        && (matches!(
-            attempt.status(),
+// Legacy initial enrollment could reopen an already resolved attempt for its
+// first approved charge. Its resolved_at timestamp survives that transition.
+// The attestation closes that review, even if the earlier decline had its own ID.
+fn reopened_initial_review(attempt: &PaymentAttempt, charge: &ProcessorCharge) -> bool {
+    attempt.kind() == PaymentAttemptKind::SubscriptionInitial
+        && attempt.status() == PaymentAttemptStatus::ReviewRequired
+        && attempt.state().timestamps().resolved_at().is_some()
+        && charge.role() == syrup_rail::ProcessorChargeRole::Primary
+        && matches!(
+            attempt.state().resolution_code(),
+            None | Some(PaymentResolutionCode::SubscriptionApprovedPeriodExpired)
+        )
+}
+
+/// A verified reversal settles the same transaction on first write and on replay,
+/// including attestations written before additional charges were matched by identity
+/// and historical reversal closures whose recorded transaction differed from the attested sale.
+async fn settle_attestation(
+    transaction: &mut Transaction<'_, Postgres>,
+    host: &dyn ExternalReversalHostStore,
+    attempt: &PaymentAttempt,
+    charge: &ProcessorCharge,
+    attestation: &ExternalReversalAttestation,
+) -> Result<PaymentAttempt, OperatorReviewError> {
+    let settles_attempt_sale =
+        crate::processor_charges::is_attempt_sale(attempt, charge.role(), charge.evidence())
+            && (!attempt.status().is_terminal()
+                || (attempt.status() == PaymentAttemptStatus::Failed
+                    && attempt.state().resolution_code().is_some_and(|code| {
+                        code.category() == syrup_rail::PaymentResolutionCategory::ExternallyReversed
+                    })
+                    && (attempt.sale_attestation()
+                        == syrup_rail::AttemptSaleAttestation::Unverified
+                        || attempt.state().resolution_code()
+                            != Some(attestation.final_resolution_code())
+                        || attempt.state().timestamps().resolved_at()
+                            != Some(attestation.attested_at()))));
+    if settles_attempt_sale || reopened_initial_review(attempt, charge) {
+        crate::attempts::close_attested_attempt(transaction, attempt, attestation).await?;
+    }
+    let current = crate::attempts::reload_payment_attempt(transaction, attempt).await?;
+    if current.kind() == PaymentAttemptKind::HostCharge
+        && matches!(
+            current.status(),
             PaymentAttemptStatus::Declined | PaymentAttemptStatus::Failed
-        ) || (charge.role() == ProcessorChargeRole::Primary && !attempt.status().is_terminal()))
+        )
+        && current.sale_attestation() != syrup_rail::AttemptSaleAttestation::Unverified
+    {
+        release_host_target(host, transaction, &current).await?;
+    }
+    Ok(current)
 }
 
 async fn release_host_target(
@@ -408,6 +400,19 @@ async fn release_host_target(
         OperatorReviewError::InvalidState("host charge is missing exact target"),
     )?;
     let identity = attempt.identity();
+    if crate::host_charges::target_has_unverified_host_charge_reversal(
+        transaction,
+        &crate::HostChargeLedgerAdmissionQuery::new(
+            identity.billing_scope_id(),
+            identity.subscriber_id(),
+            target_id,
+            crate::HostChargeLedgerAdmissionMode::Release,
+        ),
+    )
+    .await?
+    {
+        return Ok(());
+    }
     let _ = host
         .release(
             &mut *transaction,
@@ -419,27 +424,4 @@ async fn release_host_target(
         )
         .await?;
     Ok(())
-}
-
-async fn load_attempt(
-    transaction: &mut Transaction<'_, Postgres>,
-    scope: BillingScopeId,
-    attempt_id: PaymentAttemptId,
-) -> Result<PaymentAttempt, OperatorReviewError> {
-    let query = format!(
-        "{} WHERE billing_scope_id = $1 AND id = $2",
-        crate::attempts::PAYMENT_ATTEMPT_SELECT
-    );
-    // Only crate-owned SQL fragments are interpolated; values remain bound below.
-    let row = sqlx::query(sqlx::AssertSqlSafe(query))
-        .bind(scope.as_uuid())
-        .bind(attempt_id.as_uuid())
-        .fetch_optional(&mut **transaction)
-        .await?
-        .ok_or(OperatorReviewError::InvalidState(
-            "operator review attempt disappeared",
-        ))?;
-    payment_attempt_from_row(&row).map_err(|_| {
-        OperatorReviewError::InvalidState("post-attestation payment attempt is invalid")
-    })
 }

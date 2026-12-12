@@ -57,7 +57,7 @@ pub(crate) enum AttemptTransition {
     },
     LateApprovalReview {
         resolution_code: Option<PaymentResolutionCode>,
-        message: &'static str,
+        message: Option<&'static str>,
     },
 }
 
@@ -71,7 +71,32 @@ pub(crate) async fn persist_attempt_transition(
     attempt: &PaymentAttempt,
     evidence: &ProcessorEvidence,
     transition: AttemptTransition,
-) -> Result<(), PaymentAttemptStoreError> {
+) -> Result<Option<syrup_rail::ExternalReversalAttestation>, PaymentAttemptStoreError> {
+    let attestation = match transition {
+        AttemptTransition::Resolved { .. } | AttemptTransition::LateApprovalReview { .. } => {
+            crate::processor_charges::attestation_for_sale(
+                connection,
+                attempt,
+                evidence.transaction_id(),
+            )
+            .await
+            .map_err(|error| match error {
+                crate::ProcessorChargeStoreError::Sql(error) => {
+                    PaymentAttemptStoreError::Sql(error)
+                }
+                crate::ProcessorChargeStoreError::Attempt(error) => error,
+                crate::ProcessorChargeStoreError::InvalidState(_) => invalid_state(),
+            })?
+        }
+        AttemptTransition::Approved(_) => None,
+    };
+    let transition = match &attestation {
+        Some(reversal) => AttemptTransition::Resolved {
+            status: AttemptResolutionStatus::Failed,
+            resolution_code: Some(reversal.final_resolution_code()),
+        },
+        None => transition,
+    };
     let descriptor = evidence.descriptor();
     // Written with the rest of the response's evidence. Schema v7's
     // `varchar(1)` column holds any parsed code. An approval reconciled from
@@ -92,6 +117,13 @@ pub(crate) async fn persist_attempt_transition(
         message,
     } = transition
     {
+        let response_text = match (message, evidence.response_text()) {
+            (Some(note), Some(text)) => {
+                Some(GatewayDiagnostic::new(&format!("{note} {}", text.expose())))
+            }
+            (Some(note), None) => Some(GatewayDiagnostic::new(note)),
+            (None, text) => text.cloned(),
+        };
         let result = sqlx::query(
             r#"
             UPDATE billing_payment_attempts
@@ -99,15 +131,12 @@ pub(crate) async fn persist_attempt_transition(
                 gateway_transaction_id = $2,
                 gateway_payment_method_reference = $3,
                 gateway_response = $4, gateway_response_code = $5,
-                gateway_response_text = CASE
-                    WHEN $6 IS NULL THEN $14
-                    ELSE left($14 || ' ' || $6, 512)
-                END,
+                gateway_response_text = $6,
                 gateway_condition = $7,
                 payment_type = $8, card_brand = $9, card_last4 = $10,
                 card_exp_month = $11, card_exp_year = $12,
                 resolution_code = $13,
-                gateway_avs_response = $15,
+                gateway_avs_response = $14,
                 review_required_at = COALESCE(review_required_at, clock_timestamp()),
                 updated_at = clock_timestamp()
             WHERE id = $1
@@ -123,7 +152,7 @@ pub(crate) async fn persist_attempt_transition(
         )
         .bind(evidence.response().map(GatewayDiagnostic::expose))
         .bind(evidence.response_code().map(GatewayDiagnostic::expose))
-        .bind(evidence.response_text().map(GatewayDiagnostic::expose))
+        .bind(response_text.as_ref().map(GatewayDiagnostic::expose))
         .bind(evidence.condition().map(GatewayDiagnostic::expose))
         .bind(descriptor.payment_type().map(GatewayDiagnostic::expose))
         .bind(descriptor.card_brand().map(GatewayDiagnostic::expose))
@@ -131,14 +160,18 @@ pub(crate) async fn persist_attempt_transition(
         .bind(descriptor.card_exp_month())
         .bind(descriptor.card_exp_year())
         .bind(resolution_code.map(PaymentResolutionCode::as_str))
-        .bind(message)
         .bind(avs_response)
         .execute(&mut *connection)
         .await?;
         if result.rows_affected() != 1 {
             return Err(invalid_state());
         }
-        return Ok(());
+        crate::processor_charges::promote_reversal_charges(
+            connection,
+            std::slice::from_ref(attempt.identity().attempt_id().as_uuid()),
+        )
+        .await?;
+        return Ok(None);
     }
 
     let (status, resolution_code, subscription_id, payment_method_id) = match transition {
@@ -178,7 +211,7 @@ pub(crate) async fn persist_attempt_transition(
             resolution_code = $16,
             gateway_avs_response = $17,
             resolved_at = CASE WHEN $2 IN ('approved', 'declined', 'failed')
-                THEN clock_timestamp() ELSE resolved_at END,
+                THEN COALESCE($18, clock_timestamp()) ELSE resolved_at END,
             review_required_at = CASE WHEN $2 = 'review_required'
                 THEN COALESCE(review_required_at, clock_timestamp()) ELSE review_required_at END,
             updated_at = clock_timestamp()
@@ -206,11 +239,53 @@ pub(crate) async fn persist_attempt_transition(
     .bind(descriptor.card_exp_year())
     .bind(resolution_code.map(PaymentResolutionCode::as_str))
     .bind(avs_response)
-    .execute(connection)
+    .bind(attestation.as_ref().map(|value| value.attested_at()))
+    .execute(&mut *connection)
     .await?;
     if result.rows_affected() != 1 {
         return Err(invalid_state());
     }
+    if matches!(
+        status,
+        PaymentAttemptStatus::Declined | PaymentAttemptStatus::Failed
+    ) || evidence.transaction_id() != attempt.state().processor_evidence().transaction_id()
+        || resolution_code == Some(PaymentResolutionCode::SubscriptionInitialCurrentGrantConflict)
+    {
+        crate::processor_charges::promote_reversal_charges(
+            connection,
+            std::slice::from_ref(attempt.identity().attempt_id().as_uuid()),
+        )
+        .await?;
+    }
+    Ok(attestation)
+}
+
+/// Close the locked attempt from an attestation whose sale has been verified.
+pub(crate) async fn close_attested_attempt(
+    connection: &mut PgConnection,
+    attempt: &PaymentAttempt,
+    attestation: &syrup_rail::ExternalReversalAttestation,
+) -> Result<(), PaymentAttemptStoreError> {
+    let id = attempt.identity().attempt_id();
+    let result = sqlx::query(
+        "UPDATE billing_payment_attempts SET status = 'failed',
+        resolution_code = $2, resolved_at = $3, updated_at = clock_timestamp()
+        WHERE id = $1 AND status = $4",
+    )
+    .bind(id.as_uuid())
+    .bind(attestation.final_resolution_code().as_str())
+    .bind(attestation.attested_at())
+    .bind(attempt.status().as_str())
+    .execute(&mut *connection)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(invalid_state());
+    }
+    crate::processor_charges::promote_reversal_charges(
+        connection,
+        std::slice::from_ref(id.as_uuid()),
+    )
+    .await?;
     Ok(())
 }
 
@@ -262,6 +337,11 @@ pub(super) async fn reject_prepared_attempt(
     .bind(resolution_code.as_str())
     .bind(message)
     .execute(&mut **transaction)
+    .await?;
+    crate::processor_charges::promote_reversal_charges(
+        transaction,
+        std::slice::from_ref(attempt.identity().attempt_id().as_uuid()),
+    )
     .await?;
     find_payment_attempt_by_id_in_transaction(
         transaction,

@@ -6,14 +6,15 @@ use syrup_rail::{
     BillingContactSnapshot, BillingScopeId, ChargeAmount, ChargeHostTarget, GatewayAccountMode,
     HostChargeReservation, HostChargeTargetId, HostChargeTargetRejection, HostChargeTargetSnapshot,
     HostChargeTargetTransition, HostChargeTargetTransitionOutcome, IdempotencyKey, PaymentAttempt,
-    PaymentAttemptFingerprint, PaymentAttemptId, PaymentAttemptKind, SubscriberId,
+    PaymentAttemptFingerprint, PaymentAttemptId, PaymentAttemptKind,
+    PaymentAttemptReplayDisposition, SubscriberId,
 };
 use thiserror::Error;
 
 use crate::{
     attempts::{
-        AttemptReplayDisposition, BindBillingAddress, attempt_replay_disposition,
-        find_payment_attempt_by_idempotency_in_transaction, prepared_replay_required_mode_changed,
+        BindBillingAddress, find_payment_attempt_by_idempotency_in_transaction,
+        prepared_replay_required_mode_changed,
     },
     host_error::{BoxError, RedactedHostErrorSource},
 };
@@ -208,12 +209,13 @@ pub trait HostChargeTargetStore: Send + Sync {
     /// be interpreted as a card decline.
     ///
     /// Application and reconciliation transactions ordinarily commit only when
-    /// this callback returns `Applied` or `ExactReplay`. One canonical replay
-    /// exception preserves the target-before-attempt lock order: if a `Paid`
-    /// callback returns `StaleTarget` or `Unchanged` and the subsequently locked
-    /// attempt is already approved, Syrup Rail returns that approved attempt.
-    /// This permits a later reversal to remain monotonic; implementations must
-    /// never move a reversed target back to paid. Other persistent refusals
+    /// this callback returns `Applied` or `ExactReplay`. For approvals and submitted
+    /// failures, the preflight callback locks the target before the attempt is read.
+    /// A replay of an applied approval preserves the current target state.
+    /// When the attempt's sale already
+    /// has a verified reversal, `ReleasedAfterExternalReversal` may return
+    /// `Unchanged { reason: ReleaseUnsafe }` to keep the target claimed for another
+    /// charge while the attested sale closes. Other persistent refusals
     /// intentionally leave the canonical attempt unresolved and require the
     /// host to repair or explicitly reconcile its target state before retrying
     /// cleanup.
@@ -288,11 +290,11 @@ pub async fn preflight_host_charge_in_transaction(
         if !host_charge_attempt_matches_command(&observed, command, None) {
             return Ok(HostChargePreflightOutcome::IdempotencyConflict);
         }
-        let disposition = attempt_replay_disposition(&observed);
-        if disposition == AttemptReplayDisposition::ReturnCanonical {
+        let disposition = observed.replay_disposition();
+        if disposition == PaymentAttemptReplayDisposition::ReturnCanonical {
             return Ok(HostChargePreflightOutcome::Replay(Box::new(observed)));
         }
-        if disposition == AttemptReplayDisposition::RepairUnsubmittedReview
+        if disposition == PaymentAttemptReplayDisposition::CheckLocalExpiry
             || prepared_replay_required_mode_changed(&observed, required_gateway_account_mode)
         {
             let locked = crate::lock_payment_attempt_by_idempotency_in_transaction(
@@ -327,7 +329,25 @@ pub async fn preflight_host_charge_in_transaction(
     .await?;
     Ok(match (decision, existing) {
         (HostChargeReservationDecision::Reserved(snapshot), None) => {
-            HostChargePreflightOutcome::Continue(snapshot)
+            if target_has_unverified_host_charge_reversal(
+                transaction,
+                &HostChargeLedgerAdmissionQuery::new(
+                    command.billing_scope_id(),
+                    command.subscriber_id(),
+                    command.target_id(),
+                    HostChargeLedgerAdmissionMode::Reserve {
+                        idempotency_key: command.idempotency_key().clone(),
+                    },
+                ),
+            )
+            .await?
+            {
+                HostChargePreflightOutcome::Rejected {
+                    reason: HostChargeTargetRejection::LedgerUnsafe,
+                }
+            } else {
+                HostChargePreflightOutcome::Continue(snapshot)
+            }
         }
         (HostChargeReservationDecision::Reserved(snapshot), Some(existing))
         | (HostChargeReservationDecision::IdempotentContender(snapshot), Some(existing)) => {
@@ -372,45 +392,85 @@ pub async fn reserve_host_charge_in_transaction(
         target_id,
         request.idempotency_key().clone(),
     );
+    let mut savepoint = sqlx::Acquire::begin(&mut **transaction).await?;
     let decision = targets
-        .reserve_target(transaction, &target_reservation)
+        .reserve_target(&mut savepoint, &target_reservation)
         .await?;
     let snapshot = match decision {
         HostChargeReservationDecision::Reserved(snapshot) => snapshot,
         HostChargeReservationDecision::IdempotentContender(snapshot) => {
             let existing = crate::lock_payment_attempt_by_idempotency_in_transaction(
-                transaction,
+                &mut savepoint,
                 identity.billing_scope_id(),
                 identity.subscriber_id(),
                 request.idempotency_key(),
             )
             .await?
             .ok_or(HostChargeStoreError::InvalidState)?;
-            return Ok(
-                if snapshot != reservation.snapshot()
-                    || !host_charge_attempt_matches_reservation_without_required_mode(
-                        &existing,
-                        reservation,
-                    )
-                {
-                    HostChargeReservationOutcome::IdempotencyConflict
-                } else if prepared_replay_required_mode_changed(
+            let outcome = if snapshot != reservation.snapshot()
+                || !host_charge_attempt_matches_reservation_without_required_mode(
                     &existing,
-                    identity.required_gateway_account_mode(),
+                    reservation,
                 ) {
-                    HostChargeReservationOutcome::GatewayAccountModeChanged
-                } else {
-                    HostChargeReservationOutcome::Replay(existing)
-                },
-            );
+                HostChargeReservationOutcome::IdempotencyConflict
+            } else if target_has_unverified_host_charge_reversal(
+                &mut savepoint,
+                &HostChargeLedgerAdmissionQuery::new(
+                    identity.billing_scope_id(),
+                    identity.subscriber_id(),
+                    target_id,
+                    HostChargeLedgerAdmissionMode::Reserve {
+                        idempotency_key: request.idempotency_key().clone(),
+                    },
+                ),
+            )
+            .await?
+            {
+                HostChargeReservationOutcome::Rejected {
+                    reason: HostChargeTargetRejection::LedgerUnsafe,
+                }
+            } else if prepared_replay_required_mode_changed(
+                &existing,
+                identity.required_gateway_account_mode(),
+            ) {
+                HostChargeReservationOutcome::GatewayAccountModeChanged
+            } else {
+                HostChargeReservationOutcome::Replay(existing)
+            };
+            if matches!(outcome, HostChargeReservationOutcome::Replay(_)) {
+                savepoint.commit().await?;
+            } else {
+                savepoint.rollback().await?;
+            }
+            return Ok(outcome);
         }
         HostChargeReservationDecision::Rejected { reason } => {
+            savepoint.rollback().await?;
             return Ok(HostChargeReservationOutcome::Rejected { reason });
         }
     };
     if snapshot != reservation.snapshot() {
+        savepoint.rollback().await?;
         return Ok(HostChargeReservationOutcome::Rejected {
             reason: HostChargeTargetRejection::ChargeChanged,
+        });
+    }
+    if target_has_unverified_host_charge_reversal(
+        &mut savepoint,
+        &HostChargeLedgerAdmissionQuery::new(
+            identity.billing_scope_id(),
+            identity.subscriber_id(),
+            target_id,
+            HostChargeLedgerAdmissionMode::Reserve {
+                idempotency_key: request.idempotency_key().clone(),
+            },
+        ),
+    )
+    .await?
+    {
+        savepoint.rollback().await?;
+        return Ok(HostChargeReservationOutcome::Rejected {
+            reason: HostChargeTargetRejection::LedgerUnsafe,
         });
     }
 
@@ -449,13 +509,13 @@ pub async fn reserve_host_charge_in_transaction(
     .bind(request.billing_contact().email())
     .bind(identity.required_gateway_account_mode().as_str())
     .bind_billing_address(request.billing_contact().address())
-    .execute(&mut **transaction)
+    .execute(&mut *savepoint)
     .await?;
     let attempt_id = if inserted.rows_affected() == 1 {
         identity.attempt_id()
     } else {
         crate::lock_payment_attempt_by_idempotency_in_transaction(
-            transaction,
+            &mut savepoint,
             identity.billing_scope_id(),
             identity.subscriber_id(),
             request.idempotency_key(),
@@ -466,18 +526,21 @@ pub async fn reserve_host_charge_in_transaction(
         .attempt_id()
     };
     let attempt = crate::find_payment_attempt_by_id_in_transaction(
-        transaction,
+        &mut savepoint,
         identity.billing_scope_id(),
         attempt_id,
     )
     .await?
     .ok_or(HostChargeStoreError::InvalidState)?;
     if !host_charge_attempt_matches_reservation_without_required_mode(&attempt, reservation) {
+        savepoint.rollback().await?;
         return Ok(HostChargeReservationOutcome::IdempotencyConflict);
     }
     if prepared_replay_required_mode_changed(&attempt, identity.required_gateway_account_mode()) {
+        savepoint.rollback().await?;
         return Ok(HostChargeReservationOutcome::GatewayAccountModeChanged);
     }
+    savepoint.commit().await?;
     Ok(if inserted.rows_affected() == 1 {
         HostChargeReservationOutcome::Reserved(attempt)
     } else {
@@ -491,6 +554,7 @@ pub async fn admit_host_charge_submission_in_transaction(
     reservation: &HostChargeReservation,
 ) -> Result<HostChargeSubmissionOutcome, HostChargeStoreError> {
     crate::attempts::set_enrollment_timeouts(transaction).await?;
+    crate::attempts::require_statement_snapshots(transaction).await?;
     let identity = reservation.identity();
     let target_id = reservation.snapshot().target_id();
     // Observe without locking before entering the host callback. The callback
@@ -506,9 +570,7 @@ pub async fn admit_host_charge_submission_in_transaction(
     if !host_charge_attempt_matches_reservation_without_required_mode(&observed, reservation) {
         return Err(HostChargeStoreError::InvalidState);
     }
-    if observed.status() != syrup_rail::PaymentAttemptStatus::Pending
-        || observed.state().timestamps().submitted_at().is_some()
-    {
+    if !observed.is_prepared_for_submission() {
         return Ok(HostChargeSubmissionOutcome::AlreadyAdmitted(observed));
     }
     if !host_charge_attempt_matches_reservation(&observed, reservation) {
@@ -537,21 +599,35 @@ pub async fn admit_host_charge_submission_in_transaction(
     if !host_charge_attempt_matches_reservation_without_required_mode(&attempt, reservation) {
         return Err(HostChargeStoreError::InvalidState);
     }
-    if attempt.status() != syrup_rail::PaymentAttemptStatus::Pending
-        || attempt.state().timestamps().submitted_at().is_some()
-    {
+    if !attempt.is_prepared_for_submission() {
         return Ok(HostChargeSubmissionOutcome::AlreadyAdmitted(attempt));
     }
     if !host_charge_attempt_matches_reservation(&attempt, reservation) {
         return Err(HostChargeStoreError::InvalidState);
     }
-    let rejection = match decision {
+    let mut rejection = match decision {
         HostChargeSubmissionDecision::Admitted(snapshot) if snapshot == reservation.snapshot() => {
             None
         }
         HostChargeSubmissionDecision::Admitted(_) => Some(HostChargeTargetRejection::ChargeChanged),
         HostChargeSubmissionDecision::Rejected { reason } => Some(reason),
     };
+    if rejection.is_none()
+        && target_has_unverified_host_charge_reversal(
+            transaction,
+            &HostChargeLedgerAdmissionQuery::new(
+                identity.billing_scope_id(),
+                identity.subscriber_id(),
+                target_id,
+                HostChargeLedgerAdmissionMode::Submit {
+                    attempt_id: identity.attempt_id(),
+                },
+            ),
+        )
+        .await?
+    {
+        rejection = Some(HostChargeTargetRejection::LedgerUnsafe);
+    }
     if let Some(reason) = rejection {
         let updated = sqlx::query(
             r#"
@@ -574,6 +650,11 @@ pub async fn admit_host_charge_submission_in_transaction(
         if updated.rows_affected() != 1 {
             return Err(HostChargeStoreError::InvalidState);
         }
+        crate::processor_charges::promote_reversal_charges(
+            transaction,
+            std::slice::from_ref(identity.attempt_id().as_uuid()),
+        )
+        .await?;
         let attempt = crate::find_payment_attempt_by_id_in_transaction(
             transaction,
             identity.billing_scope_id(),
@@ -646,191 +727,14 @@ pub(crate) fn host_charge_attempt_matches_reservation(
         && attempt.request() == reservation.request()
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum HostChargeLedgerAdmissionMode {
-    Reserve { idempotency_key: IdempotencyKey },
-    Submit { attempt_id: PaymentAttemptId },
-    Release,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HostChargeLedgerAdmissionQuery {
-    billing_scope_id: BillingScopeId,
-    subscriber_id: SubscriberId,
-    target_id: HostChargeTargetId,
-    mode: HostChargeLedgerAdmissionMode,
-}
-
-impl HostChargeLedgerAdmissionQuery {
-    pub const fn new(
-        billing_scope_id: BillingScopeId,
-        subscriber_id: SubscriberId,
-        target_id: HostChargeTargetId,
-        mode: HostChargeLedgerAdmissionMode,
-    ) -> Self {
-        Self {
-            billing_scope_id,
-            subscriber_id,
-            target_id,
-            mode,
-        }
-    }
-
-    pub const fn billing_scope_id(&self) -> BillingScopeId {
-        self.billing_scope_id
-    }
-
-    pub const fn subscriber_id(&self) -> SubscriberId {
-        self.subscriber_id
-    }
-
-    pub const fn target_id(&self) -> HostChargeTargetId {
-        self.target_id
-    }
-
-    pub const fn mode(&self) -> &HostChargeLedgerAdmissionMode {
-        &self.mode
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HostChargeLedgerAdmission {
-    Safe,
-    IdempotentContender,
-    Unsafe,
-}
-
-#[derive(Debug, Error)]
-pub enum HostChargeLedgerAdmissionError {
-    #[error("host charge ledger admission query failed")]
-    Sql(#[from] sqlx::Error),
-    #[error("host charge ledger admission returned an invalid result")]
-    InvalidResult,
-}
-
-pub async fn host_charge_ledger_admission(
-    connection: &mut PgConnection,
-    query: &HostChargeLedgerAdmissionQuery,
-) -> Result<HostChargeLedgerAdmission, HostChargeLedgerAdmissionError> {
-    let (mode, idempotency_key, attempt_id) = match query.mode() {
-        HostChargeLedgerAdmissionMode::Reserve { idempotency_key } => {
-            ("reserve", Some(idempotency_key.expose()), None)
-        }
-        HostChargeLedgerAdmissionMode::Submit { attempt_id } => {
-            ("submit", None, Some(attempt_id.into_uuid()))
-        }
-        HostChargeLedgerAdmissionMode::Release => ("release", None, None),
-    };
-    let result: String = sqlx::query_scalar(
-        r#"
-        SELECT billing_host_charge_ledger_admission($1, $2, $3, $4, $5, $6)
-        "#,
-    )
-    .bind(query.billing_scope_id().into_uuid())
-    .bind(query.subscriber_id().into_uuid())
-    .bind(query.target_id().into_uuid())
-    .bind(mode)
-    .bind(idempotency_key)
-    .bind(attempt_id)
-    .fetch_one(connection)
-    .await?;
-
-    match result.as_str() {
-        "safe" => Ok(HostChargeLedgerAdmission::Safe),
-        "idempotent_contender" => Ok(HostChargeLedgerAdmission::IdempotentContender),
-        "unsafe" => Ok(HostChargeLedgerAdmission::Unsafe),
-        _ => Err(HostChargeLedgerAdmissionError::InvalidResult),
-    }
-}
+mod ledger_admission;
+pub use ledger_admission::{
+    HostChargeLedgerAdmission, HostChargeLedgerAdmissionError, HostChargeLedgerAdmissionMode,
+    HostChargeLedgerAdmissionQuery, host_charge_ledger_admission,
+};
+pub(crate) use ledger_admission::{
+    lock_host_attempts_for_release, target_has_unverified_host_charge_reversal,
+};
 
 #[cfg(test)]
-mod tests {
-    use std::error::Error;
-
-    use uuid::Uuid;
-
-    use super::*;
-    use crate::test_support::{TestDatabase, create_gateway_account};
-
-    #[tokio::test]
-    async fn admission_distinguishes_safe_contender_and_unsafe_modes() -> Result<(), Box<dyn Error>>
-    {
-        let database = TestDatabase::start("rail_host_admit").await?;
-        let result = async {
-            let gateway = create_gateway_account(&database.pool, "test_gateway").await?;
-            let subscriber_id = SubscriberId::new(Uuid::now_v7());
-            let target_id = HostChargeTargetId::new(Uuid::now_v7());
-            let idempotency_key = IdempotencyKey::new("host-charge-test")?;
-
-            let mut connection = database.pool.acquire().await?;
-            let reserve = HostChargeLedgerAdmissionQuery::new(
-                BillingScopeId::new(gateway.billing_scope_id),
-                subscriber_id,
-                target_id,
-                HostChargeLedgerAdmissionMode::Reserve {
-                    idempotency_key: idempotency_key.clone(),
-                },
-            );
-            assert_eq!(
-                host_charge_ledger_admission(&mut connection, &reserve).await?,
-                HostChargeLedgerAdmission::Safe
-            );
-
-            let attempt_id = PaymentAttemptId::new(Uuid::now_v7());
-            sqlx::query(
-                r#"
-                INSERT INTO billing_payment_attempts (
-                    id, billing_scope_id, subscriber_id, host_charge_target_id,
-                    attempt_kind, status, idempotency_key, request_fingerprint,
-                    amount_cents, currency, gateway_account_id,
-                    gateway_configuration_id, gateway_order_id,
-                    required_gateway_account_mode
-                ) VALUES (
-                    $1, $2, $3, $4, 'host_charge', 'pending', $5, $6,
-                    100, 'USD', $7, $8, 'host-charge-test-order', 'live'
-                )
-                "#,
-            )
-            .bind(attempt_id.as_uuid())
-            .bind(gateway.billing_scope_id)
-            .bind(subscriber_id.as_uuid())
-            .bind(target_id.as_uuid())
-            .bind(idempotency_key.expose())
-            .bind(format!("host_charge:{}:100:USD", target_id.as_uuid()))
-            .bind(gateway.gateway_account_id)
-            .bind(gateway.gateway_configuration_id)
-            .execute(&mut *connection)
-            .await?;
-
-            assert_eq!(
-                host_charge_ledger_admission(&mut connection, &reserve).await?,
-                HostChargeLedgerAdmission::IdempotentContender
-            );
-            let submit = HostChargeLedgerAdmissionQuery::new(
-                BillingScopeId::new(gateway.billing_scope_id),
-                subscriber_id,
-                target_id,
-                HostChargeLedgerAdmissionMode::Submit { attempt_id },
-            );
-            assert_eq!(
-                host_charge_ledger_admission(&mut connection, &submit).await?,
-                HostChargeLedgerAdmission::Safe
-            );
-            let release = HostChargeLedgerAdmissionQuery::new(
-                BillingScopeId::new(gateway.billing_scope_id),
-                subscriber_id,
-                target_id,
-                HostChargeLedgerAdmissionMode::Release,
-            );
-            assert_eq!(
-                host_charge_ledger_admission(&mut connection, &release).await?,
-                HostChargeLedgerAdmission::Unsafe
-            );
-            Ok::<_, Box<dyn Error>>(())
-        }
-        .await;
-        let cleanup = database.cleanup().await;
-        result?;
-        cleanup
-    }
-}
+mod tests;

@@ -85,6 +85,45 @@ scans the table. Writers do not stop.
    a build that requires v7, such as Syrup Rail 0.7.0, which records each
    response's AVS result.
 
+## Repairing historical charge disposition
+
+After every writer runs the payment-decision update, run
+`repair_terminal_charge_queue.sql` once with autocommit enabled. Use a dedicated maintenance session and run
+`SET statement_timeout = 0` before the script so its full scan can finish. Each
+batch sets its own 250 ms lock timeout. The script requeues
+identified, positive charges still awaiting reconciliation after a decline or failure,
+after a grant conflict, or when the sale is additional or its transaction ID differs from the attempt’s. The ordinary account classifier verifies their disposition and routes
+them to reversal review. For legacy enrollments, renewals, and recoveries, it also clears an expiry
+reason copied from a different transaction onto an open attempt. That restores
+exact reconciliation for the attempt’s transaction while retaining the other
+sale’s reversal requirement or completed attestation. For attested sales that older writers left in a queue or marked with the final
+refund or void code, it restores the charge disposition and prior reason from
+the matching attestation. Host release and subsequent charges can then proceed.
+The script walks the charge primary key and commits
+every 250 rows inspected. A lock timeout or interrupted run can be retried from
+the beginning. Run it again after retiring an older writer used for rollback.
+
+Run `audit_reversal_identities.sql` after the repair. For an open attempt, the
+returned charge has an attestation for the attempt’s sale or for the primary
+approved charge of a legacy initial enrollment reopened after a decline. Replay the
+recorded `attest_external_reversal` command with the original actor, reason,
+kind and transaction ID. It verifies the evidence, closes the attempt at the
+recorded time, and checks host release in the same transaction. This also
+settles an expiry park that an older writer left on the wrong transaction.
+
+For a failed attempt, if the ledger already contains a verified attestation for
+the attempt’s own sale whose final code or timestamp has not yet been projected
+onto the attempt, the audit returns that charge so replaying
+`attest_external_reversal` repairs the closure directly. Otherwise, it lists
+historical closures under a reversal code that lack a verified attestation for
+the attempt’s transaction—either because the attestation identifies a different
+sale or because its stored evidence snapshot does not match the charge and
+attempt. Use the
+returned scope, attempt, and charge IDs to review the recorded evidence and
+query the original transaction with the provider. The same historical shape
+can follow a prior decline or an unresolved sale. Preserve the existing
+attestation and record the disposition of the original transaction separately.
+
 ## Recovery
 
 Any failure before commit leaves schema v6 intact. After commit, any build

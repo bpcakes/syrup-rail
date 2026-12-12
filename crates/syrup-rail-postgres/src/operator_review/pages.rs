@@ -7,14 +7,10 @@ pub async fn attempt_review_page(
 ) -> Result<AttemptReviewPage, OperatorReviewError> {
     let query = format!(
         r#"
-        {}
+        SELECT * FROM ({}) attempts
         WHERE status = 'review_required'
             AND review_required_at IS NOT NULL
-            AND NOT EXISTS (
-                SELECT 1 FROM billing_processor_charges charges
-                WHERE charges.attempt_id = billing_payment_attempts.id
-                    AND charges.progression_state = 'external_reversal_required'
-            )
+            AND charge_disposition[1] IS DISTINCT FROM 'external_reversal_required'
             AND (
                 $1::timestamptz IS NULL
                 OR (review_required_at, id) > ($1::timestamptz, $2::uuid)
@@ -92,6 +88,10 @@ pub async fn processor_charge_review_page(
         FROM billing_processor_charges charges
         INNER JOIN ({}) attempts ON attempts.id = charges.attempt_id
         WHERE charges.progression_state = 'external_reversal_required'
+            AND NOT EXISTS (
+                SELECT 1 FROM billing_external_reversal_attestations r
+                WHERE {}
+            )
             AND charges.external_reversal_required_at IS NOT NULL
             AND charges.amount_cents > 0
             AND public.billing_canonical_gateway_transaction_id(
@@ -109,7 +109,8 @@ pub async fn processor_charge_review_page(
         ORDER BY charges.external_reversal_required_at, charges.id
         LIMIT $3
         "#,
-        crate::attempts::PAYMENT_ATTEMPT_SELECT
+        crate::attempts::PAYMENT_ATTEMPT_SELECT,
+        crate::processor_charge_persistence::verified_attestation_sql!("attempts", "charges", "r")
     );
     // Only crate-owned SQL fragments are interpolated; values remain bound below.
     let rows = sqlx::query(sqlx::AssertSqlSafe(query))

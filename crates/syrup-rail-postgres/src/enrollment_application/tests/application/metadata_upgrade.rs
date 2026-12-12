@@ -351,3 +351,236 @@ async fn query_gateway(
     )?;
     Ok((NmiPaymentGateway::new(client), server))
 }
+
+#[tokio::test]
+async fn primary_sale_can_apply_after_an_additional_sale_arrives_first_at_the_attempt()
+-> Result<(), Box<dyn Error>> {
+    let fixture = application_fixture("primary_replay").build().await?;
+    let pool = &fixture.database.pool;
+    let primary = approved_outcome("independent-primary-sale");
+    crate::store_compensating_processor_charge(
+        pool,
+        fixture.command.attempt_id(),
+        fixture.reservation.gateway_order_id(),
+        primary.evidence(),
+    )
+    .await?;
+    let second = approved_outcome("additional-sale");
+    let additional = apply_subscription_enrollment_gateway_outcome(
+        pool,
+        &fixture.coordinator,
+        &fixture.reservation,
+        &second,
+    )
+    .await?;
+    assert!(additional.decision().has_charge_awaiting_reversal);
+    assert!(additional.has_unattached_approved_evidence());
+    assert!(
+        additional
+            .attempt()
+            .state()
+            .processor_evidence()
+            .transaction_id()
+            .is_none()
+    );
+    let applied = apply_subscription_enrollment_gateway_outcome(
+        pool,
+        &fixture.coordinator,
+        &fixture.reservation,
+        &primary,
+    )
+    .await?;
+    assert!(applied.subscription().is_some());
+    assert_eq!(
+        applied
+            .attempt()
+            .state()
+            .processor_evidence()
+            .transaction_id(),
+        primary.transaction_id()
+    );
+    assert!(applied.decision().has_charge_awaiting_reversal);
+    let mut charge_writer = pool.begin().await?;
+    sqlx::query("SELECT id FROM billing_processor_charges WHERE attempt_id = $1 AND charge_role = 'primary' FOR UPDATE")
+        .bind(fixture.command.attempt_id().as_uuid()).execute(&mut *charge_writer).await?;
+    let replay = apply_subscription_enrollment_gateway_outcome(
+        pool,
+        &fixture.coordinator,
+        &fixture.reservation,
+        &GatewayPaymentOutcome::new(GatewayPaymentStatus::Declined, ProcessorEvidence::default()),
+    )
+    .await?;
+    assert_eq!(replay.decision(), applied.decision());
+    charge_writer.rollback().await?;
+    fixture.cleanup().await
+}
+
+#[tokio::test]
+async fn retained_sparse_approval_keeps_review_status_on_contended_replay()
+-> Result<(), Box<dyn Error>> {
+    let fixture = application_fixture("sparse_review").build().await?;
+    let pool = &fixture.database.pool;
+    let outcome =
+        GatewayPaymentOutcome::new(GatewayPaymentStatus::Approved, ProcessorEvidence::default());
+    let apply = || {
+        apply_subscription_enrollment_gateway_outcome(
+            pool,
+            &fixture.coordinator,
+            &fixture.reservation,
+            &outcome,
+        )
+    };
+    apply().await?;
+    let additional = apply_subscription_enrollment_gateway_outcome(
+        pool,
+        &fixture.coordinator,
+        &fixture.reservation,
+        &approved_outcome("distinct-additional-sale"),
+    )
+    .await?;
+    assert!(additional.decision().has_charge_awaiting_reversal);
+    let mut holder = pool.begin().await?;
+    lock_subscription_aggregate(
+        &mut holder,
+        fixture.command.subscriber_id(),
+        fixture.reservation.plan_key(),
+    )
+    .await?;
+    for note in [
+        None,
+        Some(INCOMPLETE_APPROVAL_TEXT.to_owned()),
+        Some(format!(
+            "{ADDITIONAL_APPROVED_CHARGE_TEXT} {INCOMPLETE_APPROVAL_TEXT}"
+        )),
+    ] {
+        if let Some(note) = note {
+            sqlx::query(
+                "UPDATE billing_payment_attempts SET gateway_response_text = $2 WHERE id = $1",
+            )
+            .bind(fixture.command.attempt_id().as_uuid())
+            .bind(note)
+            .execute(pool)
+            .await?;
+        }
+        let replay = apply().await?;
+        assert_eq!(replay.status(), PaymentAttemptStatus::ReviewRequired);
+        assert!(replay.decision().has_charge_awaiting_reversal);
+        assert!(!replay.has_unattached_approved_evidence());
+    }
+    holder.rollback().await?;
+    fixture.cleanup().await
+}
+
+#[tokio::test]
+async fn reconciled_enrollment_activates_after_conflicting_grant_ends() -> Result<(), Box<dyn Error>>
+{
+    let fixture = application_fixture("grant_ends").build().await?;
+    let pool = &fixture.database.pool;
+    let grant_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO billing_subscription_grants
+            (id, billing_scope_id, subscriber_id, plan_key, grant_kind, reason,
+             starts_at, ends_at, granted_by_actor_id)
+         VALUES ($1, $2, $3, $4, 'promotion', 'support courtesy',
+            clock_timestamp() - interval '1 day', clock_timestamp() + interval '1 day', $5)",
+    )
+    .bind(grant_id)
+    .bind(fixture.command.billing_scope_id().as_uuid())
+    .bind(fixture.command.subscriber_id().as_uuid())
+    .bind(fixture.reservation.plan_key().as_str())
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await?;
+
+    let outcome = GatewayPaymentOutcome::new(
+        GatewayPaymentStatus::Approved,
+        ProcessorEvidence::new(
+            Some(GatewayTransactionId::new("txn_grant_ends")?),
+            Some(GatewayPaymentMethodReference::new("grant-method")?),
+            Some(GatewayDiagnostic::new("1")),
+            None,
+            Some(GatewayDiagnostic::new(&"a".repeat(512))),
+            None,
+            Default::default(),
+        ),
+    );
+    let blocked = apply_subscription_enrollment_gateway_outcome(
+        pool,
+        &fixture.coordinator,
+        &fixture.reservation,
+        &outcome,
+    )
+    .await?;
+    assert_eq!(
+        blocked.decision().outcome,
+        syrup_rail::SubscriptionPaymentOutcome::ParkedApproval(
+            syrup_rail::ApprovalPark::StateConflict(
+                PaymentResolutionCode::SubscriptionInitialCurrentGrantConflict
+            )
+        )
+    );
+
+    // A previous release stored the grant-conflict reason on the attempt.
+    for note in [APPROVED_STORAGE_FAILURE_TEXT, CURRENT_GRANT_CONFLICT_TEXT] {
+        sqlx::query("UPDATE billing_payment_attempts SET gateway_response_text = left($2 || ' ' || gateway_response_text, 512) WHERE id = $1")
+        .bind(fixture.command.attempt_id().as_uuid())
+        .bind(note)
+        .execute(pool)
+        .await?;
+    }
+    let mut held = pool.begin().await?;
+    lock_subscription_aggregate(
+        &mut held,
+        fixture.command.subscriber_id(),
+        fixture.reservation.plan_key(),
+    )
+    .await?;
+    let replay = apply_reconciled_subscription_enrollment_gateway_outcome(
+        pool,
+        &fixture.coordinator,
+        fixture.command.billing_scope_id(),
+        fixture.command.attempt_id(),
+        &outcome,
+    )
+    .await?;
+    assert_eq!(replay.decision(), blocked.decision());
+    assert_eq!(replay.status(), PaymentAttemptStatus::ReviewRequired);
+    assert!(!replay.has_unattached_approved_evidence());
+
+    // A later review may have recorded another response on the attempt. The
+    // foreground call still owns the original response from the charge ledger.
+    sqlx::query("UPDATE billing_payment_attempts SET gateway_response_text = 'a different provider response' WHERE id = $1")
+        .bind(fixture.command.attempt_id().as_uuid())
+        .execute(pool)
+        .await?;
+    let distinct = apply_reconciled_subscription_enrollment_gateway_outcome(
+        pool,
+        &fixture.coordinator,
+        fixture.command.billing_scope_id(),
+        fixture.command.attempt_id(),
+        &outcome,
+    )
+    .await?;
+    assert!(distinct.has_unattached_approved_evidence());
+    assert_eq!(distinct.processor_evidence(), outcome.evidence());
+    assert_eq!(distinct.decision().outcome, blocked.decision().outcome);
+    held.rollback().await?;
+
+    sqlx::query("UPDATE billing_subscription_grants SET ends_at = clock_timestamp() WHERE id = $1")
+        .bind(grant_id)
+        .execute(pool)
+        .await?;
+    let applied = apply_reconciled_subscription_enrollment_gateway_outcome(
+        pool,
+        &fixture.coordinator,
+        fixture.command.billing_scope_id(),
+        fixture.command.attempt_id(),
+        &outcome,
+    )
+    .await?;
+    assert!(matches!(
+        applied.decision().outcome,
+        syrup_rail::SubscriptionPaymentOutcome::Applied(_)
+    ));
+    fixture.cleanup().await
+}

@@ -133,11 +133,37 @@ async fn approved_application_projects_the_locked_attempt_not_mismatched_reserva
         700
     );
 
+    let outcome = approved_outcome("txn_durable_terms");
+    let mut held = fixture.database.pool.begin().await?;
+    crate::attempts::lock_payment_attempt_for_outcome(
+        &mut held,
+        fixture.command.billing_scope_id(),
+        fixture.command.attempt_id(),
+    )
+    .await?
+    .expect("reserved enrollment");
+    let retained = apply_subscription_enrollment_gateway_outcome(
+        &fixture.database.pool,
+        &fixture.coordinator,
+        &mismatched_reservation,
+        &outcome,
+    )
+    .await?;
+    assert_eq!(retained.processor_evidence(), outcome.evidence());
+    let amount: i32 = sqlx::query_scalar(
+        "SELECT amount_cents FROM billing_processor_charges WHERE attempt_id = $1",
+    )
+    .bind(fixture.command.attempt_id().as_uuid())
+    .fetch_one(&fixture.database.pool)
+    .await?;
+    assert_eq!(amount, 1_000);
+    held.rollback().await?;
+
     let result = apply_subscription_enrollment_gateway_outcome(
         &fixture.database.pool,
         &fixture.coordinator,
         &mismatched_reservation,
-        &approved_outcome("txn_durable_terms"),
+        &outcome,
     )
     .await?;
 
@@ -145,6 +171,40 @@ async fn approved_application_projects_the_locked_attempt_not_mismatched_reserva
     assert_eq!(result.attempt().request().amount().cents(), 1_000);
     assert_eq!(subscription.recurring_charge().cents(), 1_000);
     assert_eq!(fixture.coordinator.events.lock().await.len(), 1);
+    fixture.cleanup().await
+}
+
+#[tokio::test]
+async fn ordinary_review_keeps_attached_approval_on_contended_replay() -> Result<(), Box<dyn Error>>
+{
+    let fixture = application_fixture("attached_review")
+        .with_failing_event_append()
+        .build()
+        .await?;
+    let pool = &fixture.database.pool;
+    let outcome = approved_outcome("attached-review");
+    let apply = || {
+        apply_subscription_enrollment_gateway_outcome(
+            pool,
+            &fixture.coordinator,
+            &fixture.reservation,
+            &outcome,
+        )
+    };
+    let parked = apply().await?;
+    let mut holder = pool.begin().await?;
+    lock_subscription_aggregate(
+        &mut holder,
+        fixture.command.subscriber_id(),
+        fixture.reservation.plan_key(),
+    )
+    .await?;
+    let replay = apply().await?;
+    assert_eq!(parked.status(), PaymentAttemptStatus::ReviewRequired);
+    assert_eq!(replay.status(), parked.status());
+    assert_eq!(replay.decision(), parked.decision());
+    assert!(!replay.has_unattached_approved_evidence());
+    holder.rollback().await?;
     fixture.cleanup().await
 }
 
@@ -252,6 +312,11 @@ async fn reconciled_initial_outcomes_cannot_replace_an_established_processor_ide
     )
     .await?;
     assert_eq!(approved.attempt().status(), PaymentAttemptStatus::Unknown);
+    assert!(approved.has_unattached_approved_evidence());
+    assert_eq!(
+        approved.processor_evidence(),
+        conflicting_approval.evidence()
+    );
     assert!(approved.subscription().is_none());
     assert_eq!(
         approved.observation_diagnostics(),
@@ -340,138 +405,6 @@ async fn unresolved_same_transaction_approval_with_immutable_conflicting_metadat
             "pending".to_owned(),
         )
     );
-    fixture.cleanup().await
-}
-
-#[tokio::test]
-async fn terminal_initial_reconciliation_reports_conflicts_without_rewriting_the_winner()
--> Result<(), Box<dyn Error>> {
-    let fixture = application_fixture("term_init_id").build().await?;
-    let winner = apply_subscription_enrollment_gateway_outcome(
-        &fixture.database.pool,
-        &fixture.coordinator,
-        &fixture.reservation,
-        &approved_outcome("txn_initial_winner"),
-    )
-    .await?;
-    assert_eq!(winner.attempt().status(), PaymentAttemptStatus::Approved);
-
-    let same_transaction_conflict = apply_reconciled_subscription_enrollment_gateway_outcome(
-        &fixture.database.pool,
-        &fixture.coordinator,
-        fixture.command.billing_scope_id(),
-        fixture.command.attempt_id(),
-        &approved_outcome_with_reference(
-            Some("txn_initial_winner"),
-            "vault_initial_conflicting_metadata",
-        ),
-    )
-    .await?;
-    assert_eq!(same_transaction_conflict.attempt(), winner.attempt());
-    assert_eq!(
-        same_transaction_conflict.observation_diagnostics(),
-        &[GatewayPaymentDiagnostic::InvalidOrConflictingPaymentMethodReference]
-    );
-    let applied_charge_count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM billing_processor_charges \
-         WHERE attempt_id = $1 AND progression_state = 'applied'",
-    )
-    .bind(fixture.command.attempt_id().as_uuid())
-    .fetch_one(&fixture.database.pool)
-    .await?;
-    assert_eq!(applied_charge_count, 1);
-
-    let conflicting_decline = GatewayPaymentOutcome::new(
-        GatewayPaymentStatus::Declined,
-        ProcessorEvidence::new(
-            Some(GatewayTransactionId::new("txn_initial_late_decline")?),
-            None,
-            Some(GatewayDiagnostic::new("2")),
-            Some(GatewayDiagnostic::new("200")),
-            Some(GatewayDiagnostic::new("Declined")),
-            Some(GatewayDiagnostic::new("declined")),
-            GatewayPaymentDescriptor::default(),
-        ),
-    );
-    let decline_replay = apply_reconciled_subscription_enrollment_gateway_outcome(
-        &fixture.database.pool,
-        &fixture.coordinator,
-        fixture.command.billing_scope_id(),
-        fixture.command.attempt_id(),
-        &conflicting_decline,
-    )
-    .await?;
-    assert_eq!(decline_replay.attempt(), winner.attempt());
-    assert_eq!(
-        decline_replay.observation_diagnostics(),
-        &[GatewayPaymentDiagnostic::InvalidOrConflictingTransactionIdentifier]
-    );
-
-    let approval_replay = apply_reconciled_subscription_enrollment_gateway_outcome(
-        &fixture.database.pool,
-        &fixture.coordinator,
-        fixture.command.billing_scope_id(),
-        fixture.command.attempt_id(),
-        &approved_outcome("txn_initial_late_approval"),
-    )
-    .await?;
-    assert_eq!(approval_replay.attempt(), winner.attempt());
-    assert_eq!(
-        approval_replay.observation_diagnostics(),
-        &[GatewayPaymentDiagnostic::InvalidOrConflictingTransactionIdentifier]
-    );
-    let charges: Vec<(String, String)> = sqlx::query_as(
-        "SELECT gateway_transaction_id, progression_state \
-         FROM billing_processor_charges WHERE attempt_id = $1 \
-         ORDER BY gateway_transaction_id",
-    )
-    .bind(fixture.command.attempt_id().as_uuid())
-    .fetch_all(&fixture.database.pool)
-    .await?;
-    assert_eq!(
-        charges,
-        vec![
-            (
-                "txn_initial_late_approval".to_owned(),
-                "external_reversal_required".to_owned(),
-            ),
-            ("txn_initial_winner".to_owned(), "applied".to_owned()),
-        ]
-    );
-    sqlx::query(
-        "UPDATE billing_processor_charges \
-         SET progression_state = 'reconciliation_required', \
-             reconciliation_required_at = clock_timestamp(), \
-             external_reversal_required_at = NULL \
-         WHERE attempt_id = $1 AND gateway_transaction_id = $2",
-    )
-    .bind(fixture.command.attempt_id().as_uuid())
-    .bind("txn_initial_late_approval")
-    .execute(&fixture.database.pool)
-    .await?;
-    let promoted_replay = apply_reconciled_subscription_enrollment_gateway_outcome(
-        &fixture.database.pool,
-        &fixture.coordinator,
-        fixture.command.billing_scope_id(),
-        fixture.command.attempt_id(),
-        &approved_outcome("txn_initial_late_approval"),
-    )
-    .await?;
-    assert_eq!(promoted_replay.attempt(), winner.attempt());
-    assert_eq!(
-        promoted_replay.observation_diagnostics(),
-        &[GatewayPaymentDiagnostic::InvalidOrConflictingTransactionIdentifier]
-    );
-    let promoted_progression: String = sqlx::query_scalar(
-        "SELECT progression_state FROM billing_processor_charges \
-         WHERE attempt_id = $1 AND gateway_transaction_id = $2",
-    )
-    .bind(fixture.command.attempt_id().as_uuid())
-    .bind("txn_initial_late_approval")
-    .fetch_one(&fixture.database.pool)
-    .await?;
-    assert_eq!(promoted_progression, "external_reversal_required");
-    assert_eq!(fixture.coordinator.events.lock().await.len(), 1);
     fixture.cleanup().await
 }
 
@@ -857,6 +790,40 @@ async fn recovery_admission_rejects_changed_contact_before_provider_io()
             .timestamps()
             .submitted_at()
             .is_none()
+    );
+    // A later admission may receive a compensating approval before its retry-safe response.
+    let mut tx = fixture.database.pool.begin().await?;
+    let admission =
+        crate::admit_subscription_recovery_submission_in_transaction(&mut tx, &reservation).await?;
+    assert!(matches!(
+        admission,
+        syrup_rail::SubscriptionRecoverySubmissionOutcome::Admitted(_)
+    ));
+    tx.commit().await?;
+    crate::store_compensating_processor_charge(
+        &fixture.database.pool,
+        reservation.identity().attempt_id(),
+        reservation.request().gateway_order_id(),
+        approved_outcome("retained-before-restore").evidence(),
+    )
+    .await?;
+    let retained = apply_resumable_not_submitted_policy(
+        &fixture.database.pool,
+        OutcomeReservation::Recovery(&reservation),
+        &mutation_error_evidence(not_transmitted.detail()),
+        policy,
+    )
+    .await?;
+    assert!(!retained.applied);
+    assert!(!retained.should_surface_not_submitted(policy));
+    assert!(
+        retained
+            .payment
+            .attempt()
+            .state()
+            .timestamps()
+            .submitted_at()
+            .is_some()
     );
     fixture.cleanup().await
 }

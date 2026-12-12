@@ -4,7 +4,7 @@
 -- NOT MATERIALIZED removes the old mandatory full-candidate evaluation and
 -- lets PostgreSQL stop an ordered index plan at the outer LIMIT. Plan choice
 -- remains cost-based and must be rehearsed against representative host data.
-WITH eligible_subscriptions AS NOT MATERIALIZED (
+, eligible_subscriptions AS NOT MATERIALIZED (
     SELECT
         subscriptions.billing_scope_id,
         subscriptions.id,

@@ -1,5 +1,134 @@
 use thiserror::Error;
 
+/// A foreground approval retained separately from the durable attempt evidence.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ApprovalObservation {
+    /// The observed charge still needs confirmation.
+    AwaitingConfirmation(crate::ApprovedProcessorEvidence),
+    /// The charge ledger routed this approval to external reversal review.
+    AwaitingReversal(crate::ApprovedProcessorEvidence),
+}
+
+impl ApprovalObservation {
+    /// A separately observed approval rules out first submission. A reversal can
+    /// coexist with a terminal product outcome or an already parked primary.
+    pub(crate) const fn requires_confirmation(
+        observation: Option<&Self>,
+        attempt: &crate::PaymentAttempt,
+    ) -> bool {
+        let phase = attempt.phase();
+        // Closed renewals and recoveries determine dunning. A closed validation
+        // determines whether the replacement took effect, even with retained evidence.
+        if phase.is_terminal()
+            && matches!(
+                attempt.kind(),
+                crate::PaymentAttemptKind::SubscriptionRenewal
+                    | crate::PaymentAttemptKind::SubscriptionRecovery
+                    | crate::PaymentAttemptKind::SubscriptionPaymentMethodUpdate
+            )
+        {
+            return false;
+        }
+        if matches!(
+            phase,
+            crate::PaymentAttemptPhase::Approved
+                | crate::PaymentAttemptPhase::ParkedApproval(_)
+                | crate::PaymentAttemptPhase::ExternallyReversed { .. }
+        ) {
+            return false;
+        }
+        matches!(
+            attempt.charge_disposition(),
+            crate::AttemptChargeDisposition::Unresolved { .. }
+        ) || matches!(observation, Some(Self::AwaitingConfirmation(_)))
+            || (observation.is_some() && matches!(phase, crate::PaymentAttemptPhase::Prepared))
+    }
+
+    pub(crate) const fn evidence(&self) -> &crate::ProcessorEvidence {
+        match self {
+            Self::AwaitingConfirmation(evidence) | Self::AwaitingReversal(evidence) => {
+                evidence.evidence()
+            }
+        }
+    }
+
+    pub(crate) fn into_evidence(self) -> crate::ProcessorEvidence {
+        match self {
+            Self::AwaitingConfirmation(evidence) | Self::AwaitingReversal(evidence) => {
+                evidence.into_evidence()
+            }
+        }
+    }
+}
+
+/// Product outcome and charge-ledger work observed in the same payment snapshot.
+/// A terminal or applied payment can have a separate charge awaiting reversal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PaymentDecision<T> {
+    /// Outcome of the requested payment.
+    pub outcome: T,
+    /// An owned processor charge requires external reversal review.
+    pub has_charge_awaiting_reversal: bool,
+}
+
+impl<T> PaymentDecision<T> {
+    pub(crate) const fn from_observation(
+        outcome: T,
+        attempt: &crate::PaymentAttempt,
+        observation: Option<&ApprovalObservation>,
+    ) -> Self {
+        Self {
+            outcome,
+            has_charge_awaiting_reversal: attempt.reversal_review().is_some()
+                || matches!(observation, Some(ApprovalObservation::AwaitingReversal(_))),
+        }
+    }
+
+    /// Projects the product outcome while preserving the charge-ledger disposition.
+    pub fn map<U>(self, project: impl FnOnce(T) -> U) -> PaymentDecision<U> {
+        PaymentDecision {
+            outcome: project(self.outcome),
+            has_charge_awaiting_reversal: self.has_charge_awaiting_reversal,
+        }
+    }
+}
+
+/// Reason a charge is in external reversal review.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ApprovalPark {
+    /// An owned charge requires external reversal review without a more specific attempt reason.
+    ChargeReversalRequired,
+    /// Current application state conflicts with the approval. A later
+    /// reconciled application can recheck the conflict.
+    StateConflict(PaymentResolutionCode),
+    /// The approved billing period ended. Reconciliation cannot apply it.
+    ExpiredPeriod,
+}
+
+/// High-level lifecycle category for a canonical [`PaymentResolutionCode`].
+///
+/// Every resolution code belongs to exactly one category so callers can route
+/// pre-submission stops, validation review, charge reversal review, and
+/// completed external reversals exhaustively without maintaining string or
+/// variant allowlists.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PaymentResolutionCategory {
+    /// A local reservation expired. Review or processor observations may precede expiry.
+    ReservationExpired,
+    /// The attempt or reservation was deterministically stopped before any
+    /// provider mutation was submitted. No money moved and no external reversal
+    /// is required.
+    StoppedBeforeSubmission,
+    /// A provider-approved outcome could not be applied to current state and
+    /// was parked for external refund or void.
+    ParkedApproval(ApprovalPark),
+    /// An approved payment-method validation requires reconciliation.
+    ValidationReview,
+    /// A previously observed provider charge was attested or reconciled as
+    /// externally refunded or voided.
+    ExternallyReversed,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PaymentResolutionCode {
     SubscriptionInitialCurrentSubscriptionConflict,
@@ -160,6 +289,50 @@ impl PaymentResolutionCode {
             Self::SubscriptionApprovedPeriodExpired => "subscription_approved_period_expired",
         }
     }
+
+    /// Returns the closed lifecycle category for this resolution code.
+    pub const fn category(self) -> PaymentResolutionCategory {
+        match self {
+            Self::SubscriptionInitialPreparedAttemptExpired => {
+                PaymentResolutionCategory::ReservationExpired
+            }
+            Self::SubscriptionRenewalRetryStateChangedBeforeCharge
+            | Self::GatewayLiveReadinessFailedBeforeSubmission
+            | Self::GatewayTestReadinessFailedBeforeSubmission
+            | Self::GatewayMalformedBeforeSubmission
+            | Self::GatewayRequestRejectedBeforeSubmission
+            | Self::GatewayConfigurationBeforeSubmission
+            | Self::GatewayUnavailableBeforeSubmission
+            | Self::GatewayProviderRateLimitedBeforeSubmission
+            | Self::GatewayAccountRateLimitedBeforeSubmission
+            | Self::GatewayAccountMutationCooldownBeforeSubmission
+            | Self::SubscriptionPeriodExpiredBeforeCharge => {
+                PaymentResolutionCategory::StoppedBeforeSubmission
+            }
+            Self::SubscriptionInitialCurrentSubscriptionConflict
+            | Self::SubscriptionInitialCurrentGrantConflict
+            | Self::HostChargeApprovedStaleState
+            | Self::SubscriptionApprovedRenewalStaleState
+            | Self::SubscriptionApprovedRecoveryStaleState
+            | Self::SubscriptionApprovedRecoveryInactiveReplacementMethod => {
+                PaymentResolutionCategory::ParkedApproval(ApprovalPark::StateConflict(self))
+            }
+            Self::SubscriptionApprovedPeriodExpired => {
+                PaymentResolutionCategory::ParkedApproval(ApprovalPark::ExpiredPeriod)
+            }
+            Self::SubscriptionApprovedPaymentMethodUpdateSubscriptionIneligible
+            | Self::SubscriptionApprovedPaymentMethodUpdateStaleState
+            | Self::SubscriptionApprovedPaymentMethodUpdateInactiveReplacementMethod => {
+                PaymentResolutionCategory::ValidationReview
+            }
+            Self::SubscriptionInitialExternallyRefunded
+            | Self::SubscriptionInitialExternallyVoided
+            | Self::ProcessorChargeExternallyRefunded
+            | Self::ProcessorChargeExternallyVoided => {
+                PaymentResolutionCategory::ExternallyReversed
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
@@ -307,6 +480,16 @@ mod tests {
         );
         for code in pacing {
             assert!(PaymentResolutionCode::RENEWAL_INFRASTRUCTURE_RETRY_CODES.contains(code));
+        }
+    }
+
+    #[test]
+    fn infrastructure_retries_are_pre_submission_stops() {
+        for code in PaymentResolutionCode::RENEWAL_INFRASTRUCTURE_RETRY_CODES {
+            assert_eq!(
+                code.category(),
+                PaymentResolutionCategory::StoppedBeforeSubmission
+            );
         }
     }
 }

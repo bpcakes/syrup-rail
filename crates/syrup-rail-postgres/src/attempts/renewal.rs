@@ -503,6 +503,7 @@ pub(crate) async fn admit_subscription_renewal_submission_with_policy_in_transac
     expiry_policy: SubscriptionPeriodExpiryPolicy,
 ) -> Result<SubscriptionRenewalSubmissionOutcome, PaymentAttemptStoreError> {
     set_enrollment_timeouts(transaction).await?;
+    crate::attempts::require_statement_snapshots(transaction).await?;
     let identity = reservation.identity();
     lock_subscription_aggregate(
         transaction,
@@ -512,8 +513,7 @@ pub(crate) async fn admit_subscription_renewal_submission_with_policy_in_transac
     .await?;
     fail_stale_unsubmitted_payment_method_updates(transaction, reservation.subscription_id())
         .await?;
-    fail_stale_unsubmitted_subscription_charges(transaction, reservation.subscription_id()).await?;
-    let attempt = find_payment_attempt_by_id_in_transaction(
+    let attempt = lock_payment_attempt_by_id_on_connection(
         transaction,
         identity.billing_scope_id(),
         identity.attempt_id(),
@@ -523,9 +523,8 @@ pub(crate) async fn admit_subscription_renewal_submission_with_policy_in_transac
     if !renewal_attempt_belongs_to_reservation(&attempt, reservation) {
         return Err(invalid_state());
     }
-    if attempt.status() != PaymentAttemptStatus::Pending
-        || attempt.state().timestamps().submitted_at().is_some()
-    {
+    let attempt = expire_stale_recurring_context_and_reload(transaction, &attempt).await?;
+    if !attempt.is_prepared_for_submission() {
         return Ok(SubscriptionRenewalSubmissionOutcome::AlreadyAdmitted(
             attempt,
         ));

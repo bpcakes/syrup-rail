@@ -110,10 +110,7 @@ impl SubscriptionBillingService {
                 return Ok(SubscriptionRenewalOutcome::Noop);
             }
         };
-        if attempt.status() != PaymentAttemptStatus::Pending
-            || attempt.state().timestamps().submitted_at().is_some()
-            || attempt.identity() != reservation.identity()
-        {
+        if !attempt.is_prepared_for_submission() || attempt.identity() != reservation.identity() {
             return Err(SubscriptionBillingServiceError::InvalidState(
                 INVALID_SERVICE_STATE,
             ));

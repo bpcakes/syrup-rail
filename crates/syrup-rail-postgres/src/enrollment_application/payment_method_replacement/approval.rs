@@ -79,27 +79,15 @@ pub(super) async fn apply_locked_payment_method_replacement_approved_outcome(
     let evidence = approved_evidence.evidence();
     let identity = reservation.identity();
     let (conflicting_payment, conflict_diagnostics) =
-        stop_conflicting_subscription_approval(connection, &attempt, evidence).await?;
+        stop_conflicting_subscription_approval(connection, &attempt, approved_evidence).await?;
     if let Some(payment) = conflicting_payment {
         return Ok((payment, None));
     }
     if attempt.status() == PaymentAttemptStatus::Approved {
-        let subscription = load_applied_subscription(connection, &attempt)
-            .await?
-            .ok_or(SubscriptionEnrollmentApplicationError::InvalidState(
-                INVALID_APPLICATION_STATE,
-            ))?;
-        let progression =
-            if attempt.state().processor_evidence().transaction_id() == evidence.transaction_id() {
-                ProcessorChargeProgression::Applied
-            } else {
-                ProcessorChargeProgression::ReconciliationRequired
-            };
-        observe_processor_charge(connection, &attempt, evidence, progression).await?;
-        return Ok((
-            SubscriptionEnrollmentPaymentResult::applied(attempt, subscription)?,
-            None,
-        ));
+        let applied =
+            crate::processor_charges::observe_applied_charge(connection, &attempt, evidence)
+                .await?;
+        return Ok((payment_result_for_attempt(connection, applied).await?, None));
     }
     if subject_state != BillingTransactionSubjectState::LiveRecipient {
         return Err(SubscriptionEnrollmentApplicationError::InvalidState(
@@ -107,21 +95,13 @@ pub(super) async fn apply_locked_payment_method_replacement_approved_outcome(
         ));
     }
     if attempt.status().is_terminal() {
-        observe_processor_charge(
-            connection,
-            &attempt,
-            evidence,
-            ProcessorChargeProgression::ReconciliationRequired,
-        )
-        .await?;
-        let payment = SubscriptionEnrollmentPaymentResult::confirmation_pending(
-            attempt,
-            approved_evidence.clone(),
-        )?
-        .with_observation_diagnostics(conflict_diagnostics);
+        let payment =
+            observe_terminal_subscription_charge(connection, attempt, approved_evidence, None)
+                .await?
+                .with_observation_diagnostics(conflict_diagnostics);
         return Ok((payment, None));
     }
-    let observation = observe_processor_charge(
+    let observation = crate::processor_charges::observe_processor_charge(
         connection,
         &attempt,
         evidence,
@@ -129,39 +109,24 @@ pub(super) async fn apply_locked_payment_method_replacement_approved_outcome(
     )
     .await?;
     let ObservedCharge::Owned(charge) = observation else {
-        let parked = park_locked_attempt(
-            connection,
-            &attempt,
-            evidence,
-            None,
-            "The approved gateway transaction is already owned by another payment attempt.",
-        )
-        .await?;
+        let parked =
+            crate::enrollment_application::park_foreign_approval(connection, &attempt).await?;
         return Ok((
             SubscriptionEnrollmentPaymentResult::not_applied(parked)?,
             None,
         ));
     };
-    if charge.role == ProcessorChargeRole::Additional {
-        transition_charge(
-            connection,
-            charge.id,
-            ProcessorChargeProgression::ReconciliationRequired,
-            None,
-        )
-        .await?;
-        let parked = park_locked_attempt(
+    if !charge.is_unreversed_primary() {
+        return crate::enrollment_application::park_subscription_charge(
             connection,
             &attempt,
-            evidence,
+            approved_evidence,
+            charge,
+            ProcessorChargeProgression::ReconciliationRequired,
             None,
-            "An additional approved stored-method result requires manual review.",
+            crate::enrollment_application::ADDITIONAL_APPROVED_VALIDATION_TEXT,
         )
-        .await?;
-        return Ok((
-            SubscriptionEnrollmentPaymentResult::not_applied(parked)?,
-            None,
-        ));
+        .await;
     }
     let transaction_id =
         evidence
@@ -189,25 +154,7 @@ pub(super) async fn apply_locked_payment_method_replacement_approved_outcome(
     .fetch_optional(&mut *connection)
     .await?;
     let Some(row) = row else {
-        transition_charge(
-            connection,
-            charge.id,
-            ProcessorChargeProgression::ReconciliationRequired,
-            Some(PaymentResolutionCode::SubscriptionApprovedPaymentMethodUpdateSubscriptionIneligible),
-        )
-        .await?;
-        let parked = park_locked_attempt(
-            connection,
-            &attempt,
-            evidence,
-            Some(PaymentResolutionCode::SubscriptionApprovedPaymentMethodUpdateSubscriptionIneligible),
-            PAYMENT_METHOD_REPLACEMENT_STALE_STATE_TEXT,
-        )
-        .await?;
-        return Ok((
-            SubscriptionEnrollmentPaymentResult::not_applied(parked)?,
-            None,
-        ));
+        return crate::enrollment_application::park_subscription_charge(connection, &attempt, approved_evidence, charge, ProcessorChargeProgression::ReconciliationRequired, Some(PaymentResolutionCode::SubscriptionApprovedPaymentMethodUpdateSubscriptionIneligible), PAYMENT_METHOD_REPLACEMENT_STALE_STATE_TEXT).await;
     };
     let status: String = row.try_get("status")?;
     let current_method_id = PaymentMethodId::new(row.try_get("payment_method_id")?);
@@ -225,25 +172,16 @@ pub(super) async fn apply_locked_payment_method_replacement_approved_outcome(
         } else {
             PaymentResolutionCode::SubscriptionApprovedPaymentMethodUpdateSubscriptionIneligible
         };
-        transition_charge(
-            connection,
-            charge.id,
-            ProcessorChargeProgression::ReconciliationRequired,
-            Some(code),
-        )
-        .await?;
-        let parked = park_locked_attempt(
+        return crate::enrollment_application::park_subscription_charge(
             connection,
             &attempt,
-            evidence,
+            approved_evidence,
+            charge,
+            ProcessorChargeProgression::ReconciliationRequired,
             Some(code),
             PAYMENT_METHOD_REPLACEMENT_STALE_STATE_TEXT,
         )
-        .await?;
-        return Ok((
-            SubscriptionEnrollmentPaymentResult::not_applied(parked)?,
-            None,
-        ));
+        .await;
     }
     if baseline_matches {
         let updated = sqlx::query(

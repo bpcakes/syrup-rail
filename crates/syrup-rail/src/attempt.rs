@@ -13,12 +13,14 @@ use crate::{
     SubscriptionOffer, SubscriptionStatus,
 };
 
+pub use disposition::{PaymentAttemptPhase, PaymentAttemptReplayDisposition};
 pub use fingerprint::{PaymentAttemptFingerprint, PaymentAttemptFingerprintError};
 pub use snapshots::{
     BillingContactSnapshot, PaymentAttemptSnapshotError, PaymentAttemptTimestamps,
     PaymentMethodUpdateSnapshot, SubscriptionPaymentStateSnapshot,
 };
 
+mod disposition;
 mod fingerprint;
 mod snapshots;
 
@@ -473,11 +475,51 @@ pub enum PaymentAttemptError {
     InvalidLifecycleAmount,
 }
 
+/// Charge awaiting external reversal in this attempt's ledger snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChargeReversalReview {
+    /// The original sale and its recorded reason for reversal review.
+    Primary(crate::ApprovalPark),
+    /// A separate sale on the same payment attempt.
+    Additional,
+}
+
+/// Processor-charge evidence retained alongside an attempt.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AttemptChargeDisposition {
+    /// No processor charge has been retained for this attempt.
+    #[default]
+    Unobserved,
+    /// At least one retained charge awaits application or reconciliation.
+    Unresolved {
+        /// Any separate charge awaiting external reversal in the same snapshot.
+        reversal_review: Option<ChargeReversalReview>,
+    },
+    /// Every retained charge has been applied or externally reversed.
+    Settled,
+    /// At least one retained sale requires external reversal.
+    ReversalRequired(ChargeReversalReview),
+}
+
+/// Verification of an external-reversal attestation for this attempt's sale identity.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AttemptSaleAttestation {
+    /// No matching external-reversal attestation or reversal-identity mismatch was projected.
+    #[default]
+    Unobserved,
+    /// An external-reversal attestation matches this attempt's settlement identity.
+    Verified,
+    /// The attempt carries an external-reversal code without a matching sale attestation.
+    Unverified,
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub struct PaymentAttempt {
     identity: PaymentAttemptIdentity,
     request: PaymentAttemptRequest,
     state: PaymentAttemptState,
+    charge_disposition: AttemptChargeDisposition,
+    sale_attestation: AttemptSaleAttestation,
 }
 
 impl PaymentAttempt {
@@ -529,7 +571,73 @@ impl PaymentAttempt {
             identity,
             request,
             state,
+            charge_disposition: AttemptChargeDisposition::Unobserved,
+            sale_attestation: AttemptSaleAttestation::Unobserved,
         })
+    }
+
+    /// Includes the charge disposition read in the same ledger snapshot.
+    pub const fn with_charge_disposition(mut self, disposition: AttemptChargeDisposition) -> Self {
+        self.charge_disposition = disposition;
+        self
+    }
+
+    /// The disposition of the processor charges retained for this attempt.
+    pub const fn charge_disposition(&self) -> AttemptChargeDisposition {
+        self.charge_disposition
+    }
+
+    /// Includes the sale-attestation verification read in the same ledger snapshot.
+    pub const fn with_sale_attestation(mut self, attestation: AttemptSaleAttestation) -> Self {
+        self.sale_attestation = attestation;
+        self
+    }
+
+    /// Verification of an external-reversal attestation for this attempt's sale identity.
+    pub const fn sale_attestation(&self) -> AttemptSaleAttestation {
+        self.sale_attestation
+    }
+
+    /// The outstanding charge disposition from the same ledger snapshot.
+    pub const fn reversal_review(&self) -> Option<ChargeReversalReview> {
+        match self.charge_disposition {
+            AttemptChargeDisposition::Unresolved { reversal_review } => reversal_review,
+            AttemptChargeDisposition::ReversalRequired(review) => Some(review),
+            _ => None,
+        }
+    }
+
+    /// Whether this reservation can still be admitted to its first submission.
+    pub const fn is_prepared_for_submission(&self) -> bool {
+        matches!(self.phase(), PaymentAttemptPhase::Prepared)
+    }
+
+    /// Whether local cleanup may close this attempt after its kind-specific stale window.
+    /// An ordinary retained charge still needs reconciliation or reversal if cleanup runs.
+    pub const fn is_locally_expirable(&self) -> bool {
+        matches!(
+            self.status(),
+            PaymentAttemptStatus::Pending | PaymentAttemptStatus::ReviewRequired
+        ) && self.state.timestamps().submitted_at().is_none()
+            && !matches!(self.sale_attestation, AttemptSaleAttestation::Verified)
+            && !matches!(
+                self.state.resolution_code(),
+                Some(crate::PaymentResolutionCode::SubscriptionApprovedPeriodExpired)
+            )
+            && !matches!(
+                self.reversal_review(),
+                Some(ChargeReversalReview::Primary(
+                    crate::ApprovalPark::ExpiredPeriod
+                ))
+            )
+    }
+
+    /// Compares the durable attempt row for optimistic revalidation. Charge
+    /// progression has its own ledger and can change independently.
+    pub fn same_attempt_row(&self, other: &Self) -> bool {
+        self.identity == other.identity
+            && self.request == other.request
+            && self.state == other.state
     }
 
     pub const fn identity(&self) -> PaymentAttemptIdentity {
@@ -550,6 +658,23 @@ impl PaymentAttempt {
 
     pub const fn status(&self) -> PaymentAttemptStatus {
         self.state.status()
+    }
+
+    /// Returns the mutually exclusive lifecycle phase of this attempt.
+    pub const fn phase(&self) -> PaymentAttemptPhase {
+        PaymentAttemptPhase::from_attempt(self)
+    }
+
+    /// Returns the canonical idempotency replay disposition for this attempt.
+    pub const fn replay_disposition(&self) -> PaymentAttemptReplayDisposition {
+        match self.phase() {
+            PaymentAttemptPhase::Prepared if self.kind().supports_prepared_replay() => {
+                PaymentAttemptReplayDisposition::ResumePrepared
+            }
+            PaymentAttemptPhase::Prepared => PaymentAttemptReplayDisposition::AwaitPreparedRenewal,
+            _ if self.is_locally_expirable() => PaymentAttemptReplayDisposition::CheckLocalExpiry,
+            _ => PaymentAttemptReplayDisposition::ReturnCanonical,
+        }
     }
 }
 

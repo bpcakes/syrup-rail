@@ -51,7 +51,7 @@ async fn apply_renewal_approved_on_connection(
             .await?;
 
     let (conflicting_payment, conflict_diagnostics) =
-        stop_conflicting_subscription_approval(connection, &attempt, evidence).await?;
+        stop_conflicting_subscription_approval(connection, &attempt, approved_evidence).await?;
     if let Some(payment) = conflicting_payment {
         return Ok((payment, None));
     }
@@ -61,20 +61,17 @@ async fn apply_renewal_approved_on_connection(
             .ok_or(SubscriptionEnrollmentApplicationError::InvalidState(
                 INVALID_APPLICATION_STATE,
             ))?;
-        observe_processor_charge(
-            connection,
-            &attempt,
-            evidence,
-            ProcessorChargeProgression::Applied,
-        )
-        .await?;
+        let attempt =
+            crate::processor_charges::observe_applied_charge(connection, &attempt, evidence)
+                .await?;
         return Ok((
             SubscriptionEnrollmentPaymentResult::applied(attempt, subscription)?,
             None,
         ));
     }
-    if is_parked_expired_period_approval(&attempt) {
-        return observe_parked_expired_period_approval(connection, attempt, evidence).await;
+    if attempt_row_records_expiry(&attempt) {
+        return observe_parked_expired_period_approval(connection, attempt, approved_evidence)
+            .await;
     }
     if subject_state != BillingTransactionSubjectState::LiveRecipient {
         return Err(SubscriptionEnrollmentApplicationError::InvalidState(
@@ -82,50 +79,19 @@ async fn apply_renewal_approved_on_connection(
         ));
     }
     if attempt.status().is_terminal() {
-        let observation = observe_processor_charge(
+        let payment = observe_terminal_subscription_charge(
             connection,
-            &attempt,
-            evidence,
-            ProcessorChargeProgression::ExternalReversalRequired,
-        )
-        .await?;
-        if let ObservedCharge::Owned(charge) = &observation
-            && charge_is_externally_reversed(connection, charge.id).await?
-        {
-            let payment = payment_result_for_attempt(connection, attempt)
-                .await?
-                .with_observation_diagnostics(conflict_diagnostics);
-            return Ok((payment, None));
-        }
-        if let ObservedCharge::Owned(charge) = observation {
-            transition_charge(
-                connection,
-                charge.id,
-                ProcessorChargeProgression::ExternalReversalRequired,
-                None,
-            )
-            .await?;
-        }
-        // The terminal attempt keeps its failure history; an approval for an
-        // expired period still gives its primary charge the typed reason.
-        park_observed_approval_if_period_expired(
-            connection,
-            &attempt,
-            &observation,
-            evidence,
+            attempt,
+            approved_evidence,
             expiry_policy
                 .rejects_expired_periods()
                 .then_some(*reservation.period().end_at()),
         )
-        .await?;
-        let payment = SubscriptionEnrollmentPaymentResult::confirmation_pending(
-            attempt,
-            approved_evidence.clone(),
-        )?
+        .await?
         .with_observation_diagnostics(conflict_diagnostics);
         return Ok((payment, None));
     }
-    let observation = observe_processor_charge(
+    let observation = crate::processor_charges::observe_processor_charge(
         connection,
         &attempt,
         evidence,
@@ -133,60 +99,39 @@ async fn apply_renewal_approved_on_connection(
     )
     .await?;
     let ObservedCharge::Owned(charge) = observation else {
-        let parked = park_locked_attempt(
-            connection,
-            &attempt,
-            evidence,
-            None,
-            "The approved gateway transaction is already owned by another payment attempt.",
-        )
-        .await?;
+        let parked =
+            crate::enrollment_application::park_foreign_approval(connection, &attempt).await?;
         return Ok((
             SubscriptionEnrollmentPaymentResult::not_applied(parked)?,
             None,
         ));
     };
-    if charge.role == ProcessorChargeRole::Additional {
-        transition_charge(
-            connection,
-            charge.id,
-            ProcessorChargeProgression::ExternalReversalRequired,
-            None,
-        )
-        .await?;
-        let parked = park_locked_attempt(
+    if !charge.is_unreversed_primary() {
+        return crate::enrollment_application::park_subscription_charge(
             connection,
             &attempt,
-            evidence,
+            approved_evidence,
+            charge,
+            ProcessorChargeProgression::ExternalReversalRequired,
             None,
-            "An additional approved charge requires manual reversal review.",
+            crate::enrollment_application::ADDITIONAL_APPROVED_CHARGE_TEXT,
         )
-        .await?;
-        return Ok((
-            SubscriptionEnrollmentPaymentResult::not_applied(parked)?,
-            None,
-        ));
+        .await;
+    }
+    if charge.parked_for_expired_period() {
+        return park_expired_period_approval(connection, &attempt, charge, approved_evidence).await;
     }
     if !renewal_subscription_matches(connection, reservation).await? {
-        transition_charge(
-            connection,
-            charge.id,
-            ProcessorChargeProgression::ExternalReversalRequired,
-            Some(PaymentResolutionCode::SubscriptionApprovedRenewalStaleState),
-        )
-        .await?;
-        let parked = park_locked_attempt(
+        return crate::enrollment_application::park_subscription_charge(
             connection,
             &attempt,
-            evidence,
+            approved_evidence,
+            charge,
+            ProcessorChargeProgression::ExternalReversalRequired,
             Some(PaymentResolutionCode::SubscriptionApprovedRenewalStaleState),
             RENEWAL_STALE_STATE_TEXT,
         )
-        .await?;
-        return Ok((
-            SubscriptionEnrollmentPaymentResult::not_applied(parked)?,
-            None,
-        ));
+        .await;
     }
     if expiry_policy.rejects_expired_periods()
         && crate::period_expiry::period_has_expired_at_database_time(
@@ -195,7 +140,7 @@ async fn apply_renewal_approved_on_connection(
         )
         .await?
     {
-        return park_expired_period_approval(connection, &attempt, charge.id, evidence).await;
+        return park_expired_period_approval(connection, &attempt, charge, approved_evidence).await;
     }
     let expected = reservation.expected_state();
     let updated = sqlx::query(

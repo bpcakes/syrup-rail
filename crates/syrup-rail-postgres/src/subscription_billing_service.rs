@@ -11,7 +11,7 @@ use syrup_rail::{
     GatewayNotSubmittedError, GatewayPaymentDescriptor, GatewayPaymentOutcome, GatewayProviderKey,
     GatewayResolutionError, GatewayResolver, HostChargePaymentResult, HostChargeReservation,
     HostChargeTargetRejection, PaymentAttempt, PaymentAttemptId, PaymentAttemptKind,
-    PaymentAttemptStatus, PaymentResolutionCode, ProcessorEvidence, RecoverSubscriptionPayment,
+    PaymentResolutionCode, ProcessorEvidence, RecoverSubscriptionPayment,
     ReplaceSubscriptionPaymentMethod, SubscriptionDiscountClaim, SubscriptionDiscountClaimOutcome,
     SubscriptionDiscountClearOutcome, SubscriptionEnrollmentPaymentResult,
     SubscriptionEnrollmentPreflightOutcome, SubscriptionEnrollmentReservation,
@@ -50,10 +50,7 @@ use crate::{
     apply_reconciled_subscription_payment_method_replacement_gateway_outcome,
     apply_reconciled_subscription_recovery_gateway_outcome,
     apply_reconciled_subscription_renewal_gateway_outcome,
-    attempts::{
-        AttemptReplayDisposition, AttemptResolutionStatus, LocalAttemptPolicy,
-        attempt_replay_disposition,
-    },
+    attempts::{AttemptResolutionStatus, LocalAttemptPolicy},
     enrollment_application::admit_subscription_renewal_submission_with_policy,
     enrollment_application::{
         OutcomeApplication, OutcomeResolutionBoundary, OutcomeResolutionCommand, RateLimitCooldown,
@@ -694,7 +691,7 @@ async fn subscriber_gateway_readiness(
 }
 
 fn attempt_is_prepared(attempt: &PaymentAttempt) -> bool {
-    attempt_replay_disposition(attempt) == AttemptReplayDisposition::ResumePrepared
+    attempt.replay_disposition() == syrup_rail::PaymentAttemptReplayDisposition::ResumePrepared
 }
 
 fn resolved_gateway_matches_attempt(

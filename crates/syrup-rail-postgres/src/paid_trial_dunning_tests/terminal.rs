@@ -238,7 +238,7 @@ async fn reconciled_renewal_outcomes_preserve_durable_identity_and_do_not_start_
         conflicting_charge,
         (
             "txn_renewal_conflict".to_owned(),
-            "reconciliation_required".to_owned(),
+            "external_reversal_required".to_owned(),
         )
     );
     let subscription_state: (String, DateTime<Utc>, Option<DateTime<Utc>>) = sqlx::query_as(

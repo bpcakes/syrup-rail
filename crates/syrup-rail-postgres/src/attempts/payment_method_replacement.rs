@@ -85,13 +85,13 @@ async fn payment_method_replacement_attempt_for_replay(
     transaction: &mut Transaction<'_, Postgres>,
     attempt: PaymentAttempt,
 ) -> Result<Option<PaymentAttempt>, PaymentAttemptStoreError> {
-    if attempt_replay_disposition(&attempt) == AttemptReplayDisposition::ReturnCanonical {
+    if attempt.replay_disposition() == PaymentAttemptReplayDisposition::ReturnCanonical {
         return Ok(Some(attempt));
     }
 
     let attempt =
         expire_stale_payment_method_replacement_context_and_reload(transaction, &attempt).await?;
-    if attempt_replay_disposition(&attempt) == AttemptReplayDisposition::ReturnCanonical
+    if attempt.replay_disposition() == PaymentAttemptReplayDisposition::ReturnCanonical
         || payment_method_replacement_attempt_matches_replay_context(transaction, &attempt).await?
     {
         Ok(Some(attempt))
@@ -546,6 +546,7 @@ pub async fn admit_subscription_payment_method_replacement_in_transaction(
     reservation: &SubscriptionPaymentMethodReplacement,
 ) -> Result<SubscriptionPaymentMethodReplacementSubmissionOutcome, PaymentAttemptStoreError> {
     set_enrollment_timeouts(transaction).await?;
+    crate::attempts::require_statement_snapshots(transaction).await?;
     let identity = reservation.identity();
     lock_subscription_aggregate(
         transaction,
@@ -568,9 +569,7 @@ pub async fn admit_subscription_payment_method_replacement_in_transaction(
     if !payment_method_replacement_attempt_belongs_to_reservation(&attempt, reservation) {
         return Err(invalid_state());
     }
-    if attempt.status() != PaymentAttemptStatus::Pending
-        || attempt.state().timestamps().submitted_at().is_some()
-    {
+    if !attempt.is_prepared_for_submission() {
         return Ok(SubscriptionPaymentMethodReplacementSubmissionOutcome::AlreadyAdmitted(attempt));
     }
     let state_matches = attempt.request() == reservation.request()

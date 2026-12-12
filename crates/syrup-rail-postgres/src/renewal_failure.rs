@@ -616,7 +616,7 @@ pub(crate) async fn apply_resolved_automatic_renewal_failure(
     )
     .await?
     .ok_or_else(invalid_state)?;
-    if &durable != attempt {
+    if !durable.same_attempt_row(attempt) {
         return Err(invalid_state());
     }
 

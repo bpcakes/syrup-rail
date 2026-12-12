@@ -89,7 +89,8 @@ pub enum BillingTransactionSubjectState {
 #[async_trait]
 pub trait BillingTransactionCoordinator: Send + Sync {
     /// Begins a host transaction and locks the exact event subject before any
-    /// shared billing row lock is acquired.
+    /// shared billing row lock is acquired. Use READ COMMITTED isolation so ledger
+    /// revalidation sees processor evidence committed during a lock wait.
     async fn begin(
         &self,
         subject: BillingEventSubject,

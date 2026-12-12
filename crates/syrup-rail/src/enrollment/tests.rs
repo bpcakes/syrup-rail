@@ -1,18 +1,20 @@
+mod decision;
+
 use chrono::{DateTime, TimeZone, Utc};
 use uuid::Uuid;
 
 use super::*;
 use crate::{
-    BillingPeriod, CurrencyCode, DunningExhaustion, DunningSchedule, GatewayAccountId,
-    GatewayDiagnostic, GatewayPaymentDescriptor, GatewayPaymentDiagnostic, GatewayPaymentOutcome,
-    GatewayPaymentStatus, GatewayTransactionId, HostChargePaymentResult,
+    ApprovedProcessorEvidence, BillingPeriod, CurrencyCode, DunningExhaustion, DunningSchedule,
+    GatewayAccountId, GatewayDiagnostic, GatewayPaymentDescriptor, GatewayPaymentDiagnostic,
+    GatewayPaymentOutcome, GatewayPaymentStatus, GatewayTransactionId, HostChargePaymentResult,
     HostChargePaymentResultBuildError, HostChargeTargetId, LimitedDiscountMonths, Money,
     PaidTrialTerms, PastDueAccessPolicy, PaymentAttemptFingerprint, PaymentAttemptLifecycle,
-    PaymentAttemptRequest, PaymentAttemptState, PaymentAttemptTimestamps, PaymentMethodId,
-    PercentOffBasisPoints, RecurringSubscriptionTerms, RenewalFailurePolicy,
-    SubscriptionDiscountCode, SubscriptionDiscountDuration, SubscriptionDiscountKind,
-    SubscriptionId, SubscriptionPaymentStateSnapshot, SubscriptionPeriodRule, SubscriptionPhase,
-    SubscriptionStart, SubscriptionStatus,
+    PaymentAttemptRequest, PaymentAttemptState, PaymentAttemptStatus, PaymentAttemptTimestamps,
+    PaymentMethodId, PercentOffBasisPoints, ProcessorEvidence, RecurringSubscriptionTerms,
+    RenewalFailurePolicy, Subscription, SubscriptionDiscountCode, SubscriptionDiscountDuration,
+    SubscriptionDiscountKind, SubscriptionId, SubscriptionPaymentStateSnapshot,
+    SubscriptionPeriodRule, SubscriptionPhase, SubscriptionStart, SubscriptionStatus,
 };
 
 fn result_test_instant(second: u32) -> DateTime<Utc> {
@@ -72,7 +74,7 @@ fn result_test_attempt_with_target(
             PaymentAttemptLifecycle::default(),
             PaymentAttemptTimestamps::new(
                 None,
-                (status == PaymentAttemptStatus::Approved).then(|| result_test_instant(2)),
+                status.is_terminal().then(|| result_test_instant(2)),
                 None,
                 result_test_instant(0),
                 result_test_instant(2),
@@ -315,6 +317,11 @@ fn payment_result_constructors_reject_crossed_state_invariants() {
         confirmation_evidence.evidence()
     );
     assert!(confirmation_pending.is_confirmation_pending());
+    assert!(confirmation_pending.has_unattached_approved_evidence());
+    assert_eq!(
+        confirmation_pending.decision().outcome,
+        SubscriptionPaymentOutcome::ConfirmationPending
+    );
 }
 
 fn plan(value: &str) -> PlanKey {

@@ -43,8 +43,7 @@ impl SubscriptionBillingService {
         let attempt = match self.reserve(&reservation).await? {
             SubscriptionEnrollmentReservationOutcome::Reserved(attempt)
             | SubscriptionEnrollmentReservationOutcome::Replay(attempt)
-                if attempt.status() == PaymentAttemptStatus::Pending
-                    && attempt.state().timestamps().submitted_at().is_none() =>
+                if attempt.is_prepared_for_submission() =>
             {
                 attempt
             }

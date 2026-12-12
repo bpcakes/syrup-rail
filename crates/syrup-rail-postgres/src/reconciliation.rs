@@ -2,15 +2,15 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use syrup_rail::{
     BillingScopeId, GatewayAccountId, GatewayAccountReconciliationCandidate, PaymentAttempt,
-    PaymentAttemptKind, PaymentAttemptStatus, PaymentResolutionCode, PlanKey, SubscriberId,
+    PaymentAttemptKind, PaymentAttemptStatus, PaymentResolutionCode, PlanKey,
+    ProcessorChargeProgression, ProcessorChargeRole, ProcessorChargeStateCode, SubscriberId,
 };
 use uuid::Uuid;
 
 use crate::PaymentAttemptStoreError;
 use crate::attempts::{
-    LocalAttemptPolicy, STALE_UNSUBMITTED_RECOVERY_TEXT, STALE_UNSUBMITTED_RENEWAL_TEXT,
-    expire_stale_initial_attempts, lock_initial_attempt_rows, lock_initial_charge_rows,
-    lock_payment_attempt_by_id_on_connection, payment_attempt_from_row, set_enrollment_timeouts,
+    LocalAttemptPolicy, expire_stale_initial_attempts, lock_initial_attempt_rows,
+    lock_initial_charge_rows, payment_attempt_from_row, set_enrollment_timeouts,
     try_lock_subscription_aggregate,
 };
 
@@ -21,6 +21,13 @@ use classification::{
 };
 
 mod classification;
+
+pub(crate) fn is_lock_not_available(error: &sqlx::Error) -> bool {
+    matches!(
+        error,
+        sqlx::Error::Database(error) if error.code().as_deref() == Some("55P03")
+    )
+}
 
 pub(crate) const RECONCILIATION_PHASE_BATCH_SIZE: i64 = 100;
 pub(crate) const RECONCILIATION_CLAIM_RETRY_AFTER_SECONDS: i64 = 60;
@@ -68,7 +75,6 @@ impl ProcessorChargeClassificationSummary {
 struct PendingChargeCandidate {
     id: Uuid,
     attempt_id: Uuid,
-    transaction_id: Option<String>,
     observed_at: DateTime<Utc>,
 }
 
@@ -84,42 +90,10 @@ struct AttemptLocator {
 
 #[derive(Clone, Debug)]
 struct LockedAttempt {
-    locator: AttemptLocator,
     status: PaymentAttemptStatus,
     resolution_code: Option<PaymentResolutionCode>,
     amount_cents: i32,
     transaction_id: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ChargeIdentityMatch {
-    Same,
-    Different,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ChargeRole {
-    Primary,
-    Additional,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ChargeProgression {
-    ReconciliationRequired,
-    ExternalReversalRequired,
-    Applied,
-    ExternallyReversed,
-}
-
-impl ChargeProgression {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::ReconciliationRequired => "reconciliation_required",
-            Self::ExternalReversalRequired => "external_reversal_required",
-            Self::Applied => "applied",
-            Self::ExternallyReversed => "externally_reversed",
-        }
-    }
 }
 
 /// Returns every registered gateway account in deterministic locator order.
@@ -164,94 +138,80 @@ pub async fn claim_exact_reconciliation_attempts(
     sqlx::query("SELECT set_config('lock_timeout', '250ms', true)")
         .execute(&mut *transaction)
         .await?;
-    // The claim names its returned columns: a `RETURNING attempts.*` statement
-    // cached on a pooled connection fails after a later schema appends a column.
-    let rows = sqlx::query(concat!(
+    let claimed = sqlx::query_scalar::<_, Uuid>(concat!(
         r#"
         WITH candidate_attempts AS MATERIALIZED (
-            SELECT attempts.id AS attempt_id,
-                attempts.created_at AS candidate_created_at
-            FROM billing_payment_attempts AS attempts
-            WHERE attempts.gateway_account_id = $1
-                AND attempts.submitted_at IS NOT NULL
+            SELECT a.id AS attempt_id
+            FROM billing_payment_attempts AS a
+            WHERE a.gateway_account_id = $1
+                AND a.submitted_at IS NOT NULL
                 AND (
                     (
-                        attempts.status IN ('unknown', 'review_required')
-                        AND attempts.updated_at <= clock_timestamp()
+                        a.status IN ('unknown', 'review_required')
+                        AND a.updated_at <= clock_timestamp()
                             - ($2::bigint * interval '1 second')
                     )
                     OR (
-                        attempts.status = 'pending'
-                        AND attempts.submitted_at
+                        a.status = 'pending'
+                        AND a.submitted_at
                             <= clock_timestamp() - ($3::bigint * interval '1 second')
-                        AND attempts.updated_at <= clock_timestamp()
+                        AND a.updated_at <= clock_timestamp()
                             - ($2::bigint * interval '1 second')
                     )
                     OR (
-                        attempts.status IN ('declined', 'failed')
+                        a.status IN ('declined', 'failed')
                         AND public.billing_canonical_gateway_transaction_id(
-                            attempts.gateway_transaction_id
+                            a.gateway_transaction_id
                         ) IS NOT NULL
-                        AND attempts.resolved_at IS NOT NULL
-                        AND attempts.resolved_at >= clock_timestamp()
+                        AND a.resolved_at IS NOT NULL
+                        AND a.resolved_at >= clock_timestamp()
                             - ($4::bigint * interval '1 second')
-                        AND attempts.updated_at <= clock_timestamp()
+                        AND a.updated_at <= clock_timestamp()
                             - ($2::bigint * interval '1 second')
                     )
                 )
                 AND NOT (
-                    attempts.attempt_kind = 'subscription_initial'
-                    AND attempts.status = 'review_required'
+                    a.attempt_kind = 'subscription_initial'
+                    AND a.status = 'review_required'
                     AND (
-                        attempts.resolution_code IS NOT DISTINCT FROM
+                        a.resolution_code IS NOT DISTINCT FROM
                             'subscription_initial_current_subscription_conflict'
-                        OR attempts.resolution_code IS NOT DISTINCT FROM
+                        OR a.resolution_code IS NOT DISTINCT FROM
                             'subscription_initial_current_grant_conflict'
                     )
                 )
-                AND attempts.resolution_code IS DISTINCT FROM
+                AND a.resolution_code IS DISTINCT FROM
                     'subscription_initial_externally_refunded'
-                AND attempts.resolution_code IS DISTINCT FROM
+                AND a.resolution_code IS DISTINCT FROM
                     'subscription_initial_externally_voided'
-                -- An approval parked because its billing period expired awaits
-                -- operator reversal; re-querying cannot change that disposition.
-                AND NOT (
-                    attempts.status = 'review_required'
-                    AND attempts.resolution_code IS NOT DISTINCT FROM
-                        'subscription_approved_period_expired'
-                )
+                -- A permanent park can reach the charge before the attempt.
+                AND (a.status IN ('declined', 'failed') OR ("#,
+        include_str!("attempts/stale_attempt_eligible.sql"),
+        r#"))
                 -- A verified external reversal is terminal financial history.
                 AND NOT (
-                    attempts.attempt_kind IN (
+                    a.attempt_kind IN (
                         'subscription_renewal',
                         'subscription_recovery'
                     )
                     AND COALESCE(
-                        attempts.resolution_code IN (
+                        a.resolution_code IN (
                             'processor_charge_externally_refunded',
                             'processor_charge_externally_voided'
                         ),
                         false
                     )
                 )
-            ORDER BY attempts.created_at, attempts.id
+            ORDER BY a.created_at, a.id
             LIMIT $5
-            FOR UPDATE OF attempts SKIP LOCKED
-        ), updated_attempts AS (
-            UPDATE billing_payment_attempts AS attempts
-            SET updated_at = clock_timestamp()
-            FROM candidate_attempts
-            WHERE attempts.id = candidate_attempts.attempt_id
-            RETURNING "#,
-        include_str!("attempts/payment_attempt_columns.sql"),
-        r#"
+            FOR NO KEY UPDATE OF a SKIP LOCKED
         )
-        SELECT updated_attempts.*
-        FROM updated_attempts
-        INNER JOIN candidate_attempts
-            ON candidate_attempts.attempt_id = updated_attempts.id
-        ORDER BY candidate_attempts.candidate_created_at, candidate_attempts.attempt_id
-        "#,
+        UPDATE billing_payment_attempts AS a
+        SET updated_at = clock_timestamp()
+        FROM candidate_attempts
+        WHERE a.id = candidate_attempts.attempt_id
+        RETURNING a.id
+        "#
     ))
     .bind(gateway_account_id.as_uuid())
     .bind(RECONCILIATION_CLAIM_RETRY_AFTER_SECONDS)
@@ -260,12 +220,35 @@ pub async fn claim_exact_reconciliation_attempts(
     .bind(RECONCILIATION_PHASE_BATCH_SIZE)
     .fetch_all(&mut *transaction)
     .await?;
-    let attempts = rows
+    if claimed.is_empty() {
+        transaction.commit().await?;
+        return Ok(Vec::new());
+    }
+    // Read the claimed attempts and their charges together after the row locks
+    // have been acquired. The fresh statement sees the committed charge ledger.
+    let query = format!(
+        "{} WHERE id = ANY($1) ORDER BY created_at, id",
+        crate::attempts::PAYMENT_ATTEMPT_SELECT
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(query))
+        .bind(&claimed)
+        .fetch_all(&mut *transaction)
+        .await?;
+    let mut attempts = rows
         .iter()
         .map(payment_attempt_from_row)
         .collect::<Result<Vec<_>, _>>()?;
+    attempts.retain(|attempt| !excluded_by_charge_ledger(attempt));
     transaction.commit().await?;
     Ok(attempts)
+}
+
+fn excluded_by_charge_ledger(attempt: &PaymentAttempt) -> bool {
+    matches!(
+        attempt.phase(),
+        syrup_rail::PaymentAttemptPhase::ParkedApproval(syrup_rail::ApprovalPark::ExpiredPeriod)
+    ) || (attempt.status().is_resolvable()
+        && attempt.sale_attestation() == syrup_rail::AttemptSaleAttestation::Verified)
 }
 
 /// Applies one authoritative negative exact-query observation.
@@ -282,7 +265,7 @@ pub async fn apply_exact_query_observation(
     sqlx::query("SELECT set_config('lock_timeout', '250ms', true)")
         .execute(&mut *transaction)
         .await?;
-    let current = lock_payment_attempt_by_id_on_connection(
+    let current = crate::attempts::lock_attempt_for_negative_observation(
         &mut transaction,
         claimed.identity().billing_scope_id(),
         claimed.identity().attempt_id(),
@@ -295,6 +278,10 @@ pub async fn apply_exact_query_observation(
         return Err(PaymentAttemptStoreError::InvalidState(
             "claimed exact-query attempt identity changed",
         ));
+    }
+    if excluded_by_charge_ledger(&current) {
+        transaction.commit().await?;
+        return Ok(false);
     }
     let Some(submitted_at) = current.state().timestamps().submitted_at() else {
         transaction.commit().await?;
@@ -426,7 +413,7 @@ pub async fn fail_stale_unsubmitted_payment_method_replacements(
                 AND gateway_account_id = $3
             ORDER BY created_at, id
             LIMIT $4
-            FOR UPDATE SKIP LOCKED
+            FOR NO KEY UPDATE SKIP LOCKED
         )
         UPDATE billing_payment_attempts AS attempts
         SET status = 'failed',
@@ -451,56 +438,52 @@ pub async fn fail_stale_unsubmitted_payment_method_replacements(
 
 /// Fails one bounded batch of stale local renewal and recovery attempts.
 ///
-/// Both `pending` reservations and `review_required` rows parked by older
-/// exact-query behavior are eligible only when `submitted_at` proves that no
-/// provider boundary was crossed. This phase performs no gateway I/O.
+/// Claims eligible unsubmitted attempts in batches and resolves each with its
+/// charges in one transaction. Busy rows rotate behind unclaimed work.
 pub async fn fail_stale_unsubmitted_subscription_charges(
     pool: &PgPool,
     gateway_account_id: GatewayAccountId,
 ) -> Result<u64, sqlx::Error> {
     let policy = LocalAttemptPolicy::for_kind(PaymentAttemptKind::SubscriptionRenewal);
-    let mut transaction = pool.begin().await?;
-    sqlx::query("SELECT set_config('lock_timeout', '250ms', true)")
-        .execute(&mut *transaction)
-        .await?;
-    let result = sqlx::query(
-        r#"
-        WITH stale_attempts AS (
-            SELECT id
-            FROM billing_payment_attempts
-            WHERE attempt_kind IN ('subscription_renewal', 'subscription_recovery')
-                AND status = ANY($1::text[])
-                AND submitted_at IS NULL
-                AND created_at <= clock_timestamp()
-                    - ($2::bigint * interval '1 second')
-                AND gateway_account_id = $3
-            ORDER BY created_at, id
-            LIMIT $4
-            FOR UPDATE SKIP LOCKED
-        )
-        UPDATE billing_payment_attempts AS attempts
-        SET status = 'failed',
-            gateway_response_text = CASE attempts.attempt_kind
-                WHEN 'subscription_renewal' THEN $5
-                WHEN 'subscription_recovery' THEN $6
-            END,
-            gateway_condition = COALESCE(attempts.gateway_condition, 'failed'),
-            resolved_at = COALESCE(attempts.resolved_at, clock_timestamp()),
-            updated_at = clock_timestamp()
-        FROM stale_attempts
-        WHERE attempts.id = stale_attempts.id
-        "#,
+    // Rotate claims by updated_at so a full page of busy charges cannot starve the next page.
+    let mut claim = pool.begin().await?;
+    set_enrollment_timeouts(&mut claim).await?;
+    let ids = sqlx::query_scalar::<_, Uuid>(
+        concat!("WITH candidates AS (
+             SELECT id FROM billing_payment_attempts AS a
+             WHERE gateway_account_id = $1 AND attempt_kind IN ('subscription_renewal', 'subscription_recovery')
+                 AND status = ANY($2) AND submitted_at IS NULL
+                 AND ", include_str!("attempts/stale_attempt_eligible.sql"), "
+                 AND created_at <= clock_timestamp() - ($3::bigint * interval '1 second')
+             ORDER BY updated_at, id LIMIT $4 FOR NO KEY UPDATE SKIP LOCKED
+         )
+         UPDATE billing_payment_attempts a SET updated_at = clock_timestamp()
+         FROM candidates WHERE a.id = candidates.id RETURNING a.id"),
     )
+    .bind(gateway_account_id.as_uuid())
     .bind(LocalAttemptPolicy::expirable_status_values())
     .bind(policy.stale_after_seconds())
-    .bind(gateway_account_id.as_uuid())
     .bind(RECONCILIATION_PHASE_BATCH_SIZE)
-    .bind(STALE_UNSUBMITTED_RENEWAL_TEXT)
-    .bind(STALE_UNSUBMITTED_RECOVERY_TEXT)
-    .execute(&mut *transaction)
+    .fetch_all(&mut *claim)
     .await?;
-    transaction.commit().await?;
-    Ok(result.rows_affected())
+    claim.commit().await?;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = pool.begin().await?;
+    set_enrollment_timeouts(&mut tx).await?;
+    let locked = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM billing_payment_attempts WHERE id = ANY($1) AND status = ANY($2)
+             AND submitted_at IS NULL AND created_at <= clock_timestamp() - ($3::bigint * interval '1 second')
+         ORDER BY id FOR UPDATE SKIP LOCKED",
+    )
+    .bind(&ids)
+    .bind(LocalAttemptPolicy::expirable_status_values())
+    .bind(policy.stale_after_seconds())
+    .fetch_all(&mut *tx).await?;
+    let count = crate::attempts::fail_locked_stale_subscription_charges(&mut tx, &locked).await?;
+    tx.commit().await?;
+    Ok(count)
 }
 
 /// Expires every stale prepared enrollment for one account.
@@ -513,19 +496,22 @@ pub async fn fail_stale_unsubmitted_subscription_enrollments(
     gateway_account_id: GatewayAccountId,
 ) -> Result<u64, sqlx::Error> {
     let policy = LocalAttemptPolicy::for_kind(PaymentAttemptKind::SubscriptionInitial);
-    let candidates = sqlx::query_as::<_, (Uuid, Uuid, String)>(
+    let candidates = sqlx::query_as::<_, (Uuid, Uuid, String)>(concat!(
         r#"
         SELECT DISTINCT billing_scope_id, subscriber_id, plan_key
-        FROM billing_payment_attempts
+        FROM billing_payment_attempts AS a
         WHERE gateway_account_id = $1
             AND attempt_kind = 'subscription_initial'
             AND status = ANY($2::text[])
+            AND "#,
+        include_str!("attempts/stale_attempt_eligible.sql"),
+        r#"
             AND submitted_at IS NULL
             AND created_at <= clock_timestamp()
                 - ($3::bigint * interval '1 second')
         ORDER BY billing_scope_id, subscriber_id, plan_key
-        "#,
-    )
+        "#
+    ))
     .bind(gateway_account_id.as_uuid())
     .bind(LocalAttemptPolicy::expirable_status_values())
     .bind(policy.stale_after_seconds())
@@ -606,11 +592,7 @@ pub async fn classify_pending_processor_charges(
     while transitioned < transition_limit {
         let rows = sqlx::query(
             r#"
-            SELECT charges.id, charges.attempt_id,
-                billing_canonical_gateway_transaction_id(
-                    charges.gateway_transaction_id
-                ) AS transaction_id,
-                charges.observed_at
+            SELECT charges.id, charges.attempt_id, charges.observed_at
             FROM billing_processor_charges charges
             INNER JOIN billing_payment_attempts attempts
                 ON attempts.id = charges.attempt_id
@@ -641,7 +623,6 @@ pub async fn classify_pending_processor_charges(
                 Ok(PendingChargeCandidate {
                     id: row.try_get("id")?,
                     attempt_id: row.try_get("attempt_id")?,
-                    transaction_id: row.try_get("transaction_id")?,
                     observed_at: row.try_get("observed_at")?,
                 })
             })
@@ -683,7 +664,7 @@ pub async fn classify_pending_processor_charges(
                 transaction.rollback().await?;
                 continue;
             };
-            let Some((role, charge_transaction_id, identity_match, dimensions_match)) =
+            let Some((role, charge_transaction_id, dimensions_match)) =
                 lock_pending_charge_for_classification(
                     &mut transaction,
                     candidate.id,
@@ -695,26 +676,25 @@ pub async fn classify_pending_processor_charges(
                 transaction.rollback().await?;
                 continue;
             };
-            if !dimensions_match || charge_transaction_id != candidate.transaction_id {
+            // A sparse charge can acquire its transaction ID after the candidate scan.
+            // Its immutable ID locates it; classification uses the locked evidence.
+            if !dimensions_match {
                 return Err(invalid_reconciliation_state());
             }
 
-            let (progression, state_code) = classify_pending_charge(
-                &mut transaction,
-                &attempt,
-                candidate.id,
-                role,
-                charge_transaction_id.as_deref(),
-                identity_match,
-            )
-            .await?;
-            transition_pending_charge(
+            if crate::processor_charge_persistence::restore_attested_charge(
                 &mut transaction,
                 candidate.id,
-                progression,
-                state_code.as_deref(),
             )
-            .await?;
+            .await
+            .map_err(crate::processor_charge_persistence::reversal_storage_error)?
+            .is_none()
+            {
+                let (progression, state_code) =
+                    classify_pending_charge(&attempt, role, charge_transaction_id.as_deref());
+                transition_pending_charge(&mut transaction, candidate.id, progression, state_code)
+                    .await?;
+            }
             transaction.commit().await?;
             transitioned += 1;
         }

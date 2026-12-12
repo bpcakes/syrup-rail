@@ -602,7 +602,7 @@ async fn unchanged_target_release_cannot_terminalize_attempt() -> Result<(), Box
 
         let error = resolve_host_charge_before_submission(
             &database.pool,
-            &RefusingTransitionTargets,
+            &RefusingTransitionTargets(HostChargeTargetNoChange::ReleaseUnsafe),
             &reservation,
             resolved.provider_key(),
             GatewayDiagnostic::new("release refused"),
@@ -644,7 +644,7 @@ async fn unchanged_target_release_cannot_terminalize_attempt() -> Result<(), Box
         .await?;
         let concurrent = resolve_host_charge_before_submission(
             &database.pool,
-            &RefusingTransitionTargets,
+            &RefusingTransitionTargets(HostChargeTargetNoChange::ReleaseUnsafe),
             &reservation,
             resolved.provider_key(),
             GatewayDiagnostic::new("release refused after concurrent resolution"),
@@ -1266,7 +1266,7 @@ async fn final_unavailable_mode_query_restores_host_charge_for_same_key_retry()
         assert_eq!(gateway.sale_calls.load(Ordering::SeqCst), 1);
         assert_eq!(targets.admission_calls.load(Ordering::SeqCst), 2);
         assert_eq!(targets.release_transitions.load(Ordering::SeqCst), 0);
-        assert_eq!(targets.preflight_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(targets.preflight_calls.load(Ordering::SeqCst), 4);
         Ok::<_, Box<dyn Error>>(())
     }
     .await;

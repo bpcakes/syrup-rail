@@ -77,18 +77,6 @@ pub(crate) async fn period_has_expired_at_database_time(
         .await
 }
 
-/// Pool form of [`period_has_expired_at_database_time`] for paths that cannot
-/// lock the attempt.
-pub(crate) async fn period_has_expired_on_pool(
-    pool: &sqlx::PgPool,
-    period_end_at: DateTime<Utc>,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT $1::timestamptz <= clock_timestamp()")
-        .bind(period_end_at)
-        .fetch_one(pool)
-        .await
-}
-
 /// Retires one exact obsolete due period inside the caller's transaction.
 ///
 /// The caller must acquire its host recipient lock first and append a
@@ -162,6 +150,12 @@ pub(crate) async fn retire_expired_subscription_period_on_connection(
         return Ok(SubscriptionPeriodRetirementOutcome::NotExpired { period });
     }
 
+    settle_open_attested_subscription_attempts(
+        connection,
+        command.billing_scope_id(),
+        subscription.id(),
+    )
+    .await?;
     fail_stale_unsubmitted_subscription_charges(connection, subscription.id()).await?;
     if unresolved_payment_exists(
         connection,
@@ -372,12 +366,70 @@ async fn lock_exact_subscription(
         .await
 }
 
+async fn settle_open_attested_subscription_attempts(
+    connection: &mut PgConnection,
+    billing_scope_id: syrup_rail::BillingScopeId,
+    subscription_id: syrup_rail::SubscriptionId,
+) -> Result<(), SubscriptionPeriodExpiryError> {
+    let candidates = sqlx::query_scalar::<_, Uuid>(
+        r#"
+        SELECT a.id
+        FROM billing_payment_attempts AS a
+        WHERE a.subscription_id = $1
+            AND a.attempt_kind IN ('subscription_renewal', 'subscription_recovery')
+            AND a.status IN ('pending', 'unknown', 'review_required')
+            AND EXISTS (
+                SELECT 1
+                FROM billing_external_reversal_attestations AS r
+                WHERE r.attempt_id = a.id
+            )
+        ORDER BY a.id
+        "#,
+    )
+    .bind(subscription_id.as_uuid())
+    .fetch_all(&mut *connection)
+    .await?;
+    for id in candidates {
+        let Some(attempt) = crate::attempts::lock_payment_attempt_for_outcome(
+            connection,
+            billing_scope_id,
+            PaymentAttemptId::new(id),
+        )
+        .await
+        .map_err(map_attempt_error)?
+        else {
+            continue;
+        };
+        crate::processor_charges::settle_recorded_reversal(connection, &attempt)
+            .await
+            .map_err(|error| match error {
+                crate::ProcessorChargeStoreError::Sql(error) => {
+                    SubscriptionPeriodExpiryError::Sql(error)
+                }
+                crate::ProcessorChargeStoreError::Attempt(error) => map_attempt_error(error),
+                crate::ProcessorChargeStoreError::InvalidState(_) => {
+                    SubscriptionPeriodExpiryError::InvalidState(INVALID_SUBSCRIPTION_STATE)
+                }
+            })?;
+    }
+    Ok(())
+}
+
+fn map_attempt_error(error: crate::PaymentAttemptStoreError) -> SubscriptionPeriodExpiryError {
+    match error {
+        crate::PaymentAttemptStoreError::Sql(error) => SubscriptionPeriodExpiryError::Sql(error),
+        crate::PaymentAttemptStoreError::InvalidState(_) => {
+            SubscriptionPeriodExpiryError::InvalidState(INVALID_SUBSCRIPTION_STATE)
+        }
+    }
+}
+
 async fn unresolved_payment_exists(
     connection: &mut PgConnection,
     subscription_id: &Uuid,
     period_start_at: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(concat!(
         r#"
         SELECT EXISTS (
             SELECT 1
@@ -386,8 +438,24 @@ async fn unresolved_payment_exists(
                 AND attempt_kind IN ('subscription_renewal', 'subscription_recovery')
                 AND (
                     status IN ('unknown', 'review_required')
-                    OR (status = 'pending' AND submitted_at IS NOT NULL)
+                    OR (
+                        status = 'pending'
+                        AND (
+                            submitted_at IS NOT NULL
+                            OR gateway_transaction_id IS NOT NULL
+                            OR EXISTS (
+                                SELECT 1
+                                FROM billing_processor_charges
+                                WHERE attempt_id = billing_payment_attempts.id
+                            )
+                        )
+                    )
                     OR (status = 'approved' AND billing_period_start_at = $2)
+                    OR "#,
+        crate::processor_charge_persistence::unverified_failed_reversal_sql!(
+            "billing_payment_attempts"
+        ),
+        r#"
                 )
         )
         OR EXISTS (
@@ -408,7 +476,7 @@ async fn unresolved_payment_exists(
                 )
         )
         "#,
-    )
+    ))
     .bind(subscription_id)
     .bind(period_start_at)
     .fetch_one(connection)
@@ -431,6 +499,12 @@ async fn reject_unsubmitted_period_attempts(
             AND attempt_kind IN ('subscription_renewal', 'subscription_recovery')
             AND billing_period_start_at = $2
             AND status = 'pending' AND submitted_at IS NULL
+            AND gateway_transaction_id IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM billing_processor_charges
+                WHERE attempt_id = billing_payment_attempts.id
+            )
         RETURNING id
         "#,
     )

@@ -18,9 +18,12 @@ command/outcome types for application-independent subscription billing.
   outcomes, typed entitlement guards, subscriber billing-data scrub
   commands/results, stable renewal-dispatch scan cursor/page values, and the
   closed host admission boundary for end-user billing mutations.
-- `src/attempt/{fingerprint,snapshots}.rs` own canonical request equality and
+- `src/attempt/{disposition,fingerprint,snapshots}.rs` own attempt lifecycle
+  phases, idempotency replay dispositions, canonical request equality, and
   optimistic/durable snapshots; `src/attempt.rs` remains the attempt lifecycle
   and target facade.
+- `src/enrollment/result.rs` owns `SubscriptionEnrollmentPaymentResult` and
+  `SubscriptionPaymentOutcome`, re-exported from `src/enrollment.rs`.
 - `src/subscription/{grant,discount,access}.rs` own their separate entitlement
   sources and policies; `src/subscription.rs` retains subscription lifecycle
   and cancellation facts while re-exporting the established public paths.

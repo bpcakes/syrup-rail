@@ -6,17 +6,50 @@ All notable changes to the Syrup Rail crates are documented in this file.
 
 Records each payment response's address-verification (AVS) result on its
 attempt, in the schema-v7 `gateway_avs_response` column. This runtime requires
-schema v7. Billing decisions, replay, and processor-charge matching are
-unchanged.
+schema v7. Payment decisions now include the recorded disposition of the sale
+and any separate charge awaiting reversal.
 
 ### Action required for hosts
 
+- Implement the required `ExternalReversalHostStore::lock_target`. Acquire the host target
+  row with the same scoped row lock that `release` and `HostChargeTargetStore::preflight_target`
+  use. Operator attestation calls it before locking the target’s attempts in ID order, so it
+  takes the target and its attempts in the same order as host-charge application. Return
+  `Ok(())` without locking only when no host writer locks a row for the target.
+- Use `READ COMMITTED` for caller-owned admission transactions and host billing coordinator transactions. Admission and outcome resolution need fresh statement snapshots to revalidate independently retained charges.
+
+- Audit any caller of `SubscriptionEnrollmentPaymentResult::is_confirmation_pending`
+  or `HostChargePaymentResult::is_confirmation_pending` that intended to detect
+  only lock-free unattached approved evidence rather than all open
+  confirmation-pending attempts: `is_confirmation_pending()` now matches
+  `SubscriptionPaymentOutcome::ConfirmationPending` /
+  `HostChargePaymentOutcome::ConfirmationPending` (including durable `Unknown`,
+  submitted-pending, and non-parked `ReviewRequired` rows, while keeping
+  unsubmitted `Prepared` reservations and `ParkedApproval` rows `false`). Use
+  `has_unattached_approved_evidence()` for the separate approval observation, and
+  match `result.decision().outcome` exhaustively. Route the decision’s
+  `has_charge_awaiting_reversal` flag independently, including on terminal replays. Card validations held for
+  review return `ConfirmationPending`. A parked enrollment with
+  `ApprovalPark::StateConflict` may still activate after the conflict clears.
+  `ApprovalPark::ExpiredPeriod` prevents later application. When a parked
+  attempt retains a different response, the foreground result exposes the new
+  approval through `processor_evidence()` and reports `status() == Unknown`.
+  Use `attempt().status()` for the durable status.
 - Deploy 0.6.0, whose startup assertion accepts v6 or v7, as the bridge to
   every serving and rollback-target host, then commit the online
   `schema/v7/upgrade_from_v6.sql` following `schema/v7/README.md` before
   0.7.0 serves billing traffic. A 0.6.0 build may run on the v7 catalog and
   remains a valid rollback target: it reads only v6 columns and neither reads
   nor updates `gateway_avs_response`.
+- Once all billing writers run this payment-decision update, run
+  `schema/v7/repair_terminal_charge_queue.sql` as a standalone statement in a maintenance
+  session with `statement_timeout = 0`.
+  It requeues identified sales left in reconciliation after a decline, failure,
+  grant conflict, additional sale, or transaction-ID conflict. It also restores exact
+  reconciliation for open legacy subscription payments parked for a different transaction. Run the read-only
+  `schema/v7/audit_reversal_identities.sql` to identify open attempts needing
+  exact attestation replay and ambiguous historical closures needing investigation.
+  Repeat both steps after retiring a rollback to older writers.
 - Replace the startup call to `assert_runtime_schema_v6_or_v7_compatible`
   with `assert_runtime_schema_v7_compatible`. In 0.7.0,
   `assert_runtime_schema_v6_or_v7_compatible` is moved behind the
@@ -39,6 +72,15 @@ unchanged.
 
 ### Added
 
+- Explicit payment-outcome and attempt-lifecycle state enums in `syrup-rail`:
+  `PaymentResolutionCategory` (`PaymentResolutionCode::category`),
+  `PaymentAttemptPhase` (`PaymentAttempt::phase`),
+  `PaymentAttemptReplayDisposition` (`PaymentAttempt::replay_disposition`),
+  `AttemptSaleAttestation` (`PaymentAttempt::sale_attestation`),
+  `SubscriptionPaymentOutcome`
+  (`SubscriptionEnrollmentPaymentResult::decision`),
+  `HostChargePaymentOutcome` (`HostChargePaymentResult::decision`), and
+  `has_unattached_approved_evidence` on both payment-result types.
 - `GatewayAvsResponse`, a provider AVS result code: exactly one ASCII letter or
   digit, case preserved. Any other value parses to `None` and is never
   shortened into a code. Ordinary `Debug` and `Display` formatting are

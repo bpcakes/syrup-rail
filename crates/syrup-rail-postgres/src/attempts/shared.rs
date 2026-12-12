@@ -33,31 +33,22 @@ pub(crate) const STALE_UNSUBMITTED_RENEWAL_TEXT: &str =
 pub(crate) const STALE_UNSUBMITTED_RECOVERY_TEXT: &str =
     "Subscription recovery was abandoned before gateway submission.";
 
-/// The replay action for a durable payment attempt.
-///
-/// Provider submission and storage status are separate dimensions. A prepared
-/// attempt can resume, while a `review_required` attempt that never crossed the
-/// provider boundary must first be checked for local expiry. Once an attempt
-/// was submitted or terminalized, its immutable request and durable result are
-/// the canonical idempotency response even if the surrounding subscription
-/// later changes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AttemptReplayDisposition {
-    ResumePrepared,
-    RepairUnsubmittedReview,
-    ReturnCanonical,
+// Keep account deletion, entitlement and dispatch on the cleanup writer's
+// eligibility rule. Inlining preserves each reader's subscriber/period index probes.
+macro_rules! with_local_expiry {
+    ($statuses:literal, $($query:expr),+ $(,)?) => {
+        concat!(
+            "WITH attempts_with_local_expiry AS NOT MATERIALIZED (
+                 SELECT a.*, (a.status = ANY(", $statuses, "::text[]) AND a.submitted_at IS NULL AND ",
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/attempts/stale_attempt_eligible.sql")),
+            ") AS locally_expirable, ",
+            $crate::processor_charge_persistence::unverified_failed_reversal_sql!("a"),
+            " AS unverified_reversal FROM billing_payment_attempts a) ",
+            $($query),+
+        )
+    };
 }
-
-impl AttemptReplayDisposition {
-    /// Whether replay can still continue to a first provider submission.
-    ///
-    /// Unsubmitted review-required attempts are locally repairable, but the
-    /// repair path can only expire or return their canonical result. They no
-    /// longer need the deployment mode that was captured at reservation.
-    pub(crate) const fn may_reach_provider(self) -> bool {
-        matches!(self, Self::ResumePrepared)
-    }
-}
+pub(crate) use with_local_expiry;
 
 /// The database policy for attempts that are still wholly local.
 ///
@@ -106,11 +97,11 @@ impl LocalAttemptPolicy {
         status: PaymentAttemptStatus,
         submitted_at: Option<DateTime<Utc>>,
     ) -> bool {
-        matches!(
-            attempt_replay_disposition_for(status, submitted_at),
-            AttemptReplayDisposition::ResumePrepared
-                | AttemptReplayDisposition::RepairUnsubmittedReview
-        )
+        submitted_at.is_none()
+            && matches!(
+                status,
+                PaymentAttemptStatus::Pending | PaymentAttemptStatus::ReviewRequired
+            )
     }
 }
 
@@ -126,13 +117,6 @@ pub(super) enum ExistingAttemptPreflight {
     RequiresLockedContext,
 }
 
-pub(crate) fn attempt_replay_disposition(attempt: &PaymentAttempt) -> AttemptReplayDisposition {
-    attempt_replay_disposition_for(
-        attempt.status(),
-        attempt.state().timestamps().submitted_at(),
-    )
-}
-
 /// Whether a replay can still reach the provider but its requested deployment
 /// mode differs from the mode captured by the durable attempt.
 ///
@@ -143,21 +127,8 @@ pub(crate) fn prepared_replay_required_mode_changed(
     attempt: &PaymentAttempt,
     requested_mode: GatewayAccountMode,
 ) -> bool {
-    attempt_replay_disposition(attempt).may_reach_provider()
+    attempt.replay_disposition().may_reach_provider()
         && attempt.identity().required_gateway_account_mode() != requested_mode
-}
-
-const fn attempt_replay_disposition_for(
-    status: PaymentAttemptStatus,
-    submitted_at: Option<DateTime<Utc>>,
-) -> AttemptReplayDisposition {
-    match (status, submitted_at) {
-        (PaymentAttemptStatus::Pending, None) => AttemptReplayDisposition::ResumePrepared,
-        (PaymentAttemptStatus::ReviewRequired, None) => {
-            AttemptReplayDisposition::RepairUnsubmittedReview
-        }
-        _ => AttemptReplayDisposition::ReturnCanonical,
-    }
 }
 
 pub(super) async fn preflight_existing_attempt(
@@ -181,12 +152,13 @@ pub(super) async fn preflight_existing_attempt(
     if !matches_command(&existing) {
         return Ok(ExistingAttemptPreflight::IdempotencyConflict);
     }
-    Ok(match attempt_replay_disposition(&existing) {
-        AttemptReplayDisposition::ReturnCanonical => {
+    Ok(match existing.replay_disposition() {
+        PaymentAttemptReplayDisposition::ReturnCanonical
+        | PaymentAttemptReplayDisposition::AwaitPreparedRenewal => {
             ExistingAttemptPreflight::ReplayCanonical(Box::new(existing))
         }
-        AttemptReplayDisposition::ResumePrepared
-        | AttemptReplayDisposition::RepairUnsubmittedReview => {
+        PaymentAttemptReplayDisposition::ResumePrepared
+        | PaymentAttemptReplayDisposition::CheckLocalExpiry => {
             ExistingAttemptPreflight::RequiresLockedContext
         }
     })
@@ -252,6 +224,24 @@ impl<'a> ExpectedGatewayIdentity<'a> {
     }
 }
 
+/// A mutation that depends on both ledgers must see charges committed during lock acquisition.
+pub(crate) async fn require_statement_snapshots(
+    connection: &mut PgConnection,
+) -> Result<(), sqlx::Error> {
+    let supported: bool = sqlx::query_scalar(
+        "SELECT current_setting('transaction_isolation') IN ('read committed', 'read uncommitted')",
+    )
+    .fetch_one(connection)
+    .await?;
+    if supported {
+        Ok(())
+    } else {
+        Err(sqlx::Error::InvalidArgument(
+            "payment ledger revalidation requires READ COMMITTED isolation".into(),
+        ))
+    }
+}
+
 pub(crate) async fn set_enrollment_timeouts(
     connection: &mut PgConnection,
 ) -> Result<(), sqlx::Error> {
@@ -305,23 +295,26 @@ pub(super) async fn payment_attempt_by_idempotency(
     idempotency_key: &IdempotencyKey,
     lookup: AttemptLookup,
 ) -> Result<Option<PaymentAttempt>, PaymentAttemptStoreError> {
-    let lock = match lookup {
-        AttemptLookup::Read => "",
-        AttemptLookup::LockForUpdate => "FOR UPDATE",
-    };
-    let query = format!(
-        "{PAYMENT_ATTEMPT_SELECT} \
-         WHERE billing_scope_id = $1 AND subscriber_id = $2 AND idempotency_key = $3 \
-         {lock}"
-    );
-    // Only crate-owned SQL fragments are interpolated; values remain bound below.
-    let row = sqlx::query(sqlx::AssertSqlSafe(query))
-        .bind(billing_scope_id.as_uuid())
-        .bind(subscriber_id.as_uuid())
-        .bind(idempotency_key.expose())
-        .fetch_optional(&mut **transaction)
-        .await?;
-    row.as_ref().map(payment_attempt_from_row).transpose()
+    match lookup {
+        AttemptLookup::Read => {
+            find_payment_attempt_by_idempotency_in_transaction(
+                transaction,
+                billing_scope_id,
+                subscriber_id,
+                idempotency_key,
+            )
+            .await
+        }
+        AttemptLookup::LockForUpdate => {
+            lock_payment_attempt_by_idempotency_in_transaction(
+                transaction,
+                billing_scope_id,
+                subscriber_id,
+                idempotency_key,
+            )
+            .await
+        }
+    }
 }
 
 pub(crate) async fn lock_initial_attempt_rows(
@@ -357,6 +350,7 @@ pub(crate) async fn lock_initial_charge_rows(
         SELECT charges.id
         FROM billing_processor_charges charges
         INNER JOIN billing_payment_attempts attempts ON attempts.id = charges.attempt_id
+            AND attempts.gateway_account_id = charges.gateway_account_id AND attempts.gateway_order_id = charges.gateway_order_id
         WHERE attempts.billing_scope_id = $1
             AND attempts.subscriber_id = $2
             AND attempts.plan_key = $3
@@ -379,35 +373,56 @@ pub(crate) async fn expire_stale_initial_attempts(
     subscriber_id: SubscriberId,
     plan_key: &PlanKey,
 ) -> Result<u64, sqlx::Error> {
+    require_statement_snapshots(transaction).await?;
     let policy = LocalAttemptPolicy::for_kind(PaymentAttemptKind::SubscriptionInitial);
-    let result = sqlx::query(
+    let failed = sqlx::query_scalar::<_, Uuid>(concat!(
         r#"
-        UPDATE billing_payment_attempts
+        WITH expired AS (
+        UPDATE billing_payment_attempts AS a
         SET status = 'failed',
             gateway_response_text = COALESCE(gateway_response_text, $4),
             gateway_condition = COALESCE(gateway_condition, 'failed'),
-            resolution_code = COALESCE(
-                resolution_code,
-                'subscription_initial_prepared_attempt_expired'
-            ),
+            resolution_code = 'subscription_initial_prepared_attempt_expired',
             resolved_at = clock_timestamp(), updated_at = clock_timestamp()
         WHERE billing_scope_id = $1 AND subscriber_id = $2 AND plan_key = $3
             AND attempt_kind = 'subscription_initial'
             AND status = ANY($5::text[])
+            AND "#,
+        include_str!("stale_attempt_eligible.sql"),
+        r#"
             AND submitted_at IS NULL
             AND created_at <= clock_timestamp()
                 - ($6::bigint * interval '1 second')
-        "#,
-    )
+        RETURNING a.id, OLD.resolution_code AS prior_reason
+        ), preserved_charge_reasons AS (
+            UPDATE billing_processor_charges c
+            SET state_code = expired.prior_reason, progression_state = 'external_reversal_required',
+                reconciliation_required_at = NULL,
+                external_reversal_required_at = COALESCE(c.external_reversal_required_at, clock_timestamp()),
+                updated_at = clock_timestamp()
+            FROM expired
+            WHERE c.attempt_id = expired.id AND c.charge_role = 'primary'
+                AND expired.prior_reason IN ('subscription_initial_current_grant_conflict',
+                                             'subscription_initial_current_subscription_conflict')
+                AND c.amount_cents > 0
+                AND public.billing_canonical_gateway_transaction_id(c.gateway_transaction_id) IS NOT NULL
+                AND c.progression_state IN ('pending', 'reconciliation_required', 'external_reversal_required')
+                AND (c.state_code IS NULL OR c.state_code IN ('processor_charge_external_reversal_required',
+                     'approved_charge_waiting_for_application', 'processor_charge_transaction_identity_required'))
+        )
+        SELECT id FROM expired
+        "#
+    ))
     .bind(billing_scope_id.as_uuid())
     .bind(subscriber_id.as_uuid())
     .bind(plan_key.as_str())
     .bind(INITIAL_PREPARED_EXPIRED_TEXT)
     .bind(LocalAttemptPolicy::expirable_status_values())
     .bind(policy.stale_after_seconds())
-    .execute(&mut **transaction)
+    .fetch_all(&mut **transaction)
     .await?;
-    Ok(result.rows_affected())
+    crate::processor_charges::promote_reversal_charges(transaction, &failed).await?;
+    Ok(failed.len() as u64)
 }
 
 pub(super) async fn gateway_identity_matches_account(
@@ -480,47 +495,91 @@ pub(crate) async fn fail_stale_unsubmitted_payment_method_updates(
     Ok(())
 }
 
+/// The exact reservation is locked before checking its age. A competing claim
+/// can skip other attempts but cannot hide this one from final admission.
+pub(super) async fn expire_stale_recurring_context_and_reload(
+    transaction: &mut Transaction<'_, Postgres>,
+    attempt: &PaymentAttempt,
+) -> Result<PaymentAttempt, PaymentAttemptStoreError> {
+    let subscription_id = attempt
+        .request()
+        .target()
+        .subscription_id()
+        .ok_or_else(invalid_state)?;
+    fail_stale_unsubmitted_subscription_charges(transaction, subscription_id).await?;
+    reload_payment_attempt(transaction, attempt).await
+}
+
 pub(crate) async fn fail_stale_unsubmitted_subscription_charges(
     connection: &mut PgConnection,
     subscription_id: SubscriptionId,
 ) -> Result<u64, sqlx::Error> {
     let policy = LocalAttemptPolicy::for_kind(PaymentAttemptKind::SubscriptionRenewal);
-    let result = sqlx::query(
-        r#"
-        WITH stale_attempts AS (
-            SELECT id
-            FROM billing_payment_attempts
-            WHERE attempt_kind IN ('subscription_renewal', 'subscription_recovery')
-                AND subscription_id = $1
-                AND status = ANY($2::text[])
-                AND submitted_at IS NULL
-                AND created_at <= clock_timestamp()
-                    - ($3::bigint * interval '1 second')
-            FOR UPDATE SKIP LOCKED
-        )
-        UPDATE billing_payment_attempts AS attempts
-        SET status = 'failed',
-            gateway_response_text = CASE attempts.attempt_kind
-                WHEN 'subscription_renewal'
-                THEN $4
-                WHEN 'subscription_recovery'
-                THEN $5
-            END,
-            gateway_condition = COALESCE(gateway_condition, 'failed'),
-            resolved_at = COALESCE(resolved_at, clock_timestamp()),
-            updated_at = clock_timestamp()
-        FROM stale_attempts
-        WHERE attempts.id = stale_attempts.id
-        "#,
-    )
+    let candidates = sqlx::query_scalar::<_, Uuid>(concat!(
+        "SELECT id FROM billing_payment_attempts AS a
+         WHERE attempt_kind IN ('subscription_renewal', 'subscription_recovery')
+             AND subscription_id = $1 AND status = ANY($2) AND submitted_at IS NULL
+             AND created_at <= clock_timestamp() - ($3::bigint * interval '1 second')
+             AND ",
+        include_str!("stale_attempt_eligible.sql"),
+        " ORDER BY id FOR UPDATE SKIP LOCKED"
+    ))
     .bind(subscription_id.as_uuid())
     .bind(LocalAttemptPolicy::expirable_status_values())
     .bind(policy.stale_after_seconds())
+    .fetch_all(&mut *connection)
+    .await?;
+    fail_locked_stale_subscription_charges(connection, &candidates).await
+}
+
+// The charge trigger verifies these immutable account and order dimensions on insert.
+// Their composite index covers all charges for a specific order, including sparse evidence.
+pub(crate) const LOCK_STALE_CHARGES_SQL: &str =
+    "WITH charges AS MATERIALIZED (
+         SELECT c.id, c.attempt_id FROM billing_payment_attempts a JOIN billing_processor_charges c
+             ON c.gateway_account_id = a.gateway_account_id AND c.gateway_order_id = a.gateway_order_id
+                 AND c.attempt_id = a.id
+         WHERE a.id = ANY($1)
+     ), locked AS MATERIALIZED (
+         SELECT c.id FROM charges JOIN billing_processor_charges c ON c.id = charges.id
+         ORDER BY c.id FOR UPDATE OF c SKIP LOCKED
+     )
+     SELECT id FROM unnest($1::uuid[]) AS candidates(id)
+     WHERE NOT EXISTS (
+         SELECT 1 FROM charges LEFT JOIN locked USING (id)
+         WHERE charges.attempt_id = candidates.id AND locked.id IS NULL
+     )";
+
+/// The caller holds each stale attempt FOR UPDATE. Freeze existing charges as well
+/// before revalidating expiry and promoting retained approvals in the same transaction.
+pub(crate) async fn fail_locked_stale_subscription_charges(
+    connection: &mut PgConnection,
+    ids: &[Uuid],
+) -> Result<u64, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    require_statement_snapshots(connection).await?;
+    let eligible = sqlx::query_scalar::<_, Uuid>(LOCK_STALE_CHARGES_SQL)
+        .bind(ids)
+        .fetch_all(&mut *connection)
+        .await?;
+    let failed = sqlx::query_scalar::<_, Uuid>(
+        concat!("UPDATE billing_payment_attempts AS a
+         SET status = 'failed',
+             gateway_response_text = CASE attempt_kind WHEN 'subscription_renewal' THEN $2 ELSE $3 END,
+             gateway_condition = COALESCE(gateway_condition, 'failed'),
+             resolved_at = COALESCE(resolved_at, clock_timestamp()), updated_at = clock_timestamp()
+         WHERE id = ANY($1)
+             AND ", include_str!("stale_attempt_eligible.sql"), " RETURNING id"),
+    )
+    .bind(&eligible)
     .bind(STALE_UNSUBMITTED_RENEWAL_TEXT)
     .bind(STALE_UNSUBMITTED_RECOVERY_TEXT)
-    .execute(connection)
+    .fetch_all(&mut *connection)
     .await?;
-    Ok(result.rows_affected())
+    crate::processor_charges::promote_reversal_charges(connection, &failed).await?;
+    Ok(failed.len() as u64)
 }
 
 pub(super) async fn blocking_subscription_charge_attempt_exists(
@@ -540,7 +599,7 @@ pub(super) async fn blocking_subscription_charge_attempt_exists_except(
     subscription_id: SubscriptionId,
     excluded_attempt_id: PaymentAttemptId,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(concat!(
         r#"
         SELECT EXISTS (
             SELECT 1
@@ -556,10 +615,13 @@ pub(super) async fn blocking_subscription_charge_attempt_exists_except(
                         attempts.status = 'approved'
                         AND attempts.billing_period_start_at = subscriptions.next_renewal_at
                     )
+                    OR "#,
+        crate::processor_charge_persistence::unverified_failed_reversal_sql!("attempts"),
+        r#"
                 )
         )
         "#,
-    )
+    ))
     .bind(subscription_id.as_uuid())
     .bind(excluded_attempt_id.as_uuid())
     .fetch_one(&mut **transaction)
@@ -588,44 +650,6 @@ pub(crate) async fn blocking_payment_method_update_exists(
 #[cfg(test)]
 mod replay_disposition_tests {
     use super::*;
-
-    #[test]
-    fn replay_disposition_keeps_local_review_distinct_from_prepared_and_canonical() {
-        assert_eq!(
-            attempt_replay_disposition_for(PaymentAttemptStatus::Pending, None),
-            AttemptReplayDisposition::ResumePrepared,
-        );
-        assert_eq!(
-            attempt_replay_disposition_for(PaymentAttemptStatus::ReviewRequired, None),
-            AttemptReplayDisposition::RepairUnsubmittedReview,
-        );
-        assert!(
-            attempt_replay_disposition_for(PaymentAttemptStatus::Pending, None)
-                .may_reach_provider()
-        );
-        assert!(
-            !attempt_replay_disposition_for(PaymentAttemptStatus::ReviewRequired, None)
-                .may_reach_provider()
-        );
-
-        for status in PaymentAttemptStatus::ALL {
-            assert_eq!(
-                attempt_replay_disposition_for(status, Some(DateTime::UNIX_EPOCH)),
-                AttemptReplayDisposition::ReturnCanonical,
-            );
-        }
-        for status in [
-            PaymentAttemptStatus::Approved,
-            PaymentAttemptStatus::Declined,
-            PaymentAttemptStatus::Unknown,
-            PaymentAttemptStatus::Failed,
-        ] {
-            assert_eq!(
-                attempt_replay_disposition_for(status, None),
-                AttemptReplayDisposition::ReturnCanonical,
-            );
-        }
-    }
 
     #[test]
     fn local_attempt_state_policy_covers_the_complete_state_matrix() {

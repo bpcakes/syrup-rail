@@ -49,6 +49,32 @@ async fn reloaded(
 }
 
 #[tokio::test]
+async fn reconciled_failure_without_admission_retains_the_provider_result()
+-> Result<(), Box<dyn Error>> {
+    let fixture = application_fixture("avs_no_admission").build().await?;
+    sqlx::query("UPDATE billing_payment_attempts SET submitted_at = NULL WHERE id = $1")
+        .bind(fixture.command.attempt_id().as_uuid())
+        .execute(&fixture.database.pool)
+        .await?;
+    let result = apply_reconciled_subscription_enrollment_gateway_outcome(
+        &fixture.database.pool,
+        &fixture.coordinator,
+        fixture.command.billing_scope_id(),
+        fixture.command.attempt_id(),
+        &avs_rejection(Some("Z")),
+    )
+    .await?;
+    assert_eq!(
+        result.decision().outcome,
+        syrup_rail::SubscriptionPaymentOutcome::Failed {
+            submission_recorded: false
+        }
+    );
+    assert!(result.processor_evidence().transaction_id().is_some());
+    fixture.cleanup().await
+}
+
+#[tokio::test]
 async fn a_rejected_sale_stores_its_avs_result_and_reads_it_back() -> Result<(), Box<dyn Error>> {
     let fixture = enrollment_fixture("avs_rejected").build().await?;
     let gateway = Arc::new(ScriptedGateway::new(Ok(avs_rejection(Some("Z")))));
@@ -415,7 +441,16 @@ async fn parking_an_unknown_attempt_keeps_its_stored_avs_result() -> Result<(), 
         &approved_with_avs("txn_avs_unk_park", Some("Y")),
     )
     .await?;
-    assert_eq!(parked.status(), PaymentAttemptStatus::ReviewRequired);
+    assert_eq!(
+        parked.attempt().status(),
+        PaymentAttemptStatus::ReviewRequired
+    );
+    assert_eq!(parked.status(), PaymentAttemptStatus::Unknown);
+    assert!(parked.has_unattached_approved_evidence());
+    assert_eq!(
+        parked.processor_evidence().avs_response(),
+        GatewayAvsResponse::parse("Y")
+    );
     assert_eq!(
         stored_avs(&fixture.database.pool, attempt_id).await?,
         Some("Z".to_owned())

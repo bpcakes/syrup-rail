@@ -7,32 +7,36 @@ use syrup_rail::{
 };
 use thiserror::Error;
 
-use crate::attempts::LocalAttemptPolicy;
+use crate::attempts::{LocalAttemptPolicy, with_local_expiry};
 
 // SQL composition contract: the head uses $4/$10/$12 and opens
 // eligible_subscriptions; the body uses $1-$3/$5-$12 and closes it. The shared
 // local expirable-status policy is $12. Filtered queries add an unconditional
 // mode predicate at $13. Continuations then add their keyset predicate, and the
 // final placeholder is always LIMIT.
-const DUE_RENEWALS_ALL_FIRST_PAGE_SQL: &str = concat!(
+pub(crate) const DUE_RENEWALS_ALL_FIRST_PAGE_SQL: &str = with_local_expiry!(
+    "$12",
     include_str!("renewal/due_renewals_page_head.sql"),
     include_str!("renewal/due_renewals_page_body.sql"),
     "LIMIT $13\n"
 );
-const DUE_RENEWALS_ALL_CONTINUATION_SQL: &str = concat!(
+const DUE_RENEWALS_ALL_CONTINUATION_SQL: &str = with_local_expiry!(
+    "$12",
     include_str!("renewal/due_renewals_page_head.sql"),
     "        AND (subscriptions.next_payment_attempt_at, subscriptions.id)\n",
     "            > ($13::timestamptz, $14::uuid)\n",
     include_str!("renewal/due_renewals_page_body.sql"),
     "LIMIT $15\n"
 );
-const DUE_RENEWALS_MODE_FIRST_PAGE_SQL: &str = concat!(
+const DUE_RENEWALS_MODE_FIRST_PAGE_SQL: &str = with_local_expiry!(
+    "$12",
     include_str!("renewal/due_renewals_page_head.sql"),
     "        AND subscriptions.required_gateway_account_mode = $13::text\n",
     include_str!("renewal/due_renewals_page_body.sql"),
     "LIMIT $14\n"
 );
-const DUE_RENEWALS_MODE_CONTINUATION_SQL: &str = concat!(
+const DUE_RENEWALS_MODE_CONTINUATION_SQL: &str = with_local_expiry!(
+    "$12",
     include_str!("renewal/due_renewals_page_head.sql"),
     "        AND subscriptions.required_gateway_account_mode = $13::text\n",
     "        AND (subscriptions.next_payment_attempt_at, subscriptions.id)\n",
@@ -298,7 +302,8 @@ pub async fn renewal_attempt_state(
         resolution_strings(PaymentResolutionCode::RENEWAL_INFRASTRUCTURE_PACING_CODES);
     let rate_limit_pacing_codes =
         resolution_strings(PaymentResolutionCode::RENEWAL_RATE_LIMIT_PACING_CODES);
-    let row = sqlx::query(
+    let row = sqlx::query(with_local_expiry!(
+        "$7",
         r#"
         SELECT
             COUNT(*) AS attempt_sequence_count,
@@ -340,23 +345,25 @@ pub async fn renewal_attempt_state(
             ) AS last_rate_limited_at,
             COALESCE(
                 BOOL_OR(
-                    status IN ('pending', 'unknown', 'review_required', 'approved')
-                    AND NOT (
-                        status = ANY($7::text[])
-                        AND submitted_at IS NULL
-                        AND created_at <= clock_timestamp()
-                            - ($8::bigint * interval '1 second')
+                    (
+                        status IN ('pending', 'unknown', 'review_required', 'approved')
+                        AND NOT (
+                            locally_expirable
+                            AND created_at <= clock_timestamp()
+                                - ($8::bigint * interval '1 second')
+                        )
                     )
+                    OR unverified_reversal
                 ),
                 false
             ) AS has_blocking_attempt
-        FROM billing_payment_attempts
+        FROM attempts_with_local_expiry
         WHERE attempt_kind IN ('subscription_renewal', 'subscription_recovery')
             AND subscription_id = $1
             AND billing_period_start_at = $2
             AND ($3::uuid IS NULL OR id <> $3)
-        "#,
-    )
+        "#
+    ))
     .bind(subscription_id.as_uuid())
     .bind(period_start_at)
     .bind(excluded_attempt_id.map(PaymentAttemptId::into_uuid))

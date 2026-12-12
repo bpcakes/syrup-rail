@@ -544,6 +544,12 @@ impl fmt::Debug for GatewayPaymentDescriptor {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RecordedAvsResponse {
+    Code(GatewayAvsResponse),
+    Unrecognized,
+}
+
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct ProcessorEvidence {
     transaction_id: Option<GatewayTransactionId>,
@@ -553,7 +559,7 @@ pub struct ProcessorEvidence {
     response_text: Option<GatewayDiagnostic>,
     condition: Option<GatewayDiagnostic>,
     descriptor: GatewayPaymentDescriptor,
-    avs_response: Option<GatewayAvsResponse>,
+    avs_response: Option<RecordedAvsResponse>,
 }
 
 impl ProcessorEvidence {
@@ -588,7 +594,21 @@ impl ProcessorEvidence {
     /// a release that did not record AVS still matches.
     #[must_use]
     pub const fn with_avs_response(mut self, avs_response: Option<GatewayAvsResponse>) -> Self {
-        self.avs_response = avs_response;
+        self.avs_response = match avs_response {
+            Some(code) => Some(RecordedAvsResponse::Code(code)),
+            None => None,
+        };
+        self
+    }
+
+    /// Restores an attempt's AVS observation. A non-code value fences first
+    /// submission while its original text is discarded.
+    #[must_use]
+    pub fn with_recorded_avs_response(mut self, stored: Option<&str>) -> Self {
+        self.avs_response = stored.map(|text| match GatewayAvsResponse::parse(text) {
+            Some(code) => RecordedAvsResponse::Code(code),
+            None => RecordedAvsResponse::Unrecognized,
+        });
         self
     }
 
@@ -624,11 +644,36 @@ impl ProcessorEvidence {
     /// carried one.
     #[must_use]
     pub const fn avs_response(&self) -> Option<GatewayAvsResponse> {
-        self.avs_response
+        match self.avs_response {
+            Some(RecordedAvsResponse::Code(code)) => Some(code),
+            _ => None,
+        }
     }
 
     pub const fn has_gateway_reference(&self) -> bool {
         self.transaction_id.is_some() || self.payment_method_reference.is_some()
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        matches!(
+            self,
+            Self {
+                transaction_id: None,
+                payment_method_reference: None,
+                response: None,
+                response_code: None,
+                response_text: None,
+                condition: None,
+                avs_response: None,
+                descriptor: GatewayPaymentDescriptor {
+                    payment_type: None,
+                    card_brand: None,
+                    card_last_four: None,
+                    card_exp_month: None,
+                    card_exp_year: None
+                },
+            }
+        )
     }
 
     /// Returns whether the evidence conservatively identifies an approved

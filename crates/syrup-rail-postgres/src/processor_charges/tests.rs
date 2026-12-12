@@ -1,7 +1,7 @@
 use std::error::Error;
 
 use syrup_rail::{
-    BillingScopeId, CurrencyCode, GatewayAccountId, GatewayAccountMode, GatewayConfigurationId,
+    BillingScopeId, GatewayAccountId, GatewayAccountMode, GatewayConfigurationId,
     GatewayDiagnostic, GatewayPaymentDescriptor, GatewayTransactionId, PlanKey, SubscriberId,
 };
 
@@ -16,16 +16,35 @@ use crate::test_support::{GatewayAccountFixture, TestDatabase, create_gateway_ac
 /// attempt itself.
 async fn persist_approved_evidence_without_attempt_lock(
     pool: &PgPool,
-    terms: LockFreeApprovedEvidenceTerms<'_>,
+    identity: PaymentAttemptIdentity,
     evidence: &ProcessorEvidence,
-) -> Result<LockFreeApprovedEvidenceOutcome, sqlx::Error> {
+) -> Result<LockFreeApprovedEvidenceOutcome, Box<dyn Error>> {
     persist_approved_evidence_without_attempt_lock_with_policy(
         pool,
-        terms,
+        identity,
         evidence,
         LockFreeApprovalPolicy::Reconcile,
     )
     .await
+}
+
+async fn persist_approved_evidence_without_attempt_lock_with_policy(
+    pool: &PgPool,
+    identity: PaymentAttemptIdentity,
+    evidence: &ProcessorEvidence,
+    policy: LockFreeApprovalPolicy,
+) -> Result<LockFreeApprovedEvidenceOutcome, Box<dyn Error>> {
+    let mut transaction = pool.begin().await?;
+    let attempt = find_payment_attempt_by_id_on_connection(
+        &mut transaction,
+        identity.billing_scope_id(),
+        identity.attempt_id(),
+    )
+    .await?
+    .expect("fixture attempt");
+    let outcome = retain_approved_charge(&mut transaction, &attempt, evidence, policy).await?;
+    transaction.commit().await?;
+    Ok(outcome)
 }
 
 async fn insert_host_charge_attempt(
@@ -65,8 +84,12 @@ async fn insert_host_charge_attempt(
 }
 
 fn approved_evidence(transaction_id: &str) -> ProcessorEvidence {
+    approval_with_id(Some(transaction_id))
+}
+
+fn approval_with_id(transaction_id: Option<&str>) -> ProcessorEvidence {
     ProcessorEvidence::new(
-        Some(GatewayTransactionId::new(transaction_id).unwrap()),
+        transaction_id.map(|id| GatewayTransactionId::new(id).unwrap()),
         None,
         Some(GatewayDiagnostic::new("1")),
         Some(GatewayDiagnostic::new("100")),
@@ -76,18 +99,12 @@ fn approved_evidence(transaction_id: &str) -> ProcessorEvidence {
     )
 }
 
-struct SubscriptionAttemptFixture {
-    identity: PaymentAttemptIdentity,
-    plan_key: PlanKey,
-    gateway_order_id: GatewayOrderId,
-}
-
 async fn insert_subscription_attempt(
     pool: &PgPool,
     gateway: GatewayAccountFixture,
     attempt_kind: PaymentAttemptKind,
     gateway_order: &str,
-) -> Result<SubscriptionAttemptFixture, Box<dyn Error>> {
+) -> Result<PaymentAttemptIdentity, Box<dyn Error>> {
     assert!(matches!(
         attempt_kind,
         PaymentAttemptKind::SubscriptionRecovery
@@ -120,7 +137,7 @@ async fn insert_subscription_attempt(
                     gateway_payment_method_reference, status
                 )
                 SELECT payment_method_id, billing_scope_id, subscriber_id,
-                    gateway_account_id, 'method-' || payment_method_id::text, 'active'
+                    gateway_account_id, 'method-' || gateway_order_id, 'active'
                 FROM input
                 RETURNING id
             ), subscription AS (
@@ -137,7 +154,7 @@ async fn insert_subscription_attempt(
                     gateway_account_id, payment_method_id, 100, 'USD', period_start_at,
                     period_start_at + interval '30 days',
                     period_start_at + interval '30 days',
-                    'initial-' || subscription_id::text, 'recurring',
+                    'initial-' || gateway_order_id, 'recurring',
                     'calendar_months', 1, ARRAY[]::bigint[],
                     'remain_past_due', 'suspend_immediately',
                     period_start_at + interval '30 days'
@@ -167,10 +184,10 @@ async fn insert_subscription_attempt(
                 CASE WHEN attempt_kind = 'subscription_payment_method_update'
                     THEN payment_method_id END,
                 CASE WHEN attempt_kind = 'subscription_payment_method_update'
-                    THEN 'initial-' || subscription_id::text END,
+                    THEN 'initial-' || gateway_order_id END,
                 CASE WHEN attempt_kind = 'subscription_recovery' THEN payment_method_id END,
                 CASE WHEN attempt_kind = 'subscription_recovery'
-                    THEN 'initial-' || subscription_id::text END,
+                    THEN 'initial-' || gateway_order_id END,
                 CASE WHEN attempt_kind = 'subscription_recovery' THEN 'active' END
             FROM input CROSS JOIN subscription
             "#,
@@ -188,37 +205,235 @@ async fn insert_subscription_attempt(
     .execute(pool)
     .await?;
 
-    Ok(SubscriptionAttemptFixture {
-        identity: PaymentAttemptIdentity::new(
-            attempt_id,
-            BillingScopeId::new(gateway.billing_scope_id),
-            subscriber_id,
-            GatewayAccountId::new(gateway.gateway_account_id),
-            GatewayConfigurationId::new(gateway.gateway_configuration_id),
-            GatewayAccountMode::Live,
-        ),
-        plan_key,
-        gateway_order_id,
-    })
+    Ok(PaymentAttemptIdentity::new(
+        attempt_id,
+        BillingScopeId::new(gateway.billing_scope_id),
+        subscriber_id,
+        GatewayAccountId::new(gateway.gateway_account_id),
+        GatewayConfigurationId::new(gateway.gateway_configuration_id),
+        GatewayAccountMode::Live,
+    ))
 }
 
-fn lock_free_terms(
-    fixture: &SubscriptionAttemptFixture,
-    attempt_kind: PaymentAttemptKind,
-) -> LockFreeApprovedEvidenceTerms<'_> {
-    let amount_cents = if attempt_kind == PaymentAttemptKind::SubscriptionPaymentMethodUpdate {
-        0
-    } else {
-        100
-    };
-    LockFreeApprovedEvidenceTerms::subscription(
-        fixture.identity,
-        attempt_kind,
-        &fixture.plan_key,
-        &fixture.gateway_order_id,
-        amount_cents,
-        CurrencyCode::new("USD").expect("test currency"),
-    )
+#[tokio::test]
+async fn concurrent_approvals_identify_the_same_sale_or_record_a_distinct_charge()
+-> Result<(), Box<dyn Error>> {
+    let database = TestDatabase::start("rail_late_sales").await?;
+    let result = async {
+        let pool = &database.pool;
+        let account = create_gateway_account(pool, "test_gateway").await?;
+        for (initial_id, second_id, expected_role) in [
+            (Some("late-a"), "late-b", ProcessorChargeRole::Additional),
+            (None, "identified-sale", ProcessorChargeRole::Primary),
+        ] {
+            let identity = insert_subscription_attempt(
+                pool, account, PaymentAttemptKind::SubscriptionRecovery, second_id,
+            ).await?;
+            sqlx::query("UPDATE billing_payment_attempts SET status = 'declined', resolved_at = clock_timestamp() WHERE id = $1")
+                .bind(identity.attempt_id().as_uuid())
+                .execute(pool).await?;
+            let mut holder = pool.begin().await?;
+            sqlx::query("SELECT id FROM billing_payment_attempts WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(identity.attempt_id().as_uuid())
+                .execute(&mut *holder).await?;
+            let attempt = find_payment_attempt_by_id_on_connection(
+                &mut holder, identity.billing_scope_id(), identity.attempt_id(),
+            ).await?.unwrap();
+            let progression = ProcessorChargeProgression::ExternalReversalRequired;
+            let mut first = pool.begin().await?;
+            let first_id = observe_processor_charge(
+                &mut first, &attempt, &approval_with_id(initial_id), progression,
+            ).await?.owned_id()?;
+            let mut second = pool.begin().await?;
+            let pid = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *second).await?;
+            let next_sale = approved_evidence(second_id);
+            let (second_sale, released) = tokio::join!(
+                observe_processor_charge(&mut second, &attempt, &next_sale, progression),
+                crate::test_support::commit_after_lock_wait(first, pid),
+            );
+            released?;
+            let ObservedCharge::Owned(charge) = second_sale? else {
+                return Err("both observations belong to the recovery".into());
+            };
+            assert_eq!(charge.role, expected_role);
+            let ids: Vec<String> = sqlx::query_scalar(
+                "SELECT gateway_transaction_id FROM billing_processor_charges
+                 WHERE attempt_id = $1 AND progression_state = 'external_reversal_required'
+                 ORDER BY gateway_transaction_id",
+            )
+            .bind(identity.attempt_id().as_uuid())
+            .fetch_all(&mut *second).await?;
+            let expected: Vec<_> = initial_id.into_iter().chain([second_id]).collect();
+            assert_eq!(ids, expected);
+            second.commit().await?;
+            if initial_id.is_none() {
+                let fresh = persist_approved_evidence_without_attempt_lock(pool, identity, &ProcessorEvidence::default()).await?;
+                assert!(matches!(fresh, LockFreeApprovedEvidenceOutcome::Persisted(id) if id != first_id));
+                let snapshot = storage::attempt_with_observed_charge(&mut holder, identity, first_id).await?;
+                let original = syrup_rail::GatewayPaymentOutcome::new(syrup_rail::GatewayPaymentStatus::Approved, approval_with_id(None));
+                assert!(matches!(snapshot.observation(&original.approved_evidence().unwrap()), Some(syrup_rail::ApprovalObservation::AwaitingReversal(_))));
+            }
+            holder.rollback().await?;
+        }
+        Ok::<_, Box<dyn Error>>(())
+    }.await;
+    let cleanup = database.cleanup().await;
+    result?;
+    cleanup
+}
+
+#[tokio::test]
+async fn pending_approval_is_reclassified_after_a_concurrent_decline() -> Result<(), Box<dyn Error>>
+{
+    let database = TestDatabase::start("rail_race").await?;
+    let result = async {
+        let pool = &database.pool;
+        let account = create_gateway_account(pool, "test_gateway").await?;
+        for classify_before_decline in [false, true] {
+            let order = if classify_before_decline { "classified-first" } else { "declined-first" };
+            let identity = insert_subscription_attempt(
+                pool, account, PaymentAttemptKind::SubscriptionRecovery, order,
+            ).await?;
+            let sale = approved_evidence(order);
+            let classify = || crate::classify_pending_processor_charges(pool, identity.gateway_account_id(), 1);
+            let retain = || persist_approved_evidence_without_attempt_lock(pool, identity, &sale);
+            sqlx::query("UPDATE billing_payment_attempts SET status = 'review_required' WHERE id = $1")
+                .bind(identity.attempt_id().as_uuid()).execute(pool).await?;
+            let mut decline = pool.begin().await?;
+            if classify_before_decline {
+                retain().await?;
+                assert_eq!(classify().await?.transitioned(), 1);
+            }
+            let attempt = crate::attempts::lock_payment_attempt_for_outcome(
+                &mut decline, identity.billing_scope_id(), identity.attempt_id(),
+            ).await?.expect("reserved recovery");
+            crate::attempts::persist_attempt_transition(
+                &mut decline, &attempt, &ProcessorEvidence::default(),
+                crate::attempts::AttemptTransition::Resolved {
+                    status: crate::attempts::AttemptResolutionStatus::Declined, resolution_code: None,
+                },
+            ).await?;
+            if !classify_before_decline {
+                store_compensating_processor_charge(pool, identity.attempt_id(), attempt.request().gateway_order_id(), &sale).await?;
+            }
+            decline.commit().await?;
+            // Sales committed before the decline were promoted in its transaction.
+            // A concurrent insert still has a pending item in the indexed queue.
+            assert_eq!(classify().await?.transitioned(), u64::from(!classify_before_decline));
+            assert_eq!(classify().await?.transitioned(), 0);
+
+            // Older promotion code retained a reconciliation reason on the reversal queue.
+            sqlx::query("UPDATE billing_processor_charges SET state_code = 'approved_charge_waiting_for_application' WHERE attempt_id = $1")
+                .bind(identity.attempt_id().as_uuid()).execute(pool).await?;
+            retain().await?;
+            let (progression, reason): (String, String) = sqlx::query_as(
+                "SELECT progression_state, state_code FROM billing_processor_charges WHERE attempt_id = $1",
+            ).bind(identity.attempt_id().as_uuid()).fetch_one(pool).await?;
+            assert_eq!(progression, "external_reversal_required");
+            assert_eq!(reason, ProcessorChargeStateCode::ExternalReversalRequired.as_str());
+        }
+        let conflict = insert_subscription_attempt(pool, account, PaymentAttemptKind::SubscriptionRecovery, "charge-identity-conflict").await?;
+        let sale = approved_evidence("different-sale");
+        // The independent writer sees a pending attempt before its unknown outcome records another transaction.
+        persist_approved_evidence_without_attempt_lock(pool, conflict, &sale).await?;
+        assert_eq!(crate::classify_pending_processor_charges(pool, conflict.gateway_account_id(), 10).await?.transitioned(), 1);
+        let mut writer = pool.begin().await?;
+        let attempt = crate::attempts::lock_payment_attempt_for_outcome(&mut writer, conflict.billing_scope_id(), conflict.attempt_id()).await?.unwrap();
+        crate::attempts::persist_attempt_transition(&mut writer, &attempt,
+            &approved_evidence("original-sale"), crate::attempts::AttemptTransition::Resolved {
+                status: crate::attempts::AttemptResolutionStatus::Unknown, resolution_code: None
+            }).await?;
+        let current = crate::attempts::reload_payment_attempt(&mut writer, &attempt).await?;
+        assert!(current.reversal_review().is_some());
+        let observed = observe_charge_for_review(&mut writer, &current, &sale, ProcessorChargeProgression::ReconciliationRequired).await?;
+        assert_eq!(charge_by_id(&mut writer, observed.owned_id()?).await?.progression(), ProcessorChargeProgression::ExternalReversalRequired);
+        writer.commit().await?;
+        // Prior writers could leave terminal sales and conflicting sales outside the classifier queue.
+        sqlx::query("UPDATE billing_processor_charges SET progression_state = 'reconciliation_required',
+            reconciliation_required_at = clock_timestamp(), external_reversal_required_at = NULL")
+            .execute(pool).await?;
+        for _ in 0..2 {
+            sqlx::raw_sql(include_str!("../../schema/v7/repair_terminal_charge_queue.sql"))
+                .execute(pool).await?;
+        }
+        let repaired = crate::classify_pending_processor_charges(pool, syrup_rail::GatewayAccountId::new(account.gateway_account_id), 10).await?;
+        assert_eq!(repaired.transitioned(), 3);
+        Ok::<_, Box<dyn Error>>(())
+    }.await;
+    let cleanup = database.cleanup().await;
+    result?;
+    cleanup
+}
+
+#[tokio::test]
+async fn concurrent_identification_returns_the_committed_owner() -> Result<(), Box<dyn Error>> {
+    let database = TestDatabase::start("sale_claim").await?;
+    let result = async {
+        let pool = &database.pool;
+        let account = create_gateway_account(pool, "test_gateway").await?;
+        let owner = insert_subscription_attempt(pool, account, PaymentAttemptKind::SubscriptionRecovery, "owner").await?;
+        let contender = insert_subscription_attempt(pool, account, PaymentAttemptKind::SubscriptionRecovery, "contender").await?;
+        for identity in [owner, contender] {
+            persist_approved_evidence_without_attempt_lock(pool, identity, &approval_with_id(None)).await?;
+        }
+        let sale = approved_evidence("one-transaction");
+        let mut winning = pool.begin().await?;
+        let attempt = find_payment_attempt_by_id_on_connection(&mut winning, owner.billing_scope_id(), owner.attempt_id()).await?.unwrap();
+        retain_approved_charge(&mut winning, &attempt, &sale, LockFreeApprovalPolicy::Reconcile).await?;
+        let mut losing = pool.begin().await?;
+        let attempt = find_payment_attempt_by_id_on_connection(&mut losing, contender.billing_scope_id(), contender.attempt_id()).await?.unwrap();
+        let pid = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *losing).await?;
+        let (observation, released) = tokio::join!(
+            retain_approved_charge(&mut losing, &attempt, &sale, LockFreeApprovalPolicy::Reconcile),
+            crate::test_support::commit_after_lock_wait(winning, pid)
+        );
+        released?;
+        assert_eq!(observation?, LockFreeApprovedEvidenceOutcome::OwnedByOtherAttempt);
+        let still_sparse: bool = sqlx::query_scalar("SELECT gateway_transaction_id IS NULL FROM billing_processor_charges WHERE attempt_id = $1")
+            .bind(contender.attempt_id().as_uuid()).fetch_one(&mut *losing).await?;
+        assert!(still_sparse);
+        losing.commit().await?;
+        Ok::<_, Box<dyn Error>>(())
+    }.await;
+    database.cleanup().await?;
+    result
+}
+
+#[tokio::test]
+async fn distinct_approval_can_be_retained_while_an_unidentified_charge_is_locked()
+-> Result<(), Box<dyn Error>> {
+    let database = TestDatabase::start("rail_distinct").await?;
+    let result = async {
+        let pool = &database.pool;
+        let account = create_gateway_account(pool, "test_gateway").await?;
+        let identity = insert_subscription_attempt(
+            pool, account, PaymentAttemptKind::SubscriptionRecovery, "distinct-order",
+        ).await?;
+        persist_approved_evidence_without_attempt_lock(pool, identity, &ProcessorEvidence::default()).await?;
+        let mut holder = pool.begin().await?;
+        sqlx::query("SELECT id FROM billing_processor_charges WHERE attempt_id = $1 FOR UPDATE")
+            .bind(identity.attempt_id().as_uuid()).execute(&mut *holder).await?;
+        let mut writer = pool.begin().await?;
+        set_enrollment_timeouts(&mut writer).await?;
+        let attempt = find_payment_attempt_by_id_on_connection(
+            &mut writer, identity.billing_scope_id(), identity.attempt_id(),
+        ).await?.expect("reserved recovery");
+        assert!(matches!(
+            retain_approved_charge(&mut writer, &attempt, &approved_evidence("distinct-sale"),
+                LockFreeApprovalPolicy::Reconcile).await?,
+            LockFreeApprovedEvidenceOutcome::Persisted(_),
+        ));
+        let role: String = sqlx::query_scalar(
+            "SELECT charge_role FROM billing_processor_charges WHERE gateway_transaction_id = 'distinct-sale'",
+        ).fetch_one(&mut *writer).await?;
+        assert_eq!(role, "additional");
+        writer.commit().await?;
+        holder.rollback().await?;
+        Ok::<_, Box<dyn Error>>(())
+    }.await;
+    let cleanup = database.cleanup().await;
+    result?;
+    cleanup
 }
 
 #[tokio::test]
@@ -250,15 +465,25 @@ async fn lock_free_expired_primary_evidence_starts_in_typed_external_reversal()
                 order,
             )
             .await?;
+            let mut held = database.pool.begin().await?;
+            sqlx::query("SELECT id FROM billing_payment_attempts WHERE id = $1 FOR NO KEY UPDATE")
+                .bind(recovery.attempt_id().as_uuid()).execute(&mut *held).await?;
+            persist_approved_evidence_without_attempt_lock(
+                &database.pool, recovery,
+                &approval_with_id(None),
+            ).await?;
+            let mut replay = database.pool.begin().await?;
+            let charge_id: Uuid = sqlx::query_scalar("SELECT id FROM billing_processor_charges WHERE attempt_id = $1")
+                .bind(recovery.attempt_id().as_uuid()).fetch_one(&mut *replay).await?;
+            transition_charge(&mut replay, charge_id, ProcessorChargeProgression::ReconciliationRequired, None).await?;
+            assert_eq!(charge_by_id(&mut replay, charge_id).await?.state_code(), Some(ProcessorChargeStateCode::TransactionIdentityRequired));
+            replay.rollback().await?;
             let evidence = approved_evidence(&format!("txn_{order}"));
-            for outcome in [
-                LockFreeApprovedEvidenceOutcome::Persisted,
-                LockFreeApprovedEvidenceOutcome::ExactReplay,
-            ] {
-                assert_eq!(
-                    persist_approved_evidence_without_attempt_lock_with_policy(
+            let mut first_id = None;
+            for _ in 0..2 {
+                let observed = persist_approved_evidence_without_attempt_lock_with_policy(
                         &database.pool,
-                        lock_free_terms(&recovery, PaymentAttemptKind::SubscriptionRecovery),
+                        recovery,
                         &evidence,
                         if expired {
                             LockFreeApprovalPolicy::ReverseExpiredPeriod
@@ -266,10 +491,19 @@ async fn lock_free_expired_primary_evidence_starts_in_typed_external_reversal()
                             LockFreeApprovalPolicy::Reconcile
                         },
                     )
-                    .await?,
-                    outcome
-                );
+                    .await?;
+                match (first_id, observed) {
+                    (None, LockFreeApprovedEvidenceOutcome::Persisted(id)) => first_id = Some(id),
+                    (Some(expected), LockFreeApprovedEvidenceOutcome::ExactReplay(id)) => assert_eq!(expected, id),
+                    other => panic!("unexpected observation: {other:?}"),
+                }
             }
+            held.rollback().await?;
+            let counts: (i64, i64) = sqlx::query_as(
+                "SELECT count(*), count(*) FILTER (WHERE charge_role = 'primary' AND gateway_transaction_id IS NOT NULL)
+                 FROM billing_processor_charges WHERE attempt_id = $1"
+            ).bind(recovery.attempt_id().as_uuid()).fetch_one(&database.pool).await?;
+            assert_eq!(counts, (1, 1));
             let charge: (String, Option<String>, bool) = sqlx::query_as(
                 r#"
                 SELECT progression_state, state_code,
@@ -277,13 +511,13 @@ async fn lock_free_expired_primary_evidence_starts_in_typed_external_reversal()
                 FROM billing_processor_charges WHERE attempt_id = $1
                 "#,
             )
-            .bind(recovery.identity.attempt_id().as_uuid())
+            .bind(recovery.attempt_id().as_uuid())
             .fetch_one(&database.pool)
             .await?;
             assert_eq!(charge, expected);
             let status: String =
                 sqlx::query_scalar("SELECT status FROM billing_payment_attempts WHERE id = $1")
-                    .bind(recovery.identity.attempt_id().as_uuid())
+                    .bind(recovery.attempt_id().as_uuid())
                     .fetch_one(&database.pool)
                     .await?;
             assert_eq!(
@@ -313,24 +547,10 @@ async fn lock_free_subscription_evidence_preserves_replay_and_ownership()
             )
             .await?;
             let evidence = approved_evidence("txn_recovery_fallback");
-            assert_eq!(
-                persist_approved_evidence_without_attempt_lock(
-                    &database.pool,
-                    lock_free_terms(&recovery, PaymentAttemptKind::SubscriptionRecovery),
-                    &evidence,
-                )
-                .await?,
-                LockFreeApprovedEvidenceOutcome::Persisted
-            );
-            assert_eq!(
-                persist_approved_evidence_without_attempt_lock(
-                    &database.pool,
-                    lock_free_terms(&recovery, PaymentAttemptKind::SubscriptionRecovery),
-                    &evidence,
-                )
-                .await?,
-                LockFreeApprovedEvidenceOutcome::ExactReplay
-            );
+            let LockFreeApprovedEvidenceOutcome::Persisted(id) = persist_approved_evidence_without_attempt_lock(
+                &database.pool, recovery, &evidence,
+            ).await? else { panic!("expected newly retained charge"); };
+            assert_eq!(persist_approved_evidence_without_attempt_lock(&database.pool, recovery, &evidence).await?, LockFreeApprovedEvidenceOutcome::ExactReplay(id));
             let owner = insert_subscription_attempt(
                 &database.pool,
                 gateway,
@@ -346,34 +566,26 @@ async fn lock_free_subscription_evidence_preserves_replay_and_ownership()
             )
             .await?;
             let evidence = approved_evidence("txn_replacement_owner");
+            let LockFreeApprovedEvidenceOutcome::Persisted(owner_charge) = persist_approved_evidence_without_attempt_lock(
+                &database.pool, owner, &evidence,
+            ).await? else { panic!("expected owned validation"); };
             assert_eq!(
                 persist_approved_evidence_without_attempt_lock(
                     &database.pool,
-                    lock_free_terms(
-                        &owner,
-                        PaymentAttemptKind::SubscriptionPaymentMethodUpdate,
-                    ),
-                    &evidence,
-                )
-                .await?,
-                LockFreeApprovedEvidenceOutcome::Persisted
-            );
-            assert_eq!(
-                persist_approved_evidence_without_attempt_lock(
-                    &database.pool,
-                    lock_free_terms(
-                        &contender,
-                        PaymentAttemptKind::SubscriptionPaymentMethodUpdate,
-                    ),
+                    contender,
                     &evidence,
                 )
                 .await?,
                 LockFreeApprovedEvidenceOutcome::OwnedByOtherAttempt
             );
+            let mut tx = database.pool.begin().await?;
+            let foreign = storage::attempt_with_observed_charge(&mut tx, contender, owner_charge).await;
+            assert!(matches!(foreign, Err(ProcessorChargeStoreError::InvalidState(FOREIGN_APPROVAL))));
+            tx.rollback().await?;
             let dimensions: (String, Option<Uuid>, i32, String, String) = sqlx::query_as(
                 "SELECT attempt_kind, host_charge_target_id, amount_cents, currency, progression_state FROM billing_processor_charges WHERE attempt_id = $1",
             )
-            .bind(owner.identity.attempt_id().as_uuid())
+            .bind(owner.attempt_id().as_uuid())
             .fetch_one(&database.pool)
             .await?;
             assert_eq!(
@@ -389,7 +601,7 @@ async fn lock_free_subscription_evidence_preserves_replay_and_ownership()
             let contender_charges: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM billing_processor_charges WHERE attempt_id = $1",
             )
-            .bind(contender.identity.attempt_id().as_uuid())
+            .bind(contender.attempt_id().as_uuid())
             .fetch_one(&database.pool)
             .await?;
             assert_eq!(contender_charges, 0);
@@ -471,13 +683,19 @@ async fn transaction_observation_preserves_exact_replay_and_rejects_drift()
             attempt_id,
             &order,
             &evidence,
-            ProcessorChargeProgression::ReconciliationRequired,
+            ProcessorChargeProgression::Pending,
         )
         .await?;
         assert!(matches!(
             observed,
             ProcessorChargeObservationOutcome::Observed(_)
         ));
+        let promoted = observe_processor_charge_in_transaction(&mut transaction, attempt_id, &order, &evidence,
+            ProcessorChargeProgression::ReconciliationRequired).await?;
+        assert!(matches!(promoted, ProcessorChargeObservationOutcome::ExactReplay(charge)
+            if charge.state_code() == Some(ProcessorChargeStateCode::ApprovedChargeWaitingForApplication)));
+        sqlx::query("UPDATE billing_payment_attempts SET status = 'declined', resolved_at = now() WHERE id = $1")
+            .bind(attempt_id.as_uuid()).execute(&mut *transaction).await?;
         let replay = observe_processor_charge_in_transaction(
             &mut transaction,
             attempt_id,
@@ -488,7 +706,7 @@ async fn transaction_observation_preserves_exact_replay_and_rejects_drift()
         .await?;
         assert!(matches!(
             replay,
-            ProcessorChargeObservationOutcome::ExactReplay(_)
+            ProcessorChargeObservationOutcome::ExactReplay(charge) if charge.progression() == ProcessorChargeProgression::ExternalReversalRequired
         ));
         let mut changed = approved_evidence("txn_transactional");
         changed = ProcessorEvidence::new(
@@ -521,4 +739,51 @@ async fn transaction_observation_preserves_exact_replay_and_rejects_drift()
     let cleanup = database.cleanup().await;
     result?;
     cleanup
+}
+
+#[tokio::test]
+async fn attempt_without_charge_uses_bounded_presence_probes() -> Result<(), Box<dyn Error>> {
+    let database = TestDatabase::start("charge_plan").await?;
+    let result = async {
+        let pool = &database.pool;
+        sqlx::raw_sql(include_str!("../payment_method_metadata/query_plan_fixture.sql")).execute(pool).await?;
+        sqlx::query("INSERT INTO billing_processor_charges
+            (id, attempt_id, billing_scope_id, gateway_account_id, gateway_order_id,
+             gateway_transaction_id, charge_role, progression_state, observed_at)
+            SELECT id, id, billing_scope_id, gateway_account_id, gateway_order_id,
+                CASE WHEN get_byte(uuid_send(id), 0) < 128 THEN gateway_transaction_id END,
+                'primary', 'pending', now()
+            FROM billing_payment_attempts WHERE gateway_order_id <> 'order_1'")
+            .execute(pool).await?;
+        sqlx::query("UPDATE billing_processor_charges SET progression_state = 'external_reversal_required',
+            external_reversal_required_at = now(), state_code = 'subscription_approved_period_expired'
+            WHERE gateway_transaction_id IS NOT NULL").execute(pool).await?;
+        sqlx::query("ANALYZE billing_processor_charges").execute(pool).await?;
+        let query = format!("EXPLAIN (ANALYZE, FORMAT JSON) {} WHERE gateway_order_id = 'order_1' AND gateway_account_id = md5('account')::uuid",
+            crate::attempts::PAYMENT_ATTEMPT_SELECT);
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(query)).fetch_one(pool).await?;
+        let root = crate::test_support::explain_plan_root(&plan)?;
+        for index in ["billing_processor_charges_attempt_transaction_idx", "billing_processor_charges_attempt_transactionless_idx"] {
+            let node = crate::test_support::find_plan_index_node(root, index).expect("indexed charge probe");
+            assert_eq!(node["Actual Rows"].as_f64(), Some(0.0));
+            assert!(node["Index Cond"].as_str().is_some_and(|condition| condition.contains("attempt_id")));
+        }
+        let dispatch = format!("EXPLAIN (GENERIC_PLAN TRUE, FORMAT JSON) {}", crate::renewal::DUE_RENEWALS_ALL_FIRST_PAGE_SQL);
+        let plan: serde_json::Value = sqlx::raw_sql(sqlx::AssertSqlSafe(dispatch.as_str())).fetch_one(pool).await?.try_get(0)?;
+        let root = crate::test_support::explain_plan_root(&plan)?;
+        let expiry = crate::test_support::find_plan_index_node(root, "billing_processor_charges_attempt_transaction_idx")
+            .unwrap_or_else(|| panic!("expected an attempt-indexed expiry probe: {plan}"));
+        assert!(expiry["Index Cond"].as_str().is_some_and(|condition| condition.contains("attempt_id")));
+        let id: Uuid = sqlx::query_scalar("SELECT id FROM billing_payment_attempts WHERE gateway_order_id = 'order_1'")
+            .fetch_one(pool).await?;
+        let lock = format!("EXPLAIN (ANALYZE, FORMAT JSON) {}", crate::attempts::LOCK_STALE_CHARGES_SQL);
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(lock)).bind(&[id][..]).fetch_one(pool).await?;
+        let root = crate::test_support::explain_plan_root(&plan)?;
+        let probe = crate::test_support::find_plan_index_node(root, "billing_processor_charges_account_order_idx")
+            .unwrap_or_else(|| panic!("expected an order-indexed charge lock: {plan}"));
+        assert_eq!(probe["Actual Rows"].as_f64(), Some(0.0));
+        Ok::<_, Box<dyn Error>>(())
+    }.await;
+    database.cleanup().await?;
+    result
 }

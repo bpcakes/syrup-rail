@@ -395,3 +395,135 @@ async fn manual_failure_preserves_the_attempts_avs_result() -> Result<(), Box<dy
     result?;
     cleanup
 }
+
+#[tokio::test]
+async fn manual_failure_settles_a_verified_primary_reversal_without_consuming_dunning()
+-> Result<(), Box<dyn Error>> {
+    struct NoopReversalHost;
+
+    #[async_trait]
+    impl ExternalReversalHostStore for NoopReversalHost {
+        async fn lock_target(
+            &self,
+            _connection: &mut PgConnection,
+            _target: ExternalReversalHostChargeRelease,
+        ) -> Result<(), ExternalReversalHostStoreError> {
+            Ok(())
+        }
+
+        async fn release(
+            &self,
+            _connection: &mut PgConnection,
+            _release: ExternalReversalHostChargeRelease,
+        ) -> Result<ExternalReversalHostTransitionOutcome, ExternalReversalHostStoreError> {
+            Ok(ExternalReversalHostTransitionOutcome::Unchanged)
+        }
+    }
+
+    let database = TestDatabase::start("rail_man_rev").await?;
+    let result = async {
+        let account = create_gateway_account(&database.pool, "nmi").await?;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let coordinator = TestCoordinator {
+            pool: database.pool.clone(),
+            events: Arc::clone(&events),
+            fail_event: false,
+        };
+        let (subscription_id, attempt_id) =
+            insert_review_renewal(&database, &account, Uuid::now_v7(), "rev-manual").await?;
+        let subscription_before: (String, Option<DateTime<Utc>>) = sqlx::query_as(
+            "SELECT status, next_payment_attempt_at FROM billing_subscriptions WHERE id = $1",
+        )
+        .bind(subscription_id)
+        .fetch_one(&database.pool)
+        .await?;
+
+        let charge_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO billing_processor_charges (
+                id, attempt_id, billing_scope_id, gateway_account_id, gateway_order_id,
+                gateway_transaction_id, charge_role, progression_state,
+                external_reversal_required_at, observed_at, attempt_kind, plan_key,
+                amount_cents, currency
+            )
+            SELECT $2, id, billing_scope_id, gateway_account_id, gateway_order_id,
+                'txn-refunded-renewal', 'primary', 'external_reversal_required',
+                clock_timestamp(), clock_timestamp(), attempt_kind, plan_key,
+                amount_cents, currency
+            FROM billing_payment_attempts WHERE id = $1",
+        )
+        .bind(attempt_id)
+        .bind(charge_id)
+        .execute(&database.pool)
+        .await?;
+        let ExternalReversalAttestationOutcome::Attested { attestation, .. } =
+            attest_external_reversal(
+                &database.pool,
+                &NoopReversalHost,
+                ProcessorChargeId::new(charge_id),
+                ActorId::new(Uuid::now_v7()),
+                ExternalReversalKind::Refund,
+                &GatewayTransactionId::new("txn-refunded-renewal")?,
+                &ExternalReversalReason::new("verified renewal refund")?,
+            )
+            .await?
+        else {
+            return Err("expected primary renewal attestation".into());
+        };
+        // Simulate a legacy submitted renewal left in review_required with no attempt-level reference.
+        sqlx::query(
+            "UPDATE billing_payment_attempts
+             SET status = 'review_required', resolution_code = NULL, resolved_at = NULL
+             WHERE id = $1",
+        )
+        .bind(attempt_id)
+        .execute(&database.pool)
+        .await?;
+
+        let ManualAttemptFailureOutcome::Failed(settled) = fail_review_required_attempt(
+            &database.pool,
+            &coordinator,
+            &ExactManualFailureHost,
+            PaymentAttemptId::new(attempt_id),
+        )
+        .await?
+        else {
+            return Err("expected verified reversal settlement".into());
+        };
+        assert_eq!(
+            settled.state().resolution_code(),
+            Some(PaymentResolutionCode::ProcessorChargeExternallyRefunded)
+        );
+        assert_eq!(
+            settled.state().timestamps().resolved_at(),
+            Some(attestation.attested_at())
+        );
+        assert_eq!(
+            settled.phase(),
+            syrup_rail::PaymentAttemptPhase::ExternallyReversed {
+                code: PaymentResolutionCode::ProcessorChargeExternallyRefunded,
+            }
+        );
+        assert_ne!(
+            settled
+                .state()
+                .processor_evidence()
+                .response_text()
+                .map(GatewayDiagnostic::expose),
+            Some(syrup_rail::MANUAL_ATTEMPT_FAILURE_NOTE)
+        );
+        let subscription_after: (String, Option<DateTime<Utc>>) = sqlx::query_as(
+            "SELECT status, next_payment_attempt_at FROM billing_subscriptions WHERE id = $1",
+        )
+        .bind(subscription_id)
+        .fetch_one(&database.pool)
+        .await?;
+        assert_eq!(subscription_after, subscription_before);
+        assert!(events.lock().await.is_empty());
+        Ok::<_, Box<dyn Error>>(())
+    }
+    .await;
+    let cleanup = database.cleanup().await;
+    result?;
+    cleanup
+}
