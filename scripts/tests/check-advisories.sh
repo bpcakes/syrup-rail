@@ -16,6 +16,10 @@ if [[ "$(grep -Fc 'cargo audit "$@"' "$subject")" -ne 1 ]]; then
   printf 'advisory wrapper must invoke cargo audit exactly once\n' >&2
   exit 1
 fi
+if grep -Fq 'RUSTSEC-2026-0459' "$subject"; then
+  printf 'advisory wrapper must not retain the retired libsqlite3-sys exception\n' >&2
+  exit 1
+fi
 
 mkdir -p "$test_root/bin"
 
@@ -62,16 +66,12 @@ chmod +x "$test_root/bin/git" "$test_root/bin/cargo"
 prepare_case() {
   local name="$1"
   local rsa_locked="$2"
-  local sqlite_locked="${3:-false}"
   local case_root="$test_root/$name"
 
   mkdir -p "$case_root"
   printf '[[package]]\nname = "other"\nversion = "1.0.0"\n' >"$case_root/Cargo.lock"
   if [[ "$rsa_locked" == true ]]; then
     printf '[[package]]\nname = "rsa"\nversion = "0.9.10"\n' >>"$case_root/Cargo.lock"
-  fi
-  if [[ "$sqlite_locked" == true ]]; then
-    printf '[[package]]\nname = "libsqlite3-sys"\nversion = "0.30.1"\n' >>"$case_root/Cargo.lock"
   fi
   printf '%s\n' "$case_root"
 }
@@ -81,16 +81,14 @@ run_success_case() {
   local rsa_locked="$2"
   local expected_args="$3"
   local expect_tree="$4"
-  local sqlite_locked="${5:-false}"
   local case_root
-  case_root="$(prepare_case "$name" "$rsa_locked" "$sqlite_locked")"
+  case_root="$(prepare_case "$name" "$rsa_locked")"
   local actual="$case_root/audit-args"
   local tree_called="$case_root/tree-called"
 
   ADVISORY_TEST_REPO_ROOT="$case_root" \
     ADVISORY_TEST_TREE_OUTPUT="other v1.0.0
-rsa-helper v1.0.0
-libsqlite3-sys-helper v1.0.0" \
+rsa-helper v1.0.0" \
     ADVISORY_TEST_TREE_CALLED="$tree_called" \
     ADVISORY_TEST_AUDIT_ARGS="$actual" \
     PATH="$test_root/bin:$PATH" \
@@ -112,15 +110,10 @@ libsqlite3-sys-helper v1.0.0" \
   fi
 }
 
-run_reachable_package_case() {
-  local package="$1"
-  local advisory="$2"
-  local version="$3"
-  local rsa_locked=false
-  local sqlite_locked=false
-  if [[ "$package" == rsa ]]; then rsa_locked=true; else sqlite_locked=true; fi
+run_reachable_rsa_case() {
+  local version="$1"
   local case_root
-  case_root="$(prepare_case "reachable-$package-$version" "$rsa_locked" "$sqlite_locked")"
+  case_root="$(prepare_case "reachable-rsa-$version" true)"
   local actual="$case_root/audit-args"
   local tree_called="$case_root/tree-called"
   local stderr="$case_root/stderr"
@@ -128,7 +121,7 @@ run_reachable_package_case() {
   set +e
   ADVISORY_TEST_REPO_ROOT="$case_root" \
     ADVISORY_TEST_TREE_OUTPUT="other v1.0.0
-$package v$version" \
+rsa v$version" \
     ADVISORY_TEST_TREE_CALLED="$tree_called" \
     ADVISORY_TEST_AUDIT_ARGS="$actual" \
     PATH="$test_root/bin:$PATH" \
@@ -137,27 +130,26 @@ $package v$version" \
   set -e
 
   if [[ "$status" -eq 0 ]]; then
-    printf 'reachable %s unexpectedly passed the advisory policy\n' "$package" >&2
+    printf 'reachable rsa unexpectedly passed the advisory policy\n' >&2
     exit 1
   fi
   if [[ ! -f "$tree_called" ]]; then
-    printf 'cargo tree was not called for reachable %s\n' "$package" >&2
+    printf 'cargo tree was not called for reachable rsa\n' >&2
     exit 1
   fi
   if [[ -e "$actual" ]]; then
-    printf 'cargo audit was called after reachable %s was detected\n' "$package" >&2
+    printf 'cargo audit was called after reachable rsa was detected\n' >&2
     exit 1
   fi
-  if ! grep -Fq "$advisory may not be ignored because a locked $package package is reachable" "$stderr"; then
-    printf 'reachable %s failure omitted the policy diagnostic\n' "$package" >&2
+  if ! grep -Fq 'RUSTSEC-2023-0071 may not be ignored because a locked rsa package is reachable' "$stderr"; then
+    printf 'reachable rsa failure omitted the policy diagnostic\n' >&2
     exit 1
   fi
 }
 
 run_audit_failure_case() {
-  local sqlite_locked="${1:-false}"
   local case_root
-  case_root="$(prepare_case "audit-failure-$sqlite_locked" false "$sqlite_locked")"
+  case_root="$(prepare_case "audit-failure" false)"
   local actual="$case_root/audit-args"
   local tree_called="$case_root/tree-called"
 
@@ -176,27 +168,19 @@ run_audit_failure_case() {
     printf 'cargo audit failure exited with %s instead of 42\n' "$status" >&2
     exit 1
   fi
-  local expected_args="--deny warnings"
-  if [[ "$sqlite_locked" == true ]]; then
-    expected_args="$expected_args --ignore RUSTSEC-2026-0459"
-  fi
-  if [[ "$(cat "$actual")" != "$expected_args" ]]; then
+  if [[ "$(cat "$actual")" != "--deny warnings" ]]; then
     printf 'cargo audit failure received unexpected arguments\n' >&2
     exit 1
   fi
-  if [[ "$sqlite_locked" == false && -e "$tree_called" ]]; then
+  if [[ -e "$tree_called" ]]; then
     printf 'cargo tree was unexpectedly called for audit failure\n' >&2
     exit 1
   fi
 }
 
 run_graph_failure_case() {
-  local package="$1"
-  local rsa_locked=false
-  local sqlite_locked=false
-  if [[ "$package" == rsa ]]; then rsa_locked=true; else sqlite_locked=true; fi
   local case_root
-  case_root="$(prepare_case "graph-failure-$package" "$rsa_locked" "$sqlite_locked")"
+  case_root="$(prepare_case "graph-failure-rsa" true)"
   local status=0
   ADVISORY_TEST_REPO_ROOT="$case_root" \
     ADVISORY_TEST_TREE_OUTPUT="other v1.0.0" \
@@ -206,121 +190,44 @@ run_graph_failure_case() {
     PATH="$test_root/bin:$PATH" \
     "$subject" 2>"$case_root/stderr" || status=$?
   if [[ "$status" -ne 47 || ! -f "$case_root/tree-called" || -e "$case_root/audit-args" ]]; then
-    printf 'graph resolution failure did not stop before audit for %s\n' "$package" >&2
+    printf 'graph resolution failure did not stop before audit for rsa\n' >&2
     exit 1
   fi
   if ! grep -Fq 'fixture graph resolution failed' "$case_root/stderr"; then
-    printf 'graph resolution stderr was lost for %s\n' "$package" >&2
+    printf 'graph resolution stderr was lost for rsa\n' >&2
     exit 1
   fi
 }
 
-run_tar_warning_case() {
+run_unignored_package_case() {
+  local package="$1"
+  local version="$2"
   local case_root
-  case_root="$(prepare_case tar-warning false)"
-  printf '[[package]]\nname = "astral-tokio-tar"\nversion = "0.6.4"\n' >>"$case_root/Cargo.lock"
+  case_root="$(prepare_case "unignored-$package" false)"
+  printf '[[package]]\nname = "%s"\nversion = "%s"\n' "$package" "$version" >>"$case_root/Cargo.lock"
   local status=0
   ADVISORY_TEST_REPO_ROOT="$case_root" \
-    ADVISORY_TEST_TREE_OUTPUT="astral-tokio-tar v0.6.4" \
+    ADVISORY_TEST_TREE_OUTPUT="$package v$version" \
     ADVISORY_TEST_TREE_CALLED="$case_root/tree-called" \
     ADVISORY_TEST_AUDIT_ARGS="$case_root/audit-args" \
     ADVISORY_TEST_AUDIT_EXIT=42 \
     PATH="$test_root/bin:$PATH" \
     "$subject" || status=$?
-  if [[ "$status" -ne 42 || "$(cat "$case_root/audit-args")" != "--deny warnings" ]]; then
-    printf 'unmaintained tar warning was suppressed or its audit failure was lost\n' >&2
+  if [[ "$status" -ne 42 || "$(cat "$case_root/audit-args")" != "--deny warnings" || -e "$case_root/tree-called" ]]; then
+    printf 'advisory for %s was suppressed or its audit failure was lost\n' "$package" >&2
     exit 1
   fi
 }
 
 run_success_case "rsa-absent" false "--deny warnings" false
 run_success_case "rsa-unreachable" true "--deny warnings --ignore RUSTSEC-2023-0071" true
-run_success_case "sqlite-unreachable" false "--deny warnings --ignore RUSTSEC-2026-0459" true true
-run_success_case "both-unreachable" true "--deny warnings --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459" true true
-run_reachable_package_case rsa RUSTSEC-2023-0071 0.9.10
-run_reachable_package_case rsa RUSTSEC-2023-0071 0.9.11
-run_reachable_package_case libsqlite3-sys RUSTSEC-2026-0459 0.30.1
-# The exception is forbidden for any reachable version, including future or
-# patched versions, rather than matching only the currently locked version.
-run_reachable_package_case libsqlite3-sys RUSTSEC-2026-0459 0.39.0
-run_reachable_package_case libsqlite3-sys RUSTSEC-2026-0459 99.0.0
-run_graph_failure_case rsa
-run_graph_failure_case libsqlite3-sys
+run_reachable_rsa_case 0.9.10
+run_reachable_rsa_case 0.9.11
+run_graph_failure_case
 run_audit_failure_case
-run_audit_failure_case true
-run_tar_warning_case
-
-run_sqlite_case() {
-  local name="$1" version="$2" full_tree="$3" expected_status="$4" diagnostic="${5:-}"
-  local case_root
-  case_root="$(prepare_case "$name" false)"
-  printf '[[package]]\nname = "libsqlite3-sys"\nversion = "%s"\n' "$version" >>"$case_root/Cargo.lock"
-  set +e
-  ADVISORY_TEST_REPO_ROOT="$case_root" \
-    ADVISORY_TEST_TREE_OUTPUT="$full_tree" \
-    ADVISORY_TEST_TREE_CALLED="$case_root/tree-called" \
-    ADVISORY_TEST_AUDIT_ARGS="$case_root/audit-args" \
-    PATH="$test_root/bin:$PATH" \
-    "$subject" 2>"$case_root/stderr"
-  local status=$?
-  set -e
-  if [[ "$status" -ne "$expected_status" ]]; then
-    printf 'unexpected status %s for %s\n' "$status" "$name" >&2
-    exit 1
-  fi
-  if [[ "$expected_status" == 1 ]]; then
-    if [[ -e "$case_root/audit-args" ]]; then
-      printf 'audit invoked after rejected exception for %s\n' "$name" >&2
-      exit 1
-    fi
-    if ! grep -Fq "$diagnostic" "$case_root/stderr"; then
-      printf 'rejected exception for %s omitted the policy diagnostic\n' "$name" >&2
-      exit 1
-    fi
-  else
-    if [[ ! -f "$case_root/tree-called" ]]; then
-      printf 'cargo tree was not called for %s\n' "$name" >&2
-      exit 1
-    fi
-    if [[ "$(cat "$case_root/audit-args")" != "--deny warnings --ignore RUSTSEC-2026-0459" ]]; then
-      printf 'unexpected exception arguments for %s\n' "$name" >&2
-      exit 1
-    fi
-  fi
-}
-
-run_sqlite_case sqlite-unreachable 0.30.1 "" 0
-run_sqlite_case sqlite-reachable 0.30.1 "libsqlite3-sys v0.30.1" 1 \
-  'RUSTSEC-2026-0459 may not be ignored because a locked libsqlite3-sys package is reachable'
-run_sqlite_case sqlite-version-changed 0.31.0 "" 1 \
-  'RUSTSEC-2026-0459 exception covers only an unreachable libsqlite3-sys 0.30.1.'
-
-run_mixed_sqlite_versions_case() {
-  local first="$1" second="$2"
-  local case_root
-  case_root="$(prepare_case "sqlite-mixed-$first-$second" false)"
-  printf '[[package]]\nname = "libsqlite3-sys"\nversion = "%s"\n' \
-    "$first" "$second" >>"$case_root/Cargo.lock"
-  local status=0
-  ADVISORY_TEST_REPO_ROOT="$case_root" \
-    ADVISORY_TEST_TREE_OUTPUT="" \
-    ADVISORY_TEST_TREE_CALLED="$case_root/tree-called" \
-    ADVISORY_TEST_AUDIT_ARGS="$case_root/audit-args" \
-    PATH="$test_root/bin:$PATH" \
-    "$subject" 2>"$case_root/stderr" || status=$?
-  if [[ "$status" -ne 1 || -e "$case_root/tree-called" || -e "$case_root/audit-args" ]]; then
-    printf 'mixed SQLite versions %s/%s did not stop before graph resolution and audit\n' "$first" "$second" >&2
-    exit 1
-  fi
-  if ! grep -Fq 'RUSTSEC-2026-0459 exception covers only an unreachable libsqlite3-sys 0.30.1.' "$case_root/stderr"; then
-    printf 'mixed SQLite versions omitted the sole-version policy diagnostic\n' >&2
-    exit 1
-  fi
-  printf 'Mixed SQLite versions %s/%s rejected before graph resolution and audit.\n' "$first" "$second"
-}
-
-run_mixed_sqlite_versions_case 0.30.1 0.39.0
-run_mixed_sqlite_versions_case 0.39.0 0.30.1
+run_unignored_package_case astral-tokio-tar 0.6.4
+run_unignored_package_case libsqlite3-sys 0.30.1
+run_unignored_package_case libsqlite3-sys 0.40.0
 
 # chrono is reachable, so its unmaintained notice is ignored without a graph
 # check. Only that advisory ID is ignored: any other audit failure, such as a

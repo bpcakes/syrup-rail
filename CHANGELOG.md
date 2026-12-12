@@ -25,6 +25,8 @@ unchanged.
   time rather than starting a 0.7.0 process against a v6 catalog.
 - `syrup_rail_nmi_client::PaymentOutcomeParts` gains a public `avs_response`
   field; code that constructs the struct must set it.
+- Upgrade host SQLx dependencies and SQLx CLI to `0.9.1` (`syrup-rail-postgres`
+  now pins `sqlx` and `sqlx-core` to `=0.9.1`).
 - `GatewaySaleRequestParts` gains `cardholder_ip: Option<CardholderIpAddress>`
   and the raw `syrup_rail_nmi_client::SaleRequest` struct gains
   `cardholder_ip: Option<IpAddr>`. Add `cardholder_ip: None` to existing
@@ -96,6 +98,12 @@ unchanged.
   reads as no result rather than failing the attempt. Attempt reads name every
   schema-v7 column.
 - Administrator transaction diagnostics share `GatewayAvsResponse`'s rule.
+- Pin `sqlx`, `sqlx-core`, and `sqlx-cli` to `0.9.1`, update the locked
+  optional `libsqlite3-sys` entry to `0.40.0`, and retire the
+  `RUSTSEC-2026-0459` advisory policy exception.
+- Update the locked `serde_json` to `1.0.157` (for `RUSTSEC-2026-0649`,
+  `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659`) and replace yanked `serde`
+  `1.0.229` and `pin-project-lite` `0.2.17` with `1.0.230` and `0.2.19`.
 - Update the locked `url` to 2.5.9 (and `form_urlencoded` to 1.2.3) for
   RUSTSEC-2026-0592, a stack overflow in `Url::origin()` on nested `blob:` URLs.
   Endpoint validation admits only HTTP(S) URLs, so this crate set never reached

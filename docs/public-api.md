@@ -1,6 +1,6 @@
 # Syrup Rail 0.7.0 public API
 
-Version 0.7.0 requires Rust 1.94, SQLx 0.9.0, and schema v7: it records the
+Version 0.7.0 requires Rust 1.94, SQLx 0.9.1, and schema v7: it records the
 provider's AVS result on payment attempts (`GatewayAvsResponse`,
 `ProcessorEvidence::with_avs_response` / `avs_response`,
 `GatewayPaymentOutcome::avs_response`, and the NMI client's

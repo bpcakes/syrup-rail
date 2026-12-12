@@ -302,7 +302,7 @@ and transaction orchestration.
   Historical schema and cutover fixtures exercise SQL on the versions under
   test. Use `scripts/jig check test` to verify execution and row decoding on
   PostgreSQL 18.
-- Use SQLx and SQLx CLI 0.9.0 with Rust 1.94 or later. After changing a checked
+- Use SQLx and SQLx CLI 0.9.1 with Rust 1.94 or later. After changing a checked
   statement or the canonical schema, regenerate the crate's committed `.sqlx`
   metadata with `scripts/check-sqlx.sh --prepare`. Verify it against a disposable
   PostgreSQL 18 database installed with schema v7 using `scripts/jig check sqlx`.
