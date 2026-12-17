@@ -22,8 +22,9 @@ and `CHANGELOG.md`. Install the exact additional release tools when they are
 not already available:
 
 ```console
-rustup toolchain install 1.88.0 --profile minimal
+rustup toolchain install 1.94.0 --profile minimal
 cargo install cargo-audit --version 0.22.2 --locked
+cargo install sqlx-cli --version 0.9.1 --locked --no-default-features --features postgres,rustls
 ```
 
 Then run:
@@ -32,8 +33,9 @@ Then run:
 scripts/check-release.sh VERSION --allow-dirty
 scripts/check-schema-immutability.sh
 scripts/check-advisories.sh
+python3 scripts/tests/with-test-postgres.py
 scripts/check-public-api.sh
-cargo +1.88.0 check --workspace --all-targets --locked
+cargo +1.94.0 check --workspace --all-targets --locked
 scripts/jig check contract
 scripts/jig check fmt
 scripts/jig check clippy

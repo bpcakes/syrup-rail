@@ -11,7 +11,15 @@ Reusable subscription billing crates for Banana Pancakes applications.
 | `syrup-rail-nmi` | NMI gateway and lifecycle-evidence adapter |
 | `syrup-rail-nmi-client` | Bounded, retry-free raw NMI HTTP client |
 
-## Installation
+## SQLx 0.9.1 maintenance branch
+
+This branch keeps the 0.5.2 billing behavior and PostgreSQL schema v4 while
+upgrading the public database types to SQLx 0.9.1. Use Rust 1.94 or later and
+pin all Syrup Rail dependencies to the same Git commit. Applications that
+share a connection or transaction with Syrup Rail must also use SQLx 0.9.1.
+No schema migration is required for a host already on v4.
+
+## Installing the published 0.5.2 crates
 
 All four crates are released together and must use the same version. Add only
 the layers a host needs:
@@ -234,6 +242,16 @@ compile the integration boundary without contacting a database or provider.
 - `scripts/jig check test`
 - `scripts/check-public-api.sh`
 - `cargo test -p syrup-rail-nmi-client`
+
+The Jig test and SQLx gates run on a disposable PostgreSQL 18 instance.
+The launcher starts one container on loopback per command and the harness
+leases an isolated database for each test. The server uses temporary storage
+and non-durable settings. Use it only for disposable test data.
+
+Run focused database tests with
+`python3 scripts/with-test-postgres.py cargo test -p syrup-rail-postgres`.
+To use an existing disposable PostgreSQL 18 server, supply its administrator
+URL in `POSTGRES_TEST_ADMIN_URL`.
 
 See [the 0.3 public API guide](docs/public-api.md) for the supported facade,
 advanced transaction-local composition points, and event compatibility policy.

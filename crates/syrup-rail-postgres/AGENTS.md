@@ -355,4 +355,4 @@ and transaction orchestration.
 
 ## Common commands
 
-- `cargo test -p syrup-rail-postgres`
+- `python3 scripts/with-test-postgres.py cargo test -p syrup-rail-postgres`
