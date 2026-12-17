@@ -9,6 +9,7 @@ members = [
 ]
 
 [workspace.package]
+rust-version = "1.94"
 edition = "2024"
 version = "0.5.2"
 license-file = "LICENSE"
@@ -25,7 +26,7 @@ regex = "1"
 roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "macros", "derive", "uuid", "json", "chrono"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "derive", "uuid", "json", "chrono"] }
 thiserror = "2"
 tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tracing = "0.1"
@@ -33,7 +34,7 @@ url = "2"
 uuid = { version = "1", features = ["v7", "serde"] }
 zeroize = { version = "1", features = ["derive", "serde"] }
 
-postgres-test-harness = { git = "https://github.com/bpcakes/postgres-test-harness.git", rev = "473d280772672a435cafd81901eee6e6db0f32e4" }
+postgres-test-harness = { git = "https://github.com/bpcakes/postgres-test-harness.git", rev = "1466a803db65829bde5d3d883f0699d284813503", default-features = false }
 
 syrup-rail = { version = "=0.5.2", path = "crates/syrup-rail" }
 syrup-rail-postgres = { version = "=0.5.2", path = "crates/syrup-rail-postgres" }

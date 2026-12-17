@@ -10,6 +10,12 @@ on:
       - ".agent/jig-contract.json"
       - "scripts/jig"
       - "scripts/install-jig.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tools/sqlx-gate/**"
+      - "scripts/check-sqlx.sh"
+      - "scripts/with-test-postgres.py"
+      - "scripts/tests/with-test-postgres.py"
 
       - "crates/syrup-rail-postgres/schema/**"
       - "scripts/check-schema-immutability.sh"
@@ -27,6 +33,12 @@ on:
       - ".agent/jig-contract.json"
       - "scripts/jig"
       - "scripts/install-jig.sh"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tools/sqlx-gate/**"
+      - "scripts/check-sqlx.sh"
+      - "scripts/with-test-postgres.py"
+      - "scripts/tests/with-test-postgres.py"
 
       - "crates/syrup-rail-postgres/schema/**"
       - "scripts/check-schema-immutability.sh"
@@ -97,7 +109,7 @@ jobs:
 
 
   sqlx-metadata:
-    name: Verify SQLx metadata against schema v1
+    name: Verify SQLx metadata against schema v4
     runs-on: "ubuntu-latest"
     defaults:
       run:
@@ -113,7 +125,7 @@ jobs:
       - name: Install SQLx CLI
         uses: taiki-e/install-action@7f4eb899022d8fe70b20c4f3de697aa85c309026 # v2.85.11
         with:
-          tool: sqlx-cli@0.8.6
+          tool: sqlx-cli@0.9.1
       - name: Check SQLx metadata
         run: |
           scripts/jig check sqlx

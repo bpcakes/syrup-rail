@@ -4,6 +4,13 @@ All notable changes to the Syrup Rail crates are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Support SQLx 0.9.1 on the schema v4 maintenance branch. The public connection,
+  transaction, pool and error types change. Hosts must align their SQLx version
+  and use Rust 1.94 or later. This Git revision keeps the 0.5.2 schema artifacts
+  and billing behavior unchanged.
+
 ## [0.5.2] - 2026-09-04
 
 ### Fixed

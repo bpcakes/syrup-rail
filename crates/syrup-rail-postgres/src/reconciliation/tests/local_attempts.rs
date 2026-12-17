@@ -72,6 +72,7 @@ async fn stale_local_subscription_charges_fail_without_exact_query() -> Result<(
         let renewal = insert_subscription_charge_attempt(
             &database.pool,
             account,
+            "stale_renewal",
             "subscription_renewal",
             "pending",
             stale_at,
@@ -80,6 +81,7 @@ async fn stale_local_subscription_charges_fail_without_exact_query() -> Result<(
         let recovery = insert_subscription_charge_attempt(
             &database.pool,
             account,
+            "stale_recovery",
             "subscription_recovery",
             "review_required",
             stale_at,
@@ -88,6 +90,7 @@ async fn stale_local_subscription_charges_fail_without_exact_query() -> Result<(
         let fresh = insert_subscription_charge_attempt(
             &database.pool,
             account,
+            "fresh_renewal",
             "subscription_renewal",
             "pending",
             Utc::now(),
@@ -96,6 +99,7 @@ async fn stale_local_subscription_charges_fail_without_exact_query() -> Result<(
         let sibling_attempt = insert_subscription_charge_attempt(
             &database.pool,
             sibling,
+            "sibling_recovery",
             "subscription_recovery",
             "pending",
             stale_at,
@@ -161,6 +165,7 @@ async fn stale_empty_query_for_submitted_unknown_renewal_requires_review_without
         let attempt_id = insert_subscription_charge_attempt(
             &database.pool,
             account,
+            "unknown_renewal",
             "subscription_renewal",
             "unknown",
             Utc::now() - Duration::minutes(31),
@@ -216,6 +221,7 @@ async fn stale_empty_query_for_submitted_unknown_renewal_requires_review_without
 async fn insert_subscription_charge_attempt(
     pool: &sqlx::PgPool,
     account: crate::test_support::GatewayAccountFixture,
+    gateway_reference: &str,
     kind: &str,
     status: &str,
     created_at: DateTime<Utc>,
@@ -224,7 +230,9 @@ async fn insert_subscription_charge_attempt(
     let payment_method_id = Uuid::now_v7();
     let subscription_id = Uuid::now_v7();
     let attempt_id = Uuid::now_v7();
-    let transaction_id = format!("initial_{}", attempt_id.simple());
+    // Only the generated order ID owns an attempt UUID suffix. Provider
+    // references are independent and must never look like raw card data.
+    let transaction_id = format!("initial_{gateway_reference}");
     let period_start_at = Utc::now() - Duration::days(1);
     sqlx::query(
         r#"
@@ -238,7 +246,7 @@ async fn insert_subscription_charge_attempt(
     .bind(account.billing_scope_id)
     .bind(subscriber_id)
     .bind(account.gateway_account_id)
-    .bind(format!("method_{}", attempt_id.simple()))
+    .bind(format!("method_{gateway_reference}"))
     .execute(pool)
     .await?;
     sqlx::query(
